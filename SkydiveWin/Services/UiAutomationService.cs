@@ -130,9 +130,43 @@ public sealed class UiAutomationService
         uint selfPid = (uint)Environment.ProcessId;
 
         IntPtr fg = NativeMethods.GetForegroundWindow();
+
+        // When the Windows Desktop (Progman / WorkerW) is foreground (e.g. after Win+D),
+        // return the Desktop SysListView32 icon container directly instead of falling through
+        // to hidden/occluded dialogs sitting behind the desktop in Z-order.
+        if (IsDesktopWindow(fg))
+        {
+            IntPtr desktopList = FindDesktopListViewHandle();
+            return desktopList != IntPtr.Zero ? desktopList : fg;
+        }
+
         if (IsEligibleExternalWindow(fg, selfPid))
         {
             return fg;
+        }
+
+        // Walk Z-order from the foreground window downward to locate the top visible user app window.
+        // Stop immediately if we hit the Desktop shell layer so we never inspect windows hidden behind Win+D.
+        IntPtr cursor = fg;
+        int guard = 0;
+        while (cursor != IntPtr.Zero && guard++ < 150)
+        {
+            cursor = NativeMethods.GetWindow(cursor, NativeMethods.GW_HWNDNEXT);
+            if (cursor == IntPtr.Zero)
+            {
+                break;
+            }
+
+            if (IsDesktopWindow(cursor))
+            {
+                IntPtr desktopList = FindDesktopListViewHandle();
+                return desktopList != IntPtr.Zero ? desktopList : cursor;
+            }
+
+            if (IsEligibleExternalWindow(cursor, selfPid))
+            {
+                return cursor;
+            }
         }
 
         if (IsEligibleExternalWindow(preferredFallbackWindow, selfPid))
@@ -140,15 +174,87 @@ public sealed class UiAutomationService
             return preferredFallbackWindow;
         }
 
-        // Walk Z-order from the foreground window downward to locate the top visible user app window.
-        IntPtr cursor = fg;
-        int guard = 0;
-        while (cursor != IntPtr.Zero && guard++ < 150)
+        return IntPtr.Zero;
+    }
+
+    private static bool IsDesktopWindow(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero || !NativeMethods.IsWindowVisible(hwnd))
         {
-            cursor = NativeMethods.GetWindow(cursor, NativeMethods.GW_HWNDNEXT);
-            if (IsEligibleExternalWindow(cursor, selfPid))
+            return false;
+        }
+
+        string className = NativeMethods.GetWindowClassName(hwnd);
+        if (className.Equals("Progman", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (className.Equals("WorkerW", StringComparison.OrdinalIgnoreCase))
+        {
+            // Only treat a WorkerW as the active desktop if it hosts SHELLDLL_DefView or is a full-screen desktop shell layer.
+            if (NativeMethods.FindWindowEx(hwnd, IntPtr.Zero, "SHELLDLL_DefView", null) != IntPtr.Zero)
             {
-                return cursor;
+                return true;
+            }
+
+            if (NativeMethods.GetWindowRect(hwnd, out var r) && r.Width >= 600 && r.Height >= 400)
+            {
+                NativeMethods.GetWindowThreadProcessId(hwnd, out uint pid);
+                try
+                {
+                    if (pid != 0)
+                    {
+                        using var proc = Process.GetProcessById((int)pid);
+                        if (proc.ProcessName.Equals("explorer", StringComparison.OrdinalIgnoreCase))
+                        {
+                            return true;
+                        }
+                    }
+                }
+                catch
+                {
+                    // Ignore process lookup failures.
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static IntPtr FindDesktopListViewHandle()
+    {
+        IntPtr progman = NativeMethods.FindWindow("Progman", null);
+        if (progman != IntPtr.Zero)
+        {
+            IntPtr defView = NativeMethods.FindWindowEx(progman, IntPtr.Zero, "SHELLDLL_DefView", null);
+            if (defView != IntPtr.Zero)
+            {
+                IntPtr listView = NativeMethods.FindWindowEx(defView, IntPtr.Zero, "SysListView32", null);
+                if (listView != IntPtr.Zero)
+                {
+                    return listView;
+                }
+            }
+        }
+
+        IntPtr workerW = IntPtr.Zero;
+        for (int i = 0; i < 64; i++)
+        {
+            workerW = NativeMethods.FindWindowEx(IntPtr.Zero, workerW, "WorkerW", null);
+            if (workerW == IntPtr.Zero)
+            {
+                break;
+            }
+
+            IntPtr defView = NativeMethods.FindWindowEx(workerW, IntPtr.Zero, "SHELLDLL_DefView", null);
+            if (defView != IntPtr.Zero)
+            {
+                IntPtr listView = NativeMethods.FindWindowEx(defView, IntPtr.Zero, "SysListView32", null);
+                if (listView != IntPtr.Zero)
+                {
+                    return listView;
+                }
             }
         }
 
@@ -207,6 +313,19 @@ public sealed class UiAutomationService
         }
 
         string windowTitle = SafeGetString(() => root.Current.Name);
+        if (string.IsNullOrWhiteSpace(windowTitle)
+            || windowTitle.Equals("FolderView", StringComparison.OrdinalIgnoreCase)
+            || windowTitle.Equals("Program Manager", StringComparison.OrdinalIgnoreCase))
+        {
+            string cls = NativeMethods.GetWindowClassName(hwnd);
+            if (cls.Equals("SysListView32", StringComparison.OrdinalIgnoreCase)
+                || cls.Equals("Progman", StringComparison.OrdinalIgnoreCase)
+                || cls.Equals("WorkerW", StringComparison.OrdinalIgnoreCase))
+            {
+                windowTitle = "Desktop";
+            }
+        }
+
         string processName = string.Empty;
         try
         {

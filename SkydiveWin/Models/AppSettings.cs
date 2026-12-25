@@ -6,7 +6,7 @@ namespace SkydiveWin.Models;
 public sealed class AppSettings
 {
     public string Model { get; set; } = "claude-haiku-5-5";
-    public int MaxTurns { get; set; } = 20;
+    public int MaxTurns { get; set; } = 35;
     public double MaxCostUsd { get; set; } = 1.00;
     public int OverlayPreviewDelayMs { get; set; } = 300;
     public int SettleDelayMs { get; set; } = 350;
@@ -14,6 +14,7 @@ public sealed class AppSettings
     public int JpegQuality { get; set; } = 75;
     public string PushToTalkHotkey { get; set; } = "RightAlt";
     public string WhisperModel { get; set; } = "auto";
+    public bool ConfirmVoiceBeforeSend { get; set; } = false;
     public double? InputCostPerMillionTokens { get; set; }
     public double? OutputCostPerMillionTokens { get; set; }
     public double? CacheWriteCostPerMillionTokens { get; set; }
@@ -54,7 +55,7 @@ public sealed class AppSettings
 
                     if (loaded.MaxTurns <= 0)
                     {
-                        loaded.MaxTurns = 20;
+                        loaded.MaxTurns = 35;
                     }
 
                     if (loaded.MaxCostUsd <= 0)

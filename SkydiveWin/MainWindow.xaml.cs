@@ -22,12 +22,16 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _foregroundTracker;
     private readonly string _logFilePath;
 
+    private const long MicTapToggleThresholdMs = 300;
+
     private IAgentController? _agentController;
     private CancellationTokenSource? _runCts;
     private CancellationTokenSource? _voiceCts;
     private string? _activePttSource;
     private bool _isVoiceListening;
+    private bool _isVoiceToggleMode;
     private bool _isVoiceTranscribing;
+    private long _micPressTickMs;
     private IntPtr _hwnd;
     private IntPtr _lastExternalForegroundWindow;
 
@@ -48,7 +52,8 @@ public partial class MainWindow : Window
         _logFilePath = ResolveSessionLogFilePath();
 
         ModelBadgeText.Text = _settings.Model;
-        MicButton.ToolTip = $"Hold to talk (or hold {_settings.PushToTalkHotkey})";
+        ConfirmVoiceCheckBox.IsChecked = _settings.ConfirmVoiceBeforeSend;
+        MicButton.ToolTip = $"Click to toggle, or hold to talk (hotkey: {_settings.PushToTalkHotkey})";
         ShortcutHintText.Text = $"PTT: Hold {_settings.PushToTalkHotkey} · Kill switch: Ctrl+Shift+Esc or Esc×2";
 
         if (agentController is not null)
@@ -57,6 +62,7 @@ public partial class MainWindow : Window
         }
 
         _voiceService.LogMessage += AppendLog;
+        _voiceService.InputLevelChanged += OnVoiceInputLevelChanged;
         _killSwitch.Triggered += OnKillSwitchTriggered;
         _killSwitch.PushToTalkPressed += OnGlobalPushToTalkPressed;
         _killSwitch.PushToTalkReleased += OnGlobalPushToTalkReleased;
@@ -225,6 +231,16 @@ public partial class MainWindow : Window
         }
 
         e.Handled = true;
+
+        // Second click while in hands-free toggle mode stops recording and transcribes.
+        if (_isVoiceListening && _isVoiceToggleMode)
+        {
+            _isVoiceToggleMode = false;
+            _ = EndPushToTalkAsync("button");
+            return;
+        }
+
+        _micPressTickMs = Environment.TickCount64;
         MicButton.CaptureMouse();
         BeginPushToTalk("button");
     }
@@ -236,18 +252,56 @@ public partial class MainWindow : Window
             MicButton.ReleaseMouseCapture();
         }
 
-        if (_isVoiceListening && _activePttSource == "button")
+        if (_isVoiceListening && _activePttSource == "button" && !_isVoiceToggleMode)
         {
             e.Handled = true;
+            long heldMs = Environment.TickCount64 - _micPressTickMs;
+            if (heldMs < MicTapToggleThresholdMs)
+            {
+                // Quick click switches seamlessly to hands-free toggle mode so short taps never fail.
+                _isVoiceToggleMode = true;
+                AppendLog("Hands-free listening active — click Mic again to finish.");
+                return;
+            }
+
             _ = EndPushToTalkAsync("button");
         }
     }
 
     private void MicButton_LostMouseCapture(object sender, MouseEventArgs e)
     {
-        if (_isVoiceListening && _activePttSource == "button")
+        if (_isVoiceListening && _activePttSource == "button" && !_isVoiceToggleMode)
         {
-            _ = EndPushToTalkAsync("button");
+            long heldMs = Environment.TickCount64 - _micPressTickMs;
+            if (heldMs >= MicTapToggleThresholdMs)
+            {
+                _ = EndPushToTalkAsync("button");
+            }
+        }
+    }
+
+    private void OnVoiceInputLevelChanged(double level)
+    {
+        Dispatcher.InvokeAsync(() =>
+        {
+            if (!_isVoiceListening)
+            {
+                MicLevelBar.Visibility = Visibility.Collapsed;
+                MicLevelScale.ScaleX = 0.05;
+                return;
+            }
+
+            MicLevelBar.Visibility = Visibility.Visible;
+            MicLevelScale.ScaleX = Math.Clamp(0.08 + level * 0.92, 0.08, 1.0);
+            _overlayWindow.UpdateListeningLevel(level);
+        });
+    }
+
+    private void ContinueButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_runCts is null && _agentController?.CanContinue == true)
+        {
+            _ = ContinueAgentRunAsync();
         }
     }
 
@@ -302,8 +356,11 @@ public partial class MainWindow : Window
         }
 
         _isVoiceListening = false;
+        _isVoiceToggleMode = false;
         _activePttSource = null;
         _isVoiceTranscribing = true;
+        MicLevelBar.Visibility = Visibility.Collapsed;
+        MicLevelScale.ScaleX = 0.05;
 
         var usage = _agentController?.SessionUsage ?? TokenUsageSnapshot.Zero;
         bool dryRun = DryRunCheckBox.IsChecked == true;
@@ -373,6 +430,17 @@ public partial class MainWindow : Window
 
         InstructionTextBox.Text = transcript;
         AppendLog($"Voice transcript: \"{transcript}\"");
+
+        if (ConfirmVoiceCheckBox.IsChecked == true)
+        {
+            _overlayWindow.UpdateStatus(AgentRunState.Idle, usage.EstimatedCostUsd, dryRun);
+            UpdateHeaderState(AgentRunState.Idle, usage, dryRun);
+            InstructionTextBox.Focus();
+            InstructionTextBox.CaretIndex = InstructionTextBox.Text.Length;
+            AppendLog("Review Voice enabled — edit if needed, then press Enter or Start.");
+            return;
+        }
+
         await StartAgentRunAsync();
     }
 
@@ -483,6 +551,58 @@ public partial class MainWindow : Window
         }
     }
 
+    private async Task ContinueAgentRunAsync()
+    {
+        if (_agentController is null || !_agentController.CanContinue)
+        {
+            return;
+        }
+
+        bool dryRun = DryRunCheckBox.IsChecked == true;
+        IntPtr targetHwnd = _lastExternalForegroundWindow;
+
+        _runCts = new CancellationTokenSource();
+        _killSwitch.AttachCancellationSource(_runCts);
+        SetRunningUiState(true);
+        SetCaptureExclusion(exclude: true);
+
+        if (!dryRun && targetHwnd != IntPtr.Zero && NativeMethods.IsWindowVisible(targetHwnd))
+        {
+            NativeMethods.SetForegroundWindow(targetHwnd);
+        }
+
+        await Task.Delay(40);
+
+        try
+        {
+            await _agentController.ContinueAsync(_runCts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            _overlayWindow.ClearAnnotations();
+            double cost = _agentController.SessionUsage.EstimatedCostUsd;
+            _overlayWindow.UpdateStatus(AgentRunState.Stopped, cost, dryRun);
+            UpdateHeaderState(AgentRunState.Stopped, _agentController.SessionUsage, dryRun);
+            AppendLog("Run halted.");
+        }
+        catch (Exception ex)
+        {
+            _overlayWindow.ClearAnnotations();
+            double cost = _agentController.SessionUsage.EstimatedCostUsd;
+            _overlayWindow.UpdateStatus(AgentRunState.Stopped, cost, dryRun);
+            UpdateHeaderState(AgentRunState.Stopped, _agentController.SessionUsage, dryRun);
+            AppendLog($"Error: {ex.Message}");
+        }
+        finally
+        {
+            SetCaptureExclusion(exclude: false);
+            _killSwitch.AttachCancellationSource(null);
+            _runCts?.Dispose();
+            _runCts = null;
+            SetRunningUiState(false);
+        }
+    }
+
     private void OnKillSwitchTriggered(string reason)
     {
         Dispatcher.InvokeAsync(() =>
@@ -491,7 +611,9 @@ public partial class MainWindow : Window
             {
                 _voiceService.CancelRecording();
                 _isVoiceListening = false;
+                _isVoiceToggleMode = false;
                 _activePttSource = null;
+                MicLevelBar.Visibility = Visibility.Collapsed;
                 UpdateMicButtonVisual();
             }
 
@@ -531,6 +653,7 @@ public partial class MainWindow : Window
             AgentRunState.Typing => Color.FromRgb(0x34, 0xD3, 0x99),
             AgentRunState.Scrolling => Color.FromRgb(0xA7, 0x8B, 0xFA),
             AgentRunState.Annotating => Color.FromRgb(0xFB, 0xBF, 0x24),
+            AgentRunState.RunningCommand => Color.FromRgb(0x81, 0x8C, 0xF8),
             AgentRunState.Stopped => Color.FromRgb(0xF8, 0x71, 0x71),
             _ => Color.FromRgb(0x64, 0x74, 0x8B)
         };
@@ -549,6 +672,10 @@ public partial class MainWindow : Window
     {
         InstructionTextBox.IsEnabled = !running;
         DryRunCheckBox.IsEnabled = !running;
+        ConfirmVoiceCheckBox.IsEnabled = !running;
+        ContinueButton.Visibility = !running && _agentController?.CanContinue == true
+            ? Visibility.Visible
+            : Visibility.Collapsed;
         UpdateMicButtonVisual();
 
         if (running)
@@ -670,6 +797,7 @@ public partial class MainWindow : Window
     {
         _foregroundTracker.Stop();
         _voiceService.LogMessage -= AppendLog;
+        _voiceService.InputLevelChanged -= OnVoiceInputLevelChanged;
         _voiceService.CancelRecording();
         _voiceCts?.Cancel();
         _voiceCts?.Dispose();

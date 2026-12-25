@@ -60,6 +60,7 @@ public sealed class VoiceService : IDisposable
     private WaveInEvent? _waveIn;
     private MemoryStream? _pcmStream;
     private int _captureSampleRate = TargetSampleRate;
+    private long _lastLevelEmitTickMs;
     private TaskCompletionSource<bool>? _recordingStoppedTcs;
     private WhisperFactory? _whisperFactory;
     private bool _disposed;
@@ -113,6 +114,7 @@ public sealed class VoiceService : IDisposable
     }
 
     public event Action<string>? LogMessage;
+    public event Action<double>? InputLevelChanged;
 
     private static string ResolveDefaultModelPath(string modelFileName) =>
         Path.Combine(
@@ -169,6 +171,8 @@ public sealed class VoiceService : IDisposable
                             pcmStream.Write(e.Buffer, 0, e.BytesRecorded);
                         }
                     }
+
+                    EmitInputLevelThrottled(e.Buffer, e.BytesRecorded);
                 };
 
                 waveIn.RecordingStopped += (_, _) =>
@@ -229,6 +233,7 @@ public sealed class VoiceService : IDisposable
         }
 
         pcmStream?.Dispose();
+        InputLevelChanged?.Invoke(0.0);
     }
 
     /// <summary>
@@ -298,6 +303,7 @@ public sealed class VoiceService : IDisposable
         {
             waveIn.Dispose();
             pcmStream.Dispose();
+            InputLevelChanged?.Invoke(0.0);
         }
 
         cancellationToken.ThrowIfCancellationRequested();
@@ -445,6 +451,42 @@ public sealed class VoiceService : IDisposable
 
     private static double LinearToDbfs(float linear) =>
         linear <= 1e-6f ? -120.0 : 20.0 * Math.Log10(linear);
+
+    private void EmitInputLevelThrottled(byte[] buffer, int bytesRecorded)
+    {
+        var handler = InputLevelChanged;
+        if (handler is null || bytesRecorded < 2)
+        {
+            return;
+        }
+
+        long now = Environment.TickCount64;
+        long prev = Interlocked.Read(ref _lastLevelEmitTickMs);
+        if (now - prev < 55)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _lastLevelEmitTickMs, now, prev) != prev)
+        {
+            return;
+        }
+
+        double sumSq = 0;
+        int samples = bytesRecorded / 2;
+        for (int i = 0; i < samples; i++)
+        {
+            short s = (short)(buffer[i * 2] | (buffer[i * 2 + 1] << 8));
+            double norm = s / 32768.0;
+            sumSq += norm * norm;
+        }
+
+        double rms = Math.Sqrt(sumSq / Math.Max(1, samples));
+        double dbfs = rms <= 1e-6 ? -60.0 : 20.0 * Math.Log10(rms);
+        // Map [-50 dBFS .. -10 dBFS] smoothly into [0.0 .. 1.0]
+        double level = Math.Clamp((dbfs + 50.0) / 40.0, 0.0, 1.0);
+        handler(level);
+    }
 
     private async Task<WhisperFactory> EnsureWhisperFactoryAsync(CancellationToken cancellationToken)
     {

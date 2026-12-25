@@ -24,15 +24,92 @@ public sealed class InputService
         SendInputs(input);
     }
 
-    public async Task LeftClickAsync(int physicalX, int physicalY, CancellationToken ct)
+    public async Task LeftClickAsync(
+        int physicalX,
+        int physicalY,
+        CancellationToken ct,
+        IReadOnlyList<string>? modifiers = null)
     {
         ct.ThrowIfCancellationRequested();
-        MoveMouse(physicalX, physicalY);
-        await Task.Delay(20, ct);
+        var pressedModifiers = new Stack<(ushort Vk, bool Extended)>();
+
+        try
+        {
+            if (modifiers is { Count: > 0 })
+            {
+                foreach (string mod in modifiers)
+                {
+                    if (string.IsNullOrWhiteSpace(mod))
+                    {
+                        continue;
+                    }
+
+                    var (vk, extended, _) = ResolveVirtualKey(mod);
+                    SendVirtualKey(vk, extended, keyUp: false);
+                    pressedModifiers.Push((vk, extended));
+                }
+
+                if (pressedModifiers.Count > 0)
+                {
+                    await Task.Delay(20, ct);
+                }
+            }
+
+            MoveMouse(physicalX, physicalY);
+            await Task.Delay(20, ct);
+
+            SendInputs(CreateMouseInput(0, 0, 0, NativeMethods.MOUSEEVENTF_LEFTDOWN));
+            await Task.Delay(25, ct);
+            SendInputs(CreateMouseInput(0, 0, 0, NativeMethods.MOUSEEVENTF_LEFTUP));
+
+            if (pressedModifiers.Count > 0)
+            {
+                await Task.Delay(20, ct);
+            }
+        }
+        finally
+        {
+            while (pressedModifiers.Count > 0)
+            {
+                var (vk, extended) = pressedModifiers.Pop();
+                SendVirtualKey(vk, extended, keyUp: true);
+            }
+        }
+    }
+
+    public async Task DragAsync(
+        int startPhysicalX,
+        int startPhysicalY,
+        int endPhysicalX,
+        int endPhysicalY,
+        CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        MoveMouse(startPhysicalX, startPhysicalY);
+        await Task.Delay(25, ct);
 
         SendInputs(CreateMouseInput(0, 0, 0, NativeMethods.MOUSEEVENTF_LEFTDOWN));
-        await Task.Delay(25, ct);
-        SendInputs(CreateMouseInput(0, 0, 0, NativeMethods.MOUSEEVENTF_LEFTUP));
+        try
+        {
+            await Task.Delay(35, ct);
+
+            const int steps = 12;
+            for (int i = 1; i <= steps; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                double t = i / (double)steps;
+                int x = (int)Math.Round(startPhysicalX + (endPhysicalX - startPhysicalX) * t);
+                int y = (int)Math.Round(startPhysicalY + (endPhysicalY - startPhysicalY) * t);
+                MoveMouse(x, y);
+                await Task.Delay(15, ct);
+            }
+
+            await Task.Delay(30, ct);
+        }
+        finally
+        {
+            SendInputs(CreateMouseInput(0, 0, 0, NativeMethods.MOUSEEVENTF_LEFTUP));
+        }
     }
 
     public async Task DoubleClickAsync(int physicalX, int physicalY, CancellationToken ct)

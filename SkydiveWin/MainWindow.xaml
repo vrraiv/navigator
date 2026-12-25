@@ -190,21 +190,39 @@
                         Width="40"
                         Height="34"
                         Margin="8,0,0,0"
+                        Padding="0"
                         Background="#1E293B"
                         Foreground="#E2E8F0"
                         BorderBrush="#475569"
                         BorderThickness="1"
                         Cursor="Hand"
-                        ToolTip="Hold to talk"
+                        ToolTip="Click to toggle or hold to talk"
                         PreviewMouseLeftButtonDown="MicButton_PreviewMouseLeftButtonDown"
                         PreviewMouseLeftButtonUp="MicButton_PreviewMouseLeftButtonUp"
                         LostMouseCapture="MicButton_LostMouseCapture">
-                    <Path x:Name="MicIconPath"
-                          Width="14"
-                          Height="16"
-                          Stretch="Uniform"
-                          Fill="#E2E8F0"
-                          Data="M12,14 A3,3 0 0,0 15,11 V5 A3,3 0 0,0 9,5 V11 A3,3 0 0,0 12,14 Z M17.3,11 H15.8 C15.8,13.1 14.1,14.8 12,14.8 C9.9,14.8 8.2,13.1 8.2,11 H6.7 C6.7,13.6 8.6,15.8 11.2,16.2 V19 H8.5 V20.5 H15.5 V19 H12.8 V16.2 C15.4,15.8 17.3,13.6 17.3,11 Z" />
+                    <Grid Width="36" Height="30">
+                        <Path x:Name="MicIconPath"
+                              Width="14"
+                              Height="16"
+                              Stretch="Uniform"
+                              HorizontalAlignment="Center"
+                              VerticalAlignment="Center"
+                              Margin="0,0,0,2"
+                              Fill="#E2E8F0"
+                              Data="M12,14 A3,3 0 0,0 15,11 V5 A3,3 0 0,0 9,5 V11 A3,3 0 0,0 12,14 Z M17.3,11 H15.8 C15.8,13.1 14.1,14.8 12,14.8 C9.9,14.8 8.2,13.1 8.2,11 H6.7 C6.7,13.6 8.6,15.8 11.2,16.2 V19 H8.5 V20.5 H15.5 V19 H12.8 V16.2 C15.4,15.8 17.3,13.6 17.3,11 Z" />
+                        <Border x:Name="MicLevelBar"
+                                Height="3"
+                                CornerRadius="1.5"
+                                Margin="4,0,4,1"
+                                VerticalAlignment="Bottom"
+                                Background="#34D399"
+                                RenderTransformOrigin="0,0.5"
+                                Visibility="Collapsed">
+                            <Border.RenderTransform>
+                                <ScaleTransform x:Name="MicLevelScale" ScaleX="0.05" />
+                            </Border.RenderTransform>
+                        </Border>
+                    </Grid>
                 </Button>
 
                 <Button x:Name="StartStopButton"
@@ -224,7 +242,7 @@
                         Click="StartStopButton_Click" />
             </Grid>
 
-            <!-- Row 2: Dry Run Toggle, Test Overlay, and Kill-Switch Hint -->
+            <!-- Row 2: Dry Run Toggle, Review Voice, Continue, Test Overlay, and Shortcuts -->
             <WrapPanel Grid.Row="2"
                        Orientation="Horizontal"
                        VerticalAlignment="Center"
@@ -235,8 +253,33 @@
                           FontFamily="Segoe UI Variable Text, Segoe UI"
                           FontSize="11.5"
                           VerticalContentAlignment="Center"
-                          Margin="0,2,14,2"
+                          Margin="0,2,12,2"
                           Cursor="Hand" />
+
+                <CheckBox x:Name="ConfirmVoiceCheckBox"
+                          Content="Review Voice"
+                          Foreground="#CBD5E1"
+                          FontFamily="Segoe UI Variable Text, Segoe UI"
+                          FontSize="11.5"
+                          VerticalContentAlignment="Center"
+                          Margin="0,2,12,2"
+                          Cursor="Hand"
+                          ToolTip="Fill the instruction box from voice without auto-running so you can review or edit first" />
+
+                <Button x:Name="ContinueButton"
+                        Content="Continue"
+                        Visibility="Collapsed"
+                        Margin="0,2,8,2"
+                        Padding="10,2"
+                        Background="#0369A1"
+                        Foreground="#FFFFFF"
+                        BorderBrush="#38BDF8"
+                        BorderThickness="1"
+                        FontWeight="SemiBold"
+                        FontSize="11"
+                        Cursor="Hand"
+                        ToolTip="Resume the paused run for another batch of turns"
+                        Click="ContinueButton_Click" />
 
                 <Button x:Name="TestOverlayButton"
                         Content="Preview Overlay"

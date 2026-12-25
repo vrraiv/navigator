@@ -168,7 +168,7 @@ public partial class App : Application
             bool hasSysCache = json["system"]?[0]?["cache_control"]?["type"]?.GetValue<string>() == "ephemeral";
             var toolsArr = json["tools"]?.AsArray();
             bool hasToolCache = toolsArr is not null
-                             && toolsArr.Count == 9
+                             && toolsArr.Count == 11
                              && toolsArr[^1]?["cache_control"]?["type"]?.GetValue<string>() == "ephemeral";
             promptCacheVerified = hasSysCache && hasToolCache;
 

@@ -15,6 +15,7 @@ namespace SkydiveWin;
 public partial class OverlayWindow : Window
 {
     private IntPtr _hwnd;
+    private AgentRunState _currentState = AgentRunState.Idle;
 
     public OverlayWindow()
     {
@@ -133,6 +134,8 @@ public partial class OverlayWindow : Window
             return;
         }
 
+        _currentState = state;
+
         string label = state switch
         {
             AgentRunState.Listening => "Listening",
@@ -142,6 +145,7 @@ public partial class OverlayWindow : Window
             AgentRunState.Typing => isDryRun ? "Typing (Dry)" : "Typing",
             AgentRunState.Scrolling => isDryRun ? "Scrolling (Dry)" : "Scrolling",
             AgentRunState.Annotating => "Annotating",
+            AgentRunState.RunningCommand => isDryRun ? "Command (Dry)" : "Running command",
             AgentRunState.Waiting => "Waiting",
             AgentRunState.Stopped => "Stopped",
             _ => "Idle"
@@ -149,23 +153,47 @@ public partial class OverlayWindow : Window
 
         Color dotColor = state switch
         {
-            AgentRunState.Listening => Color.FromRgb(0xF4, 0x3F, 0x5E),    // Rose / recording red
-            AgentRunState.Transcribing => Color.FromRgb(0xF5, 0x9E, 0x0B), // Amber / transcribing
-            AgentRunState.Thinking => Color.FromRgb(0x38, 0xBD, 0xF8),     // Sky blue
+            AgentRunState.Listening => Color.FromRgb(0xF4, 0x3F, 0x5E),      // Rose / recording red
+            AgentRunState.Transcribing => Color.FromRgb(0xF5, 0x9E, 0x0B),   // Amber / transcribing
+            AgentRunState.Thinking => Color.FromRgb(0x38, 0xBD, 0xF8),       // Sky blue
             AgentRunState.Clicking => isDryRun
-                ? Color.FromRgb(0xFB, 0x92, 0x3C)                        // Orange for dry run
-                : Color.FromRgb(0x22, 0xD3, 0xEE),                       // Cyan
-            AgentRunState.Typing => Color.FromRgb(0x34, 0xD3, 0x99),     // Emerald
-            AgentRunState.Scrolling => Color.FromRgb(0xA7, 0x8B, 0xFA),  // Violet
-            AgentRunState.Annotating => Color.FromRgb(0xFB, 0xBF, 0x24), // Amber
-            AgentRunState.Waiting => Color.FromRgb(0x94, 0xA3, 0xB8),    // Slate
-            AgentRunState.Stopped => Color.FromRgb(0xF8, 0x71, 0x71),    // Red
-            _ => Color.FromRgb(0x64, 0x74, 0x8B)                         // Muted gray
+                ? Color.FromRgb(0xFB, 0x92, 0x3C)                            // Orange for dry run
+                : Color.FromRgb(0x22, 0xD3, 0xEE),                           // Cyan
+            AgentRunState.Typing => Color.FromRgb(0x34, 0xD3, 0x99),         // Emerald
+            AgentRunState.Scrolling => Color.FromRgb(0xA7, 0x8B, 0xFA),      // Violet
+            AgentRunState.Annotating => Color.FromRgb(0xFB, 0xBF, 0x24),     // Amber
+            AgentRunState.RunningCommand => Color.FromRgb(0x81, 0x8C, 0xF8), // Indigo
+            AgentRunState.Waiting => Color.FromRgb(0x94, 0xA3, 0xB8),        // Slate
+            AgentRunState.Stopped => Color.FromRgb(0xF8, 0x71, 0x71),        // Red
+            _ => Color.FromRgb(0x64, 0x74, 0x8B)                             // Muted gray
         };
 
         StatusStateText.Text = label;
         StatusDot.Fill = new SolidColorBrush(dotColor);
         StatusCostText.Text = $"${sessionCostUsd:F4}";
+    }
+
+    public void UpdateListeningLevel(double level)
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.InvokeAsync(() => UpdateListeningLevel(level));
+            return;
+        }
+
+        if (_currentState != AgentRunState.Listening)
+        {
+            return;
+        }
+
+        string meter = level switch
+        {
+            >= 0.65 => "Listening ▂▄▆",
+            >= 0.30 => "Listening ▂▄",
+            >= 0.08 => "Listening ▂",
+            _ => "Listening"
+        };
+        StatusStateText.Text = meter;
     }
 
     public void ClearAnnotations()

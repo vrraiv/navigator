@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Text;
 using System.Text.Json.Nodes;
 using SkydiveWin.Models;
 
@@ -18,6 +20,12 @@ public sealed class AgentController : IAgentController
 
     private TokenUsageSnapshot _sessionUsage = TokenUsageSnapshot.Zero;
     private int _runningFlag;
+    private List<JsonObject>? _resumableHistory;
+    private List<JsonObject>? _resumablePendingToolResults;
+    private string? _resumableInstruction;
+    private bool _resumableDryRun;
+    private IntPtr _resumablePreferredTargetWindow;
+    private int _completedTurnsSoFar;
 
     public AgentController(
         AppSettings settings,
@@ -38,16 +46,72 @@ public sealed class AgentController : IAgentController
     }
 
     public bool IsRunning => Interlocked.CompareExchange(ref _runningFlag, 0, 0) == 1;
+    public bool CanContinue => !IsRunning && _resumableHistory is { Count: > 0 } && !string.IsNullOrWhiteSpace(_resumableInstruction);
 
     public TokenUsageSnapshot SessionUsage => _sessionUsage;
 
     public event Action<string>? LogMessage;
     public event Action<AgentRunState, TokenUsageSnapshot, bool>? StateChanged;
 
-    public async Task RunAsync(
+    public Task RunAsync(
         string instruction,
         bool dryRun,
         IntPtr preferredTargetWindow,
+        CancellationToken cancellationToken)
+    {
+        ClearResumableState();
+        return ExecuteLoopAsync(
+            instruction,
+            dryRun,
+            preferredTargetWindow,
+            new List<JsonObject>(),
+            new List<JsonObject>(),
+            startTurnOffset: 0,
+            cancellationToken);
+    }
+
+    public Task ContinueAsync(CancellationToken cancellationToken)
+    {
+        if (!CanContinue || _resumableHistory is null || _resumablePendingToolResults is null || _resumableInstruction is null)
+        {
+            throw new InvalidOperationException("No paused run is available to continue.");
+        }
+
+        string instruction = _resumableInstruction;
+        bool dryRun = _resumableDryRun;
+        IntPtr targetWindow = _resumablePreferredTargetWindow;
+        var history = _resumableHistory;
+        var pending = _resumablePendingToolResults;
+        int offset = _completedTurnsSoFar;
+
+        ClearResumableState();
+        Log($"Continuing task for up to {_settings.MaxTurns} more turns: \"{instruction}\"");
+
+        return ExecuteLoopAsync(
+            instruction,
+            dryRun,
+            targetWindow,
+            history,
+            pending,
+            startTurnOffset: offset,
+            cancellationToken);
+    }
+
+    private void ClearResumableState()
+    {
+        _resumableHistory = null;
+        _resumablePendingToolResults = null;
+        _resumableInstruction = null;
+        _completedTurnsSoFar = 0;
+    }
+
+    private async Task ExecuteLoopAsync(
+        string instruction,
+        bool dryRun,
+        IntPtr preferredTargetWindow,
+        List<JsonObject> history,
+        List<JsonObject> pendingToolResults,
+        int startTurnOffset,
         CancellationToken cancellationToken)
     {
         if (Interlocked.Exchange(ref _runningFlag, 1) == 1)
@@ -64,16 +128,19 @@ public sealed class AgentController : IAgentController
                     "ANTHROPIC_API_KEY is not set. Export ANTHROPIC_API_KEY in your environment and try again.");
             }
 
-            _screenCapture.ResetDiffBaseline();
-            var history = new List<JsonObject>();
-            var pendingToolResults = new List<JsonObject>();
+            if (startTurnOffset == 0)
+            {
+                _screenCapture.ResetDiffBaseline();
+                Log(dryRun
+                    ? $"Starting DRY RUN (Overlay Only): \"{instruction}\""
+                    : $"Starting task: \"{instruction}\"");
+            }
+
             double runStartCost = _sessionUsage.EstimatedCostUsd;
+            int totalTurnBudget = startTurnOffset + _settings.MaxTurns;
+            int consecutiveTruncations = 0;
 
-            Log(dryRun
-                ? $"Starting DRY RUN (Overlay Only): \"{instruction}\""
-                : $"Starting task: \"{instruction}\"");
-
-            for (int turn = 1; turn <= _settings.MaxTurns; turn++)
+            for (int turn = startTurnOffset + 1; turn <= totalTurnBudget; turn++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
@@ -98,7 +165,7 @@ public sealed class AgentController : IAgentController
                     ? (string.IsNullOrWhiteSpace(uiContext.ProcessName) ? "Desktop" : uiContext.ProcessName)
                     : uiContext.WindowTitle;
 
-                Log($"Turn {turn}/{_settings.MaxTurns} · Screen {frame.ScaleMap.PhysicalWidth}×{frame.ScaleMap.PhysicalHeight} -> 1280×720 " +
+                Log($"Turn {turn}/{totalTurnBudget} · Screen {frame.ScaleMap.PhysicalWidth}×{frame.ScaleMap.PhysicalHeight} -> 1280×720 " +
                     $"(diff {frame.DiffFromPrevious:P1}) · UIA: {uiContext.Elements.Count} controls in \"{Truncate(windowDesc, 38)}\"");
 
                 // 2. Build user message (tool_result blocks MUST come first if replying to tool_use)
@@ -123,7 +190,7 @@ public sealed class AgentController : IAgentController
                 string statePrompt = BuildTurnContextText(
                     instruction,
                     turn,
-                    _settings.MaxTurns,
+                    totalTurnBudget,
                     dryRun,
                     frame,
                     uiContext);
@@ -179,10 +246,43 @@ public sealed class AgentController : IAgentController
 
                 if (response.ToolCalls.Count == 0)
                 {
+                    if (response.StopReason.Equals("max_tokens", StringComparison.OrdinalIgnoreCase))
+                    {
+                        consecutiveTruncations++;
+                        if (consecutiveTruncations <= 2 && turn < totalTurnBudget)
+                        {
+                            Log($"Model response hit max_tokens before emitting an action (retry {consecutiveTruncations}/2)...");
+                            if (response.RawAssistantContent.Count == 0)
+                            {
+                                // Keep alternating user/assistant turns valid before nudging on next iteration.
+                                history.Add(new JsonObject
+                                {
+                                    ["role"] = "assistant",
+                                    ["content"] = new JsonArray
+                                    {
+                                        new JsonObject
+                                        {
+                                            ["type"] = "text",
+                                            ["text"] = "(response truncated at max_tokens)"
+                                        }
+                                    }
+                                });
+                            }
+
+                            continue;
+                        }
+
+                        Log("Stopped: model response repeatedly truncated at max_tokens before emitting an action.");
+                        EmitState(AgentRunState.Stopped, dryRun);
+                        return;
+                    }
+
                     Log("Completed (no further tool actions requested).");
                     EmitState(AgentRunState.Idle, dryRun);
                     return;
                 }
+
+                consecutiveTruncations = 0;
 
                 // 5. Execute each tool call with 300ms visual overlay preview + UI settle wait
                 bool taskDone = false;
@@ -223,7 +323,15 @@ public sealed class AgentController : IAgentController
                 }
             }
 
-            Log($"Reached maximum turns ({_settings.MaxTurns}). Stopping.");
+            // Save conversation state so the user can click Continue to resume seamlessly.
+            _resumableHistory = history;
+            _resumablePendingToolResults = pendingToolResults;
+            _resumableInstruction = instruction;
+            _resumableDryRun = dryRun;
+            _resumablePreferredTargetWindow = preferredTargetWindow;
+            _completedTurnsSoFar = totalTurnBudget;
+
+            Log($"Reached turn limit ({totalTurnBudget}). Click Continue to resume for {_settings.MaxTurns} more turns.");
             EmitState(AgentRunState.Idle, dryRun);
         }
         finally
@@ -253,6 +361,8 @@ public sealed class AgentController : IAgentController
                     int mx = GetRequiredInt(input, "x");
                     int my = GetRequiredInt(input, "y");
                     string label = GetOptionalString(input, "label") ?? $"{name} ({mx},{my})";
+                    var modifiers = name == "click" ? GetOptionalStringList(input, "modifiers") : null;
+                    string modPrefix = modifiers is { Count: > 0 } ? string.Join("+", modifiers) + "+" : string.Empty;
                     var (px, py) = scaleMap.ModelToPhysical(mx, my);
 
                     OverlayAccent accent = dryRun
@@ -268,7 +378,7 @@ public sealed class AgentController : IAgentController
                     _overlayWindow.ShowTargetHighlight(
                         px,
                         py,
-                        dryRun ? $"[DRY] {label}" : label,
+                        dryRun ? $"[DRY] {modPrefix}{label}" : $"{modPrefix}{label}",
                         accent,
                         durationMs: dryRun ? 1300 : previewMs + 550);
 
@@ -276,12 +386,12 @@ public sealed class AgentController : IAgentController
 
                     if (dryRun)
                     {
-                        Log($"[DRY RUN] Would {name} \"{label}\" at model ({mx}, {my}) -> physical ({px}, {py})");
+                        Log($"[DRY RUN] Would {modPrefix}{name} \"{label}\" at model ({mx}, {my}) -> physical ({px}, {py})");
                         await Task.Delay(250, ct);
-                        return (BuildDryRunResult(name, mx, my), false, false);
+                        return (BuildDryRunResult(modPrefix + name, mx, my), false, false);
                     }
 
-                    Log($"{name} \"{label}\" at ({mx}, {my}) -> physical ({px}, {py})");
+                    Log($"{modPrefix}{name} \"{label}\" at ({mx}, {my}) -> physical ({px}, {py})");
                     if (name == "double_click")
                     {
                         await _inputService.DoubleClickAsync(px, py, ct);
@@ -292,11 +402,87 @@ public sealed class AgentController : IAgentController
                     }
                     else
                     {
-                        await _inputService.LeftClickAsync(px, py, ct);
+                        await _inputService.LeftClickAsync(px, py, ct, modifiers);
                     }
 
                     double settleDiff = await _screenCapture.WaitForUiSettleAsync(180, _settings.SettleDelayMs + 400, ct);
-                    return ($"Executed {name} at ({mx}, {my}) [physical ({px}, {py})]. UI settled (residual diff {settleDiff:P2}).", false, false);
+                    return ($"Executed {modPrefix}{name} at ({mx}, {my}) [physical ({px}, {py})]. UI settled (residual diff {settleDiff:P2}).", false, false);
+                }
+
+                case "drag":
+                {
+                    int sx = GetRequiredInt(input, "start_x");
+                    int sy = GetRequiredInt(input, "start_y");
+                    int ex = GetRequiredInt(input, "end_x");
+                    int ey = GetRequiredInt(input, "end_y");
+                    string label = GetOptionalString(input, "label") ?? $"Drag ({sx},{sy})->({ex},{ey})";
+
+                    var (psx, psy) = scaleMap.ModelToPhysical(sx, sy);
+                    var (pex, pey) = scaleMap.ModelToPhysical(ex, ey);
+                    int boxX = Math.Min(psx, pex);
+                    int boxY = Math.Min(psy, pey);
+                    int boxW = Math.Max(12, Math.Abs(pex - psx));
+                    int boxH = Math.Max(12, Math.Abs(pey - psy));
+
+                    EmitState(AgentRunState.Clicking, dryRun);
+                    _overlayWindow.ShowBoundingBox(
+                        boxX,
+                        boxY,
+                        boxW,
+                        boxH,
+                        dryRun ? $"[DRY] {label}" : label,
+                        dryRun ? OverlayAccent.DryRun : OverlayAccent.Click,
+                        durationMs: dryRun ? 1300 : previewMs + 600);
+
+                    await Task.Delay(previewMs, ct);
+
+                    if (dryRun)
+                    {
+                        Log($"[DRY RUN] Would drag \"{label}\" from ({sx}, {sy}) to ({ex}, {ey})");
+                        await Task.Delay(250, ct);
+                        return ($"Dry Run (Overlay Only) active: previewed drag from ({sx}, {sy}) to ({ex}, {ey}) without injecting mouse input.", false, false);
+                    }
+
+                    Log($"Dragging \"{label}\" from ({sx}, {sy}) to ({ex}, {ey})");
+                    await _inputService.DragAsync(psx, psy, pex, pey, ct);
+                    double settleDiff = await _screenCapture.WaitForUiSettleAsync(180, _settings.SettleDelayMs + 400, ct);
+                    return ($"Dragged from ({sx}, {sy}) to ({ex}, {ey}). UI settled (residual diff {settleDiff:P2}).", false, false);
+                }
+
+                case "run_powershell":
+                {
+                    string command = GetOptionalString(input, "command") ?? string.Empty;
+                    string reason = GetOptionalString(input, "reason") ?? "PowerShell operation";
+                    int timeoutSec = Math.Clamp(GetOptionalInt(input, "timeout_seconds") ?? 15, 5, 45);
+
+                    if (string.IsNullOrWhiteSpace(command))
+                    {
+                        return ("PowerShell command was empty.", true, false);
+                    }
+
+                    EmitState(AgentRunState.RunningCommand, dryRun);
+
+                    if (dryRun)
+                    {
+                        Log($"[DRY RUN] Would run PowerShell ({reason}): {Truncate(command.Replace('\n', ' '), 120)}");
+                        await Task.Delay(200, ct);
+                        return ($"Dry Run (Overlay Only) active: skipped running PowerShell command ({reason}).", false, false);
+                    }
+
+                    Log($"PowerShell ({reason}): {Truncate(command.Replace('\r', ' ').Replace('\n', ' '), 120)}");
+                    var (exitCode, outputText, timedOut) = await ExecutePowerShellAsync(command, timeoutSec, ct);
+
+                    string statusNote = timedOut
+                        ? $"Timed out after {timeoutSec}s."
+                        : $"ExitCode={exitCode}.";
+                    Log($"PowerShell finished ({statusNote} {outputText.Length} chars output).");
+
+                    bool isErr = timedOut || exitCode != 0;
+                    string resultBody = string.IsNullOrWhiteSpace(outputText)
+                        ? $"{statusNote} (no output)"
+                        : $"{statusNote}\n{outputText}";
+
+                    return (resultBody, isErr, false);
                 }
 
                 case "type_text":
@@ -535,6 +721,120 @@ public sealed class AgentController : IAgentController
         obj.TryGetPropertyValue(key, out JsonNode? node) && node is JsonValue val && val.TryGetValue<bool>(out bool b)
             ? b
             : null;
+
+    private static List<string>? GetOptionalStringList(JsonObject obj, string key)
+    {
+        if (!obj.TryGetPropertyValue(key, out JsonNode? node) || node is not JsonArray arr)
+        {
+            return null;
+        }
+
+        var list = new List<string>();
+        foreach (var item in arr)
+        {
+            if (item is JsonValue v && v.TryGetValue<string>(out string? s) && !string.IsNullOrWhiteSpace(s))
+            {
+                list.Add(s.Trim());
+            }
+        }
+
+        return list.Count > 0 ? list : null;
+    }
+
+    private static async Task<(int ExitCode, string Output, bool TimedOut)> ExecutePowerShellAsync(
+        string command,
+        int timeoutSeconds,
+        CancellationToken ct)
+    {
+        const int maxOutputChars = 4000;
+        string encodedCommand = Convert.ToBase64String(Encoding.Unicode.GetBytes(command));
+
+        var psi = new ProcessStartInfo
+        {
+            FileName = "powershell.exe",
+            Arguments = $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {encodedCommand}",
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
+        };
+
+        using var process = new Process { StartInfo = psi };
+        var stdout = new StringBuilder();
+        var stderr = new StringBuilder();
+
+        process.OutputDataReceived += (_, e) =>
+        {
+            if (e.Data is not null && stdout.Length < maxOutputChars)
+            {
+                stdout.AppendLine(e.Data);
+            }
+        };
+        process.ErrorDataReceived += (_, e) =>
+        {
+            if (e.Data is not null && stderr.Length < maxOutputChars)
+            {
+                stderr.AppendLine(e.Data);
+            }
+        };
+
+        process.Start();
+        process.BeginOutputReadLine();
+        process.BeginErrorReadLine();
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
+
+        bool timedOut = false;
+        try
+        {
+            await process.WaitForExitAsync(timeoutCts.Token);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            timedOut = true;
+            try
+            {
+                process.Kill(entireProcessTree: true);
+            }
+            catch
+            {
+                // Ignore kill errors if process already exited.
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            try
+            {
+                process.Kill(entireProcessTree: true);
+            }
+            catch
+            {
+                // Ignore kill errors on user cancellation.
+            }
+
+            throw;
+        }
+
+        string combined = stdout.ToString().Trim();
+        string errText = stderr.ToString().Trim();
+        if (!string.IsNullOrWhiteSpace(errText))
+        {
+            combined = string.IsNullOrWhiteSpace(combined)
+                ? $"STDERR:\n{errText}"
+                : $"{combined}\nSTDERR:\n{errText}";
+        }
+
+        if (combined.Length > maxOutputChars)
+        {
+            combined = combined[..maxOutputChars] + "\n...[output truncated]";
+        }
+
+        int exitCode = timedOut ? -1 : process.ExitCode;
+        return (exitCode, combined, timedOut);
+    }
 
     private static string Truncate(string value, int maxLen) =>
         string.IsNullOrEmpty(value) || value.Length <= maxLen

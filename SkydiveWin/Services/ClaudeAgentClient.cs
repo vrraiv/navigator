@@ -39,10 +39,12 @@ public sealed class ClaudeAgentClient : IDisposable
         1. All UIA element bounding boxes (x, y, width, height) are already scaled to the exact same 1280x720 coordinate space as the screenshot. When clicking an element, target its visual center (approximately x + width/2, y + height/2) verified against the screenshot.
         2. Prefer executing one clear action per turn so you can verify the visual outcome on the next screenshot. You may pass x and y directly to type_text to click-and-type into an input field in one step.
         3. Use standard Windows and browser keyboard shortcuts via press_key when faster and more reliable than pixel clicking (for example: 'Ctrl+L' to focus a browser address bar before type_text with press_enter=true, 'Ctrl+T' for a new tab, or 'Win' to search and launch an app).
-        4. Always include a short, clear label (2-4 words) on click, double_click, right_click, type_text, and draw_annotation calls so the transparent screen overlay shows the user what you are targeting.
-        5. If a previous click or key press produced 0.0% pixel change and the expected UI did not open, reconsider coordinates, try a keyboard shortcut (press_key), or inspect the UIA elements carefully rather than repeating identical failing clicks.
-        6. Use draw_annotation when asked to point out, highlight, or explain UI controls without clicking them.
-        7. Call done with a concise summary as soon as the user's instruction is satisfied, or if an action requires sensitive user confirmation (passwords, payments, destructive deletions) not explicitly authorized.
+        4. For multi-item GUI selection, use click with modifiers (e.g. modifiers: ["Shift"] for contiguous range selection or ["Ctrl"] to add items) or drag for box-selection instead of clicking and deleting items one by one.
+        5. For bulk file, shortcut, folder, or system inspection/cleanup tasks (for example: finding duplicate or broken desktop shortcuts, checking .lnk/.url targets, organizing many files), prefer run_powershell over opening dozens of GUI dialogs one by one. When deleting user files or shortcuts via PowerShell, ALWAYS move them to the Windows Recycle Bin using `[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($path, 'OnlyErrorDialogs', 'SendToRecycleBin')` (after `Add-Type -AssemblyName Microsoft.VisualBasic`) rather than permanent `Remove-Item`, unless permanent deletion was explicitly requested.
+        6. Always include a short, clear label (2-4 words) on click, double_click, right_click, drag, type_text, and draw_annotation calls so the transparent screen overlay shows the user what you are targeting.
+        7. If a previous click or key press produced 0.0% pixel change and the expected UI did not open, reconsider coordinates, try a keyboard shortcut (press_key), or inspect the UIA elements carefully rather than repeating identical failing clicks.
+        8. Use draw_annotation when asked to point out, highlight, or explain UI controls without clicking them.
+        9. Call done with a concise summary as soon as the user's instruction is satisfied, or if an action requires sensitive user confirmation (passwords, payments, irreversible deletions) not explicitly authorized.
         """;
 
     private readonly HttpClient _httpClient;
@@ -85,7 +87,7 @@ public sealed class ClaudeAgentClient : IDisposable
         var payload = new JsonObject
         {
             ["model"] = model,
-            ["max_tokens"] = 1024,
+            ["max_tokens"] = 8192,
             ["system"] = BuildCachedSystemBlocks(),
             ["tools"] = BuildCachedToolsArray(),
             ["messages"] = prunedMessages
@@ -143,11 +145,21 @@ public sealed class ClaudeAgentClient : IDisposable
         {
             CreateTool(
                 "click",
-                "Left-click at (x, y) in 1280x720 screen coordinates.",
+                "Left-click at (x, y) in 1280x720 screen coordinates. Optionally holds modifier keys like Shift or Ctrl during the click for multi-selection.",
                 new JsonObject
                 {
                     ["x"] = IntProp("X coordinate in 1280x720 screenshot space."),
                     ["y"] = IntProp("Y coordinate in 1280x720 screenshot space."),
+                    ["modifiers"] = new JsonObject
+                    {
+                        ["type"] = "array",
+                        ["items"] = new JsonObject
+                        {
+                            ["type"] = "string",
+                            ["enum"] = new JsonArray("Shift", "Ctrl", "Alt")
+                        },
+                        ["description"] = "Optional modifier keys held during the click (e.g. ['Shift'] for range select, ['Ctrl'] for toggle select)."
+                    },
                     ["label"] = StringProp("Short label displayed on the click-through overlay.")
                 },
                 required: ["x", "y"]),
@@ -226,6 +238,30 @@ public sealed class ClaudeAgentClient : IDisposable
                     ["duration_ms"] = IntProp("Display duration in milliseconds (default 1800).")
                 },
                 required: ["x", "y", "label"]),
+
+            CreateTool(
+                "drag",
+                "Click and drag with the left mouse button from (start_x, start_y) to (end_x, end_y) in 1280x720 screen coordinates (useful for box-selecting icons, moving windows, or dragging sliders).",
+                new JsonObject
+                {
+                    ["start_x"] = IntProp("Start X coordinate in 1280x720 space."),
+                    ["start_y"] = IntProp("Start Y coordinate in 1280x720 space."),
+                    ["end_x"] = IntProp("End X coordinate in 1280x720 space."),
+                    ["end_y"] = IntProp("End Y coordinate in 1280x720 space."),
+                    ["label"] = StringProp("Short label displayed on the click-through overlay.")
+                },
+                required: ["start_x", "start_y", "end_x", "end_y"]),
+
+            CreateTool(
+                "run_powershell",
+                "Run a local Windows PowerShell command for fast bulk file, desktop shortcut, or system inspection and operations (e.g., auditing .lnk/.url shortcuts for duplicates or broken targets and moving them safely to the Recycle Bin). Returns exit code, stdout, and stderr.",
+                new JsonObject
+                {
+                    ["command"] = StringProp("PowerShell script/command to execute."),
+                    ["reason"] = StringProp("Short explanation of what the command inspects or changes."),
+                    ["timeout_seconds"] = IntProp("Optional timeout in seconds (5-45, default 15).")
+                },
+                required: ["command", "reason"]),
 
             CreateTool(
                 "wait",

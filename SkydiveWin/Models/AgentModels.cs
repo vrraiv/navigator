@@ -10,6 +10,7 @@ public enum AgentRunState
     Typing,
     Scrolling,
     Annotating,
+    RunningCommand,
     Waiting,
     Stopped
 }
