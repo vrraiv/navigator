@@ -38,10 +38,11 @@ public sealed class ClaudeAgentClient : IDisposable
         Guidelines:
         1. All UIA element bounding boxes (x, y, width, height) are already scaled to the exact same 1280x720 coordinate space as the screenshot. When clicking an element, target its visual center (approximately x + width/2, y + height/2) verified against the screenshot.
         2. Prefer executing one clear action per turn so you can verify the visual outcome on the next screenshot. You may pass x and y directly to type_text to click-and-type into an input field in one step.
-        3. Always include a short, clear label (2-4 words) on click, double_click, right_click, type_text, and draw_annotation calls so the transparent screen overlay shows the user what you are targeting.
-        4. If a previous click or key press produced 0.0% pixel change and the expected UI did not open, reconsider coordinates, try a keyboard shortcut (press_key), or inspect the UIA elements carefully rather than repeating identical failing clicks.
-        5. Use draw_annotation when asked to point out, highlight, or explain UI controls without clicking them.
-        6. Call done with a concise summary as soon as the user's instruction is satisfied, or if an action requires sensitive user confirmation (passwords, payments, destructive deletions) not explicitly authorized.
+        3. Use standard Windows and browser keyboard shortcuts via press_key when faster and more reliable than pixel clicking (for example: 'Ctrl+L' to focus a browser address bar before type_text with press_enter=true, 'Ctrl+T' for a new tab, or 'Win' to search and launch an app).
+        4. Always include a short, clear label (2-4 words) on click, double_click, right_click, type_text, and draw_annotation calls so the transparent screen overlay shows the user what you are targeting.
+        5. If a previous click or key press produced 0.0% pixel change and the expected UI did not open, reconsider coordinates, try a keyboard shortcut (press_key), or inspect the UIA elements carefully rather than repeating identical failing clicks.
+        6. Use draw_annotation when asked to point out, highlight, or explain UI controls without clicking them.
+        7. Call done with a concise summary as soon as the user's instruction is satisfied, or if an action requires sensitive user confirmation (passwords, payments, destructive deletions) not explicitly authorized.
         """;
 
     private readonly HttpClient _httpClient;
@@ -336,14 +337,21 @@ public sealed class ClaudeAgentClient : IDisposable
                     continue;
                 }
 
-                rawContentClone.Add(JsonNode.Parse(block.ToJsonString())!);
                 string? type = block["type"]?.GetValue<string>();
 
+                // Omit prefix-bound 'thinking' / 'redacted_thinking' blocks from stored history:
+                // pruning older screenshots on later turns changes the conversation prefix, which would
+                // otherwise invalidate signed thinking blocks with HTTP 400.
                 if (type == "text")
                 {
                     string? text = block["text"]?.GetValue<string>();
                     if (!string.IsNullOrWhiteSpace(text))
                     {
+                        rawContentClone.Add(new JsonObject
+                        {
+                            ["type"] = "text",
+                            ["text"] = text
+                        });
                         textBlocks.Add(text.Trim());
                     }
                 }
@@ -354,6 +362,14 @@ public sealed class ClaudeAgentClient : IDisposable
                     JsonObject inputObj = block["input"] is JsonObject inp
                         ? JsonNode.Parse(inp.ToJsonString())!.AsObject()
                         : new JsonObject();
+
+                    rawContentClone.Add(new JsonObject
+                    {
+                        ["type"] = "tool_use",
+                        ["id"] = id,
+                        ["name"] = name,
+                        ["input"] = JsonNode.Parse(inputObj.ToJsonString())!.AsObject()
+                    });
 
                     toolCalls.Add(new ClaudeToolCall(id, name, inputObj));
                 }

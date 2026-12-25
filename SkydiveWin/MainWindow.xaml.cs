@@ -1,4 +1,5 @@
-using System.Collections.ObjectModel;
+using System.IO;
+using System.Text;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Interop;
@@ -15,8 +16,9 @@ public partial class MainWindow : Window
     private readonly AppSettings _settings;
     private readonly OverlayWindow _overlayWindow;
     private readonly KillSwitchService _killSwitch;
-    private readonly ObservableCollection<string> _logEntries = new();
+    private readonly List<string> _logEntries = new();
     private readonly DispatcherTimer _foregroundTracker;
+    private readonly string _logFilePath;
 
     private IAgentController? _agentController;
     private CancellationTokenSource? _runCts;
@@ -35,8 +37,8 @@ public partial class MainWindow : Window
         _settings = settings;
         _overlayWindow = new OverlayWindow();
         _killSwitch = new KillSwitchService();
+        _logFilePath = ResolveSessionLogFilePath();
 
-        ActionLogList.ItemsSource = _logEntries;
         ModelBadgeText.Text = _settings.Model;
 
         if (agentController is not null)
@@ -81,12 +83,26 @@ public partial class MainWindow : Window
 
         _hwnd = new WindowInteropHelper(this).Handle;
 
-        // Exclude MainWindow from screen captures so the agent never sees its own control bar.
-        IsExcludedFromCapture = NativeMethods.SetWindowDisplayAffinity(
-            _hwnd,
-            NativeMethods.WDA_EXCLUDEFROMCAPTURE);
+        // Keep MainWindow visible to user screenshot tools (Win+Shift+S) while idle;
+        // exclude from screen captures automatically while an agent run is executing.
+        SetCaptureExclusion(exclude: false);
 
         PositionFloatingBar();
+    }
+
+    public bool SetCaptureExclusion(bool exclude)
+    {
+        if (_hwnd == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        uint affinity = exclude
+            ? NativeMethods.WDA_EXCLUDEFROMCAPTURE
+            : NativeMethods.WDA_NONE;
+        bool ok = NativeMethods.SetWindowDisplayAffinity(_hwnd, affinity);
+        IsExcludedFromCapture = exclude && ok;
+        return ok;
     }
 
     private void OnLoaded(object sender, RoutedEventArgs e)
@@ -213,6 +229,21 @@ public partial class MainWindow : Window
         AppendLog($"Rendered click-through preview at physical ({cx}, {cy}).");
     }
 
+    private async void CopyLogButton_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            Clipboard.SetText(ActionLogTextBox.Text ?? string.Empty);
+            CopyLogButton.Content = "Copied!";
+            await Task.Delay(1200);
+            CopyLogButton.Content = "Copy Log";
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"Clipboard copy failed: {ex.Message}");
+        }
+    }
+
     private async Task StartAgentRunAsync()
     {
         string instruction = InstructionTextBox.Text.Trim();
@@ -236,11 +267,17 @@ public partial class MainWindow : Window
         _killSwitch.AttachCancellationSource(_runCts);
         SetRunningUiState(true);
 
+        // Hide MainWindow from DWM screen capture for the duration of the run so Claude never sees our UI,
+        // and wait two DWM frames (~35ms) before the first screenshot.
+        SetCaptureExclusion(exclude: true);
+
         // Return focus to the last active external application so keyboard actions target it cleanly.
         if (!dryRun && targetHwnd != IntPtr.Zero && NativeMethods.IsWindowVisible(targetHwnd))
         {
             NativeMethods.SetForegroundWindow(targetHwnd);
         }
+
+        await Task.Delay(40);
 
         try
         {
@@ -264,6 +301,8 @@ public partial class MainWindow : Window
         }
         finally
         {
+            // Restore normal display affinity when idle/stopped so Snipping Tool can capture MainWindow.
+            SetCaptureExclusion(exclude: false);
             _killSwitch.AttachCancellationSource(null);
             _runCts?.Dispose();
             _runCts = null;
@@ -353,12 +392,43 @@ public partial class MainWindow : Window
         string line = $"[{DateTime.Now:HH:mm:ss}] {message}";
         _logEntries.Add(line);
 
-        while (_logEntries.Count > 250)
+        while (_logEntries.Count > 300)
         {
             _logEntries.RemoveAt(0);
         }
 
-        ActionLogList.ScrollIntoView(line);
+        ActionLogTextBox.Text = string.Join(Environment.NewLine, _logEntries);
+        if (ActionLogTextBox.SelectionLength == 0)
+        {
+            ActionLogTextBox.CaretIndex = ActionLogTextBox.Text.Length;
+            ActionLogTextBox.ScrollToEnd();
+        }
+
+        try
+        {
+            File.AppendAllText(_logFilePath, line + Environment.NewLine, Encoding.UTF8);
+        }
+        catch
+        {
+            // Ignore disk logging failure.
+        }
+    }
+
+    private static string ResolveSessionLogFilePath()
+    {
+        try
+        {
+            string baseDir = Directory.Exists(Path.Combine(Directory.GetCurrentDirectory(), "SkydiveWin"))
+                ? Directory.GetCurrentDirectory()
+                : AppContext.BaseDirectory;
+            string logDir = Path.Combine(baseDir, "logs");
+            Directory.CreateDirectory(logDir);
+            return Path.Combine(logDir, "navigator.log");
+        }
+        catch
+        {
+            return Path.Combine(Path.GetTempPath(), "navigator.log");
+        }
     }
 
     public bool AreWindowControlsFullyWithinViewport()

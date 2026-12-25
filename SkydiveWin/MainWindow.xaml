@@ -217,7 +217,7 @@
 
                 <Button x:Name="TestOverlayButton"
                         Content="Preview Overlay"
-                        Margin="0,2,16,2"
+                        Margin="0,2,8,2"
                         Padding="9,2"
                         Background="#1E293B"
                         Foreground="#94A3B8"
@@ -228,6 +228,19 @@
                         ToolTip="Draw a sample click-through target highlight on the primary screen"
                         Click="TestOverlayButton_Click" />
 
+                <Button x:Name="CopyLogButton"
+                        Content="Copy Log"
+                        Margin="0,2,16,2"
+                        Padding="9,2"
+                        Background="#1E293B"
+                        Foreground="#94A3B8"
+                        BorderBrush="#334155"
+                        BorderThickness="1"
+                        FontSize="11"
+                        Cursor="Hand"
+                        ToolTip="Copy all log lines to the clipboard"
+                        Click="CopyLogButton_Click" />
+
                 <TextBlock Text="Kill switch: Ctrl+Shift+Esc or Esc×2"
                            Foreground="#64748B"
                            FontFamily="Segoe UI Variable Text, Segoe UI"
@@ -236,45 +249,27 @@
                            VerticalAlignment="Center" />
             </WrapPanel>
 
-            <!-- Row 3: Live Action Log (expands vertically and horizontally when window is resized/maximized) -->
+            <!-- Row 3: Selectable & Copyable Live Action Log -->
             <Border Grid.Row="3"
                     CornerRadius="7"
                     Background="#0B1120"
                     BorderBrush="#1E293B"
                     BorderThickness="1"
                     MinHeight="90">
-                <ListBox x:Name="ActionLogList"
+                <TextBox x:Name="ActionLogTextBox"
+                         IsReadOnly="True"
+                         IsReadOnlyCaretVisible="False"
+                         AcceptsReturn="True"
+                         TextWrapping="Wrap"
                          Background="Transparent"
                          BorderThickness="0"
                          Foreground="#CBD5E1"
+                         SelectionBrush="#0284C7"
                          FontFamily="Cascadia Mono, Consolas"
                          FontSize="11.5"
-                         ScrollViewer.HorizontalScrollBarVisibility="Disabled"
-                         ScrollViewer.VerticalScrollBarVisibility="Auto"
-                         Padding="6,4">
-                    <ListBox.ItemContainerStyle>
-                        <Style TargetType="ListBoxItem">
-                            <Setter Property="Padding" Value="4,1" />
-                            <Setter Property="Focusable" Value="False" />
-                            <Setter Property="Template">
-                                <Setter.Value>
-                                    <ControlTemplate TargetType="ListBoxItem">
-                                        <Border Padding="{TemplateBinding Padding}">
-                                            <ContentPresenter />
-                                        </Border>
-                                    </ControlTemplate>
-                                </Setter.Value>
-                            </Setter>
-                        </Style>
-                    </ListBox.ItemContainerStyle>
-                    <ListBox.ItemTemplate>
-                        <DataTemplate>
-                            <TextBlock Text="{Binding}"
-                                       TextWrapping="Wrap"
-                                       Foreground="#CBD5E1" />
-                        </DataTemplate>
-                    </ListBox.ItemTemplate>
-                </ListBox>
+                         VerticalScrollBarVisibility="Auto"
+                         HorizontalScrollBarVisibility="Disabled"
+                         Padding="8,6" />
             </Border>
         </Grid>
     </Border>

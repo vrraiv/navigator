@@ -63,9 +63,9 @@ public partial class App : Application
 
         try
         {
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(75));
             await agentController.RunAsync(
-                "Identify one visible interactive UI element or window area on screen, draw an overlay annotation or dry-run click preview on it with a short label, and then call done with a one-sentence summary of what you see.",
+                "Across 3 separate turns (strictly ONE draw_annotation call per turn), highlight 3 different visible areas or controls on screen with short labels. Then on turn 4, call done with a one-sentence summary.",
                 dryRun: true,
                 preferredTargetWindow: IntPtr.Zero,
                 cancellationToken: cts.Token);
@@ -125,7 +125,9 @@ public partial class App : Application
         bool clickThroughStyleOk = mainWindow.Overlay.IsClickThroughEnabled;
         bool hitPassThroughOk = hitHwnd != mainWindow.Overlay.Handle;
         bool hookOk = mainWindow.KillSwitch.IsHookInstalled;
-        bool excludeCaptureOk = mainWindow.IsExcludedFromCapture;
+        bool excludeEnableOk = mainWindow.SetCaptureExclusion(exclude: true) && mainWindow.IsExcludedFromCapture;
+        bool excludeDisableOk = mainWindow.SetCaptureExclusion(exclude: false) && !mainWindow.IsExcludedFromCapture;
+        bool excludeCaptureOk = excludeEnableOk && excludeDisableOk;
 
         double launchWidth = mainWindow.ActualWidth;
         double launchHeight = mainWindow.ActualHeight;
@@ -152,8 +154,9 @@ public partial class App : Application
         int expectedInputBytes = IntPtr.Size == 8 ? 40 : 28;
         bool inputStructSizeOk = InputService.NativeInputStructByteSize == expectedInputBytes;
 
-        // 5. Verify ClaudeAgentClient + AgentController end-to-end Dry Run loop (prompt caching + tool calling + cost accounting)
+        // 5. Verify ClaudeAgentClient + AgentController 4-turn Dry Run loop (prompt caching + signed thinking blocks + image pruning)
         bool promptCacheVerified = false;
+        bool noThinkingBlocksLeakedInHistory = true;
         int capturedRequests = 0;
         var mockHandler = new StubAnthropicHandler(reqBody =>
         {
@@ -166,23 +169,38 @@ public partial class App : Application
                              && toolsArr[^1]?["cache_control"]?["type"]?.GetValue<string>() == "ephemeral";
             promptCacheVerified = hasSysCache && hasToolCache;
 
-            if (capturedRequests == 1)
+            if (json["messages"] is JsonArray msgs)
             {
-                return """
+                foreach (var m in msgs)
                 {
-                  "id": "msg_test_1",
+                    if (m?["role"]?.GetValue<string>() == "assistant" && m["content"] is JsonArray arr)
+                    {
+                        if (arr.Any(b => b?["type"]?.GetValue<string>() is "thinking" or "redacted_thinking"))
+                        {
+                            noThinkingBlocksLeakedInHistory = false;
+                        }
+                    }
+                }
+            }
+
+            if (capturedRequests < 4)
+            {
+                return $$"""
+                {
+                  "id": "msg_test_{{capturedRequests}}",
                   "type": "message",
                   "role": "assistant",
                   "stop_reason": "tool_use",
                   "content": [
-                    { "type": "text", "text": "Previewing target click at screen center." },
-                    { "type": "tool_use", "id": "toolu_test_1", "name": "click", "input": { "x": 640, "y": 360, "label": "Center Target" } }
+                    { "type": "thinking", "thinking": "", "signature": "sig_bound_to_prefix_{{capturedRequests}}" },
+                    { "type": "text", "text": "Step {{capturedRequests}} preview." },
+                    { "type": "tool_use", "id": "toolu_test_{{capturedRequests}}", "name": "click", "input": { "x": 640, "y": 360, "label": "Target {{capturedRequests}}" } }
                   ],
                   "usage": {
                     "input_tokens": 900,
                     "output_tokens": 65,
-                    "cache_creation_input_tokens": 1400,
-                    "cache_read_input_tokens": 0
+                    "cache_creation_input_tokens": {{(capturedRequests == 1 ? 1400 : 0)}},
+                    "cache_read_input_tokens": {{(capturedRequests == 1 ? 0 : 1400)}}
                   }
                 }
                 """;
@@ -190,12 +208,13 @@ public partial class App : Application
 
             return """
             {
-              "id": "msg_test_2",
+              "id": "msg_test_4",
               "type": "message",
               "role": "assistant",
               "stop_reason": "tool_use",
               "content": [
-                { "type": "tool_use", "id": "toolu_test_2", "name": "done", "input": { "summary": "Dry-run preview verified." } }
+                { "type": "thinking", "thinking": "", "signature": "sig_bound_to_prefix_4" },
+                { "type": "tool_use", "id": "toolu_test_4", "name": "done", "input": { "summary": "4-turn Dry-run preview verified." } }
               ],
               "usage": {
                 "input_tokens": 850,
@@ -217,10 +236,11 @@ public partial class App : Application
             testClient,
             apiKeyProvider: () => "sk-ant-verify-stub");
 
-        await testController.RunAsync("Preview clicking center", dryRun: true, IntPtr.Zero, CancellationToken.None);
-        bool dryRunLoopOk = capturedRequests == 2
+        await testController.RunAsync("Preview 4 steps", dryRun: true, IntPtr.Zero, CancellationToken.None);
+        bool dryRunLoopOk = capturedRequests == 4
                          && promptCacheVerified
-                         && testController.SessionUsage.CacheReadInputTokens == 1400
+                         && noThinkingBlocksLeakedInHistory
+                         && testController.SessionUsage.CacheReadInputTokens == 4200
                          && testController.SessionUsage.EstimatedCostUsd > 0;
 
         bool allPassed = clickThroughStyleOk
