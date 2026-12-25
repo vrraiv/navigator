@@ -135,6 +135,8 @@ public partial class OverlayWindow : Window
 
         string label = state switch
         {
+            AgentRunState.Listening => "Listening",
+            AgentRunState.Transcribing => "Transcribing",
             AgentRunState.Thinking => "Thinking",
             AgentRunState.Clicking => isDryRun ? "Clicking (Dry)" : "Clicking",
             AgentRunState.Typing => isDryRun ? "Typing (Dry)" : "Typing",
@@ -147,7 +149,9 @@ public partial class OverlayWindow : Window
 
         Color dotColor = state switch
         {
-            AgentRunState.Thinking => Color.FromRgb(0x38, 0xBD, 0xF8),   // Sky blue
+            AgentRunState.Listening => Color.FromRgb(0xF4, 0x3F, 0x5E),    // Rose / recording red
+            AgentRunState.Transcribing => Color.FromRgb(0xF5, 0x9E, 0x0B), // Amber / transcribing
+            AgentRunState.Thinking => Color.FromRgb(0x38, 0xBD, 0xF8),     // Sky blue
             AgentRunState.Clicking => isDryRun
                 ? Color.FromRgb(0xFB, 0x92, 0x3C)                        // Orange for dry run
                 : Color.FromRgb(0x22, 0xD3, 0xEE),                       // Cyan

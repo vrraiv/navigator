@@ -3,6 +3,8 @@ namespace SkydiveWin.Models;
 public enum AgentRunState
 {
     Idle,
+    Listening,
+    Transcribing,
     Thinking,
     Clicking,
     Typing,

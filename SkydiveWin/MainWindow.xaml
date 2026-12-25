@@ -149,10 +149,11 @@
                 </StackPanel>
             </DockPanel>
 
-            <!-- Row 1: Instruction Input + Start/Stop Button -->
+            <!-- Row 1: Instruction Input + Hold-to-Talk Mic + Start/Stop Button -->
             <Grid Grid.Row="1" Margin="0,0,0,8">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
 
@@ -184,8 +185,30 @@
                                IsHitTestVisible="False" />
                 </Grid>
 
-                <Button x:Name="StartStopButton"
+                <Button x:Name="MicButton"
                         Grid.Column="1"
+                        Width="40"
+                        Height="34"
+                        Margin="8,0,0,0"
+                        Background="#1E293B"
+                        Foreground="#E2E8F0"
+                        BorderBrush="#475569"
+                        BorderThickness="1"
+                        Cursor="Hand"
+                        ToolTip="Hold to talk"
+                        PreviewMouseLeftButtonDown="MicButton_PreviewMouseLeftButtonDown"
+                        PreviewMouseLeftButtonUp="MicButton_PreviewMouseLeftButtonUp"
+                        LostMouseCapture="MicButton_LostMouseCapture">
+                    <Path x:Name="MicIconPath"
+                          Width="14"
+                          Height="16"
+                          Stretch="Uniform"
+                          Fill="#E2E8F0"
+                          Data="M12,14 A3,3 0 0,0 15,11 V5 A3,3 0 0,0 9,5 V11 A3,3 0 0,0 12,14 Z M17.3,11 H15.8 C15.8,13.1 14.1,14.8 12,14.8 C9.9,14.8 8.2,13.1 8.2,11 H6.7 C6.7,13.6 8.6,15.8 11.2,16.2 V19 H8.5 V20.5 H15.5 V19 H12.8 V16.2 C15.4,15.8 17.3,13.6 17.3,11 Z" />
+                </Button>
+
+                <Button x:Name="StartStopButton"
+                        Grid.Column="2"
                         Content="Start"
                         Width="92"
                         Height="34"
@@ -241,7 +264,8 @@
                         ToolTip="Copy all log lines to the clipboard"
                         Click="CopyLogButton_Click" />
 
-                <TextBlock Text="Kill switch: Ctrl+Shift+Esc or Esc×2"
+                <TextBlock x:Name="ShortcutHintText"
+                           Text="PTT: Hold RightAlt · Kill switch: Ctrl+Shift+Esc or Esc×2"
                            Foreground="#64748B"
                            FontFamily="Segoe UI Variable Text, Segoe UI"
                            FontSize="11"

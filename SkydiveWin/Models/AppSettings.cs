@@ -12,6 +12,8 @@ public sealed class AppSettings
     public int SettleDelayMs { get; set; } = 350;
     public int MaxUiElements { get; set; } = 60;
     public int JpegQuality { get; set; } = 75;
+    public string PushToTalkHotkey { get; set; } = "RightAlt";
+    public string WhisperModel { get; set; } = "auto";
     public double? InputCostPerMillionTokens { get; set; }
     public double? OutputCostPerMillionTokens { get; set; }
     public double? CacheWriteCostPerMillionTokens { get; set; }
@@ -61,6 +63,16 @@ public sealed class AppSettings
                     }
 
                     loaded.JpegQuality = Math.Clamp(loaded.JpegQuality, 30, 95);
+                    if (string.IsNullOrWhiteSpace(loaded.PushToTalkHotkey))
+                    {
+                        loaded.PushToTalkHotkey = "RightAlt";
+                    }
+
+                    if (string.IsNullOrWhiteSpace(loaded.WhisperModel))
+                    {
+                        loaded.WhisperModel = "auto";
+                    }
+
                     return loaded;
                 }
             }

@@ -16,37 +16,50 @@ public partial class MainWindow : Window
     private readonly AppSettings _settings;
     private readonly OverlayWindow _overlayWindow;
     private readonly KillSwitchService _killSwitch;
+    private readonly VoiceService _voiceService;
+    private readonly bool _ownsVoiceService;
     private readonly List<string> _logEntries = new();
     private readonly DispatcherTimer _foregroundTracker;
     private readonly string _logFilePath;
 
     private IAgentController? _agentController;
     private CancellationTokenSource? _runCts;
+    private CancellationTokenSource? _voiceCts;
+    private string? _activePttSource;
+    private bool _isVoiceListening;
+    private bool _isVoiceTranscribing;
     private IntPtr _hwnd;
     private IntPtr _lastExternalForegroundWindow;
 
     public MainWindow()
-        : this(AppSettings.Load(), null)
+        : this(AppSettings.Load(), null, null)
     {
     }
 
-    public MainWindow(AppSettings settings, IAgentController? agentController)
+    public MainWindow(AppSettings settings, IAgentController? agentController, VoiceService? voiceService = null)
     {
         InitializeComponent();
 
         _settings = settings;
         _overlayWindow = new OverlayWindow();
-        _killSwitch = new KillSwitchService();
+        _killSwitch = new KillSwitchService(_settings.PushToTalkHotkey);
+        _ownsVoiceService = voiceService is null;
+        _voiceService = voiceService ?? new VoiceService(_settings.WhisperModel);
         _logFilePath = ResolveSessionLogFilePath();
 
         ModelBadgeText.Text = _settings.Model;
+        MicButton.ToolTip = $"Hold to talk (or hold {_settings.PushToTalkHotkey})";
+        ShortcutHintText.Text = $"PTT: Hold {_settings.PushToTalkHotkey} · Kill switch: Ctrl+Shift+Esc or Esc×2";
 
         if (agentController is not null)
         {
             AttachAgentController(agentController);
         }
 
+        _voiceService.LogMessage += AppendLog;
         _killSwitch.Triggered += OnKillSwitchTriggered;
+        _killSwitch.PushToTalkPressed += OnGlobalPushToTalkPressed;
+        _killSwitch.PushToTalkReleased += OnGlobalPushToTalkReleased;
 
         _foregroundTracker = new DispatcherTimer
         {
@@ -115,6 +128,7 @@ public partial class MainWindow : Window
 
         bool hasKey = !string.IsNullOrWhiteSpace(AppSettings.ResolveAnthropicApiKey());
         AppendLog($"Navigator ready · Model: {_settings.Model} · MaxTurns: {_settings.MaxTurns}");
+        AppendLog($"Voice: {_voiceService.HardwareSummary}");
         if (!hasKey)
         {
             AppendLog("Warning: ANTHROPIC_API_KEY is not set in environment variables.");
@@ -197,10 +211,169 @@ public partial class MainWindow : Window
         {
             _killSwitch.TriggerManual("Stopped by user");
         }
-        else
+        else if (!_isVoiceListening && !_isVoiceTranscribing)
         {
             _ = StartAgentRunAsync();
         }
+    }
+
+    private void MicButton_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (!MicButton.IsEnabled || _runCts is not null || _isVoiceTranscribing)
+        {
+            return;
+        }
+
+        e.Handled = true;
+        MicButton.CaptureMouse();
+        BeginPushToTalk("button");
+    }
+
+    private void MicButton_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (MicButton.IsMouseCaptured)
+        {
+            MicButton.ReleaseMouseCapture();
+        }
+
+        if (_isVoiceListening && _activePttSource == "button")
+        {
+            e.Handled = true;
+            _ = EndPushToTalkAsync("button");
+        }
+    }
+
+    private void MicButton_LostMouseCapture(object sender, MouseEventArgs e)
+    {
+        if (_isVoiceListening && _activePttSource == "button")
+        {
+            _ = EndPushToTalkAsync("button");
+        }
+    }
+
+    private void OnGlobalPushToTalkPressed()
+    {
+        Dispatcher.InvokeAsync(() => BeginPushToTalk("hotkey"));
+    }
+
+    private void OnGlobalPushToTalkReleased()
+    {
+        Dispatcher.InvokeAsync(() => _ = EndPushToTalkAsync("hotkey"));
+    }
+
+    private void BeginPushToTalk(string source)
+    {
+        if (_runCts is not null || _isVoiceListening || _isVoiceTranscribing)
+        {
+            return;
+        }
+
+        try
+        {
+            if (!_voiceService.StartRecording())
+            {
+                return;
+            }
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"Microphone error: {ex.Message}");
+            return;
+        }
+
+        _isVoiceListening = true;
+        _activePttSource = source;
+
+        var usage = _agentController?.SessionUsage ?? TokenUsageSnapshot.Zero;
+        bool dryRun = DryRunCheckBox.IsChecked == true;
+        _overlayWindow.UpdateStatus(AgentRunState.Listening, usage.EstimatedCostUsd, dryRun);
+        UpdateHeaderState(AgentRunState.Listening, usage, dryRun);
+        UpdateMicButtonVisual();
+        AppendLog(source == "hotkey"
+            ? $"Listening ({_settings.PushToTalkHotkey} held)..."
+            : "Listening (Mic button held)...");
+    }
+
+    private async Task EndPushToTalkAsync(string source)
+    {
+        if (!_isVoiceListening || _activePttSource != source)
+        {
+            return;
+        }
+
+        _isVoiceListening = false;
+        _activePttSource = null;
+        _isVoiceTranscribing = true;
+
+        var usage = _agentController?.SessionUsage ?? TokenUsageSnapshot.Zero;
+        bool dryRun = DryRunCheckBox.IsChecked == true;
+        _overlayWindow.UpdateStatus(AgentRunState.Transcribing, usage.EstimatedCostUsd, dryRun);
+        UpdateHeaderState(AgentRunState.Transcribing, usage, dryRun);
+        UpdateMicButtonVisual();
+
+        var localCts = new CancellationTokenSource();
+        _voiceCts = localCts;
+        _killSwitch.AttachCancellationSource(localCts);
+
+        string transcript = string.Empty;
+        bool cancelled = false;
+        Exception? failure = null;
+
+        try
+        {
+            transcript = await _voiceService.StopRecordingAndTranscribeAsync(localCts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            cancelled = true;
+        }
+        catch (Exception ex)
+        {
+            failure = ex;
+        }
+        finally
+        {
+            if (ReferenceEquals(_voiceCts, localCts))
+            {
+                _killSwitch.AttachCancellationSource(null);
+                _voiceCts = null;
+            }
+
+            localCts.Dispose();
+            _isVoiceTranscribing = false;
+            UpdateMicButtonVisual();
+        }
+
+        usage = _agentController?.SessionUsage ?? TokenUsageSnapshot.Zero;
+        dryRun = DryRunCheckBox.IsChecked == true;
+
+        if (cancelled)
+        {
+            _overlayWindow.UpdateStatus(AgentRunState.Stopped, usage.EstimatedCostUsd, dryRun);
+            UpdateHeaderState(AgentRunState.Stopped, usage, dryRun);
+            AppendLog("Voice transcription cancelled.");
+            return;
+        }
+
+        if (failure is not null)
+        {
+            _overlayWindow.UpdateStatus(AgentRunState.Idle, usage.EstimatedCostUsd, dryRun);
+            UpdateHeaderState(AgentRunState.Idle, usage, dryRun);
+            AppendLog($"Voice transcription failed: {failure.Message}");
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(transcript))
+        {
+            _overlayWindow.UpdateStatus(AgentRunState.Idle, usage.EstimatedCostUsd, dryRun);
+            UpdateHeaderState(AgentRunState.Idle, usage, dryRun);
+            AppendLog("No speech detected.");
+            return;
+        }
+
+        InstructionTextBox.Text = transcript;
+        AppendLog($"Voice transcript: \"{transcript}\"");
+        await StartAgentRunAsync();
     }
 
     private void TestOverlayButton_Click(object sender, RoutedEventArgs e)
@@ -314,6 +487,14 @@ public partial class MainWindow : Window
     {
         Dispatcher.InvokeAsync(() =>
         {
+            if (_isVoiceListening)
+            {
+                _voiceService.CancelRecording();
+                _isVoiceListening = false;
+                _activePttSource = null;
+                UpdateMicButtonVisual();
+            }
+
             _overlayWindow.ClearAnnotations();
             double cost = _agentController?.SessionUsage.EstimatedCostUsd ?? 0.0;
             bool dryRun = DryRunCheckBox.IsChecked == true;
@@ -337,12 +518,14 @@ public partial class MainWindow : Window
 
     private void UpdateHeaderState(AgentRunState state, TokenUsageSnapshot usage, bool dryRun)
     {
-        HeaderStateLabel.Text = dryRun && state is not (AgentRunState.Idle or AgentRunState.Stopped)
+        HeaderStateLabel.Text = dryRun && state is not (AgentRunState.Idle or AgentRunState.Stopped or AgentRunState.Listening or AgentRunState.Transcribing)
             ? $"{state} (Dry)"
             : state.ToString();
 
         Color dot = state switch
         {
+            AgentRunState.Listening => Color.FromRgb(0xF4, 0x3F, 0x5E),
+            AgentRunState.Transcribing => Color.FromRgb(0xF5, 0x9E, 0x0B),
             AgentRunState.Thinking => Color.FromRgb(0x38, 0xBD, 0xF8),
             AgentRunState.Clicking => dryRun ? Color.FromRgb(0xFB, 0x92, 0x3C) : Color.FromRgb(0x22, 0xD3, 0xEE),
             AgentRunState.Typing => Color.FromRgb(0x34, 0xD3, 0x99),
@@ -366,6 +549,7 @@ public partial class MainWindow : Window
     {
         InstructionTextBox.IsEnabled = !running;
         DryRunCheckBox.IsEnabled = !running;
+        UpdateMicButtonVisual();
 
         if (running)
         {
@@ -378,6 +562,31 @@ public partial class MainWindow : Window
             StartStopButton.Content = "Start";
             StartStopButton.Background = new SolidColorBrush(Color.FromRgb(0x02, 0x84, 0xC7));
             StartStopButton.BorderBrush = new SolidColorBrush(Color.FromRgb(0x38, 0xBD, 0xF8));
+        }
+    }
+
+    private void UpdateMicButtonVisual()
+    {
+        bool agentRunning = _runCts is not null;
+        MicButton.IsEnabled = !agentRunning && !_isVoiceTranscribing;
+
+        if (_isVoiceListening)
+        {
+            MicButton.Background = new SolidColorBrush(Color.FromRgb(0xDC, 0x26, 0x26));
+            MicButton.BorderBrush = new SolidColorBrush(Color.FromRgb(0xF8, 0x71, 0x71));
+            MicIconPath.Fill = Brushes.White;
+        }
+        else if (_isVoiceTranscribing)
+        {
+            MicButton.Background = new SolidColorBrush(Color.FromRgb(0xB4, 0x53, 0x09));
+            MicButton.BorderBrush = new SolidColorBrush(Color.FromRgb(0xFB, 0xBF, 0x24));
+            MicIconPath.Fill = Brushes.White;
+        }
+        else
+        {
+            MicButton.Background = new SolidColorBrush(Color.FromRgb(0x1E, 0x29, 0x3B));
+            MicButton.BorderBrush = new SolidColorBrush(Color.FromRgb(0x47, 0x55, 0x69));
+            MicIconPath.Fill = new SolidColorBrush(Color.FromRgb(0xE2, 0xE8, 0xF0));
         }
     }
 
@@ -460,6 +669,18 @@ public partial class MainWindow : Window
     private void OnClosed(object? sender, EventArgs e)
     {
         _foregroundTracker.Stop();
+        _voiceService.LogMessage -= AppendLog;
+        _voiceService.CancelRecording();
+        _voiceCts?.Cancel();
+        _voiceCts?.Dispose();
+        _voiceCts = null;
+        if (_ownsVoiceService)
+        {
+            _voiceService.Dispose();
+        }
+
+        _killSwitch.PushToTalkPressed -= OnGlobalPushToTalkPressed;
+        _killSwitch.PushToTalkReleased -= OnGlobalPushToTalkReleased;
         _killSwitch.TriggerManual("Window closed");
         _killSwitch.Dispose();
         _overlayWindow.Close();

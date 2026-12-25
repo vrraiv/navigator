@@ -13,6 +13,7 @@ namespace SkydiveWin;
 public partial class App : Application
 {
     private ClaudeAgentClient? _claudeClient;
+    private VoiceService? _voiceService;
 
     protected override async void OnStartup(StartupEventArgs e)
     {
@@ -23,8 +24,9 @@ public partial class App : Application
         var uiAutomation = new UiAutomationService(settings.MaxUiElements);
         var inputService = new InputService();
         _claudeClient = new ClaudeAgentClient();
+        _voiceService = new VoiceService(settings.WhisperModel);
 
-        var mainWindow = new MainWindow(settings, agentController: null);
+        var mainWindow = new MainWindow(settings, agentController: null, voiceService: _voiceService);
         var agentController = new AgentController(
             settings,
             screenCapture,
@@ -98,6 +100,7 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        _voiceService?.Dispose();
         _claudeClient?.Dispose();
         base.OnExit(e);
     }

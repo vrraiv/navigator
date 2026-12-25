@@ -1,15 +1,17 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Windows.Input;
 using SkydiveWin.Interop;
 
 namespace SkydiveWin.Services;
 
 /// <summary>
 /// Global low-level keyboard hook (WH_KEYBOARD_LL) watching for:
-/// 1) Ctrl + Shift + Esc
-/// 2) Double-tap Esc within 450ms
-/// Immediately cancels the active CancellationTokenSource and raises Triggered.
-/// Ignores synthetic (LLKHF_INJECTED) keystrokes so agent-injected Escape keys do not self-trigger.
+/// 1) Ctrl + Shift + Esc (kill-switch)
+/// 2) Double-tap Esc within 450ms (kill-switch)
+/// 3) Push-to-Talk hotkey hold/release (configurable, default RightAlt)
+/// Immediately cancels the active CancellationTokenSource and raises Triggered on kill-switch.
+/// Ignores synthetic (LLKHF_INJECTED) keystrokes so agent-injected keys do not self-trigger.
 /// </summary>
 public sealed class KillSwitchService : IDisposable
 {
@@ -17,19 +19,24 @@ public sealed class KillSwitchService : IDisposable
 
     private readonly NativeMethods.LowLevelKeyboardProc _hookCallback;
     private readonly object _sync = new();
+    private readonly uint _pushToTalkVk;
     private IntPtr _hookId = IntPtr.Zero;
     private CancellationTokenSource? _activeCts;
     private long _lastEscapeTickMs;
+    private int _pushToTalkHeld;
     private bool _disposed;
 
     public event Action<string>? Triggered;
+    public event Action? PushToTalkPressed;
+    public event Action? PushToTalkReleased;
 
     public bool IsHookInstalled => _hookId != IntPtr.Zero;
 
-    public KillSwitchService()
+    public KillSwitchService(string? pushToTalkHotkey = null)
     {
         // Keep a rooted delegate reference so GC never collects the unmanaged hook callback.
         _hookCallback = HookCallback;
+        _pushToTalkVk = ResolveVirtualKey(pushToTalkHotkey);
     }
 
     public void Install()
@@ -68,34 +75,57 @@ public sealed class KillSwitchService : IDisposable
         if (nCode >= 0)
         {
             int msg = wParam.ToInt32();
-            if (msg is NativeMethods.WM_KEYDOWN or NativeMethods.WM_SYSKEYDOWN)
+            bool isKeyDown = msg is NativeMethods.WM_KEYDOWN or NativeMethods.WM_SYSKEYDOWN;
+            bool isKeyUp = msg is NativeMethods.WM_KEYUP or NativeMethods.WM_SYSKEYUP;
+
+            if (isKeyDown || isKeyUp)
             {
                 var info = Marshal.PtrToStructure<NativeMethods.KBDLLHOOKSTRUCT>(lParam);
 
                 // Only respond to physical hardware key presses, not our own SendInput keystrokes.
                 bool isInjected = (info.flags & NativeMethods.LLKHF_INJECTED) != 0;
-                if (!isInjected && info.vkCode == NativeMethods.VK_ESCAPE)
+                if (!isInjected)
                 {
-                    bool ctrlDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_CONTROL) & 0x8000) != 0;
-                    bool shiftDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_SHIFT) & 0x8000) != 0;
+                    if (isKeyDown && info.vkCode == NativeMethods.VK_ESCAPE)
+                    {
+                        bool ctrlDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_CONTROL) & 0x8000) != 0;
+                        bool shiftDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_SHIFT) & 0x8000) != 0;
 
-                    if (ctrlDown && shiftDown)
-                    {
-                        _lastEscapeTickMs = 0;
-                        FireKillSwitch("Ctrl+Shift+Esc kill-switch");
-                    }
-                    else
-                    {
-                        long now = Environment.TickCount64;
-                        long delta = now - _lastEscapeTickMs;
-                        if (_lastEscapeTickMs > 0 && delta is > 25 and <= DoubleTapWindowMs)
+                        if (ctrlDown && shiftDown)
                         {
                             _lastEscapeTickMs = 0;
-                            FireKillSwitch("Double-tap Esc kill-switch");
+                            FireKillSwitch("Ctrl+Shift+Esc kill-switch");
                         }
                         else
                         {
-                            _lastEscapeTickMs = now;
+                            long now = Environment.TickCount64;
+                            long delta = now - _lastEscapeTickMs;
+                            if (_lastEscapeTickMs > 0 && delta is > 25 and <= DoubleTapWindowMs)
+                            {
+                                _lastEscapeTickMs = 0;
+                                FireKillSwitch("Double-tap Esc kill-switch");
+                            }
+                            else
+                            {
+                                _lastEscapeTickMs = now;
+                            }
+                        }
+                    }
+                    else if (_pushToTalkVk != 0 && info.vkCode == _pushToTalkVk)
+                    {
+                        if (isKeyDown)
+                        {
+                            if (Interlocked.CompareExchange(ref _pushToTalkHeld, 1, 0) == 0)
+                            {
+                                DispatchPushToTalkEvent(PushToTalkPressed);
+                            }
+                        }
+                        else if (isKeyUp)
+                        {
+                            if (Interlocked.Exchange(ref _pushToTalkHeld, 0) == 1)
+                            {
+                                DispatchPushToTalkEvent(PushToTalkReleased);
+                            }
                         }
                     }
                 }
@@ -135,6 +165,94 @@ public sealed class KillSwitchService : IDisposable
                 cb(r);
             }, (handler, reason));
         }
+    }
+
+    private static void DispatchPushToTalkEvent(Action? handler)
+    {
+        if (handler is null)
+        {
+            return;
+        }
+
+        ThreadPool.UnsafeQueueUserWorkItem(static state =>
+        {
+            ((Action)state!)();
+        }, handler);
+    }
+
+    private static uint ResolveVirtualKey(string? hotkeyName)
+    {
+        if (string.IsNullOrWhiteSpace(hotkeyName))
+        {
+            return NativeMethods.VK_RMENU;
+        }
+
+        string normalized = hotkeyName
+            .Trim()
+            .Replace(" ", string.Empty, StringComparison.Ordinal)
+            .Replace("_", string.Empty, StringComparison.Ordinal)
+            .Replace("-", string.Empty, StringComparison.Ordinal)
+            .ToUpperInvariant();
+
+        switch (normalized)
+        {
+            case "RIGHTALT":
+            case "RALT":
+            case "RMENU":
+            case "ALTGR":
+                return NativeMethods.VK_RMENU;
+            case "LEFTALT":
+            case "LALT":
+            case "LMENU":
+                return NativeMethods.VK_LMENU;
+            case "RIGHTCTRL":
+            case "RIGHTCONTROL":
+            case "RCTRL":
+            case "RCONTROL":
+                return NativeMethods.VK_RCONTROL;
+            case "LEFTCTRL":
+            case "LEFTCONTROL":
+            case "LCTRL":
+            case "LCONTROL":
+                return NativeMethods.VK_LCONTROL;
+            case "RIGHTSHIFT":
+            case "RSHIFT":
+                return NativeMethods.VK_RSHIFT;
+            case "LEFTSHIFT":
+            case "LSHIFT":
+                return NativeMethods.VK_LSHIFT;
+            case "CAPSLOCK":
+            case "CAPITAL":
+                return 0x14;
+            case "SCROLLLOCK":
+            case "SCROLL":
+                return 0x91;
+            case "PAUSE":
+                return 0x13;
+            case "INSERT":
+            case "INS":
+                return 0x2D;
+            case "SPACE":
+            case "SPACEBAR":
+                return 0x20;
+            case "BACKTICK":
+            case "GRAVE":
+            case "TILDE":
+            case "OEM3":
+            case "OEMTILDE":
+                return 0xC0;
+        }
+
+        if (Enum.TryParse<Key>(hotkeyName.Trim(), ignoreCase: true, out var wpfKey))
+        {
+            int vk = KeyInterop.VirtualKeyFromKey(wpfKey);
+            if (vk > 0)
+            {
+                return (uint)vk;
+            }
+        }
+
+        return NativeMethods.VK_RMENU;
     }
 
     public void Dispose()
