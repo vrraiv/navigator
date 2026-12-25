@@ -127,6 +127,15 @@ public partial class App : Application
         bool hookOk = mainWindow.KillSwitch.IsHookInstalled;
         bool excludeCaptureOk = mainWindow.IsExcludedFromCapture;
 
+        double launchWidth = mainWindow.ActualWidth;
+        double launchHeight = mainWindow.ActualHeight;
+        bool buttonsReachableAtLaunch = mainWindow.AreWindowControlsFullyWithinViewport();
+
+        mainWindow.Width = mainWindow.MinWidth;
+        await Task.Delay(60);
+        bool buttonsReachableAtMinWidth = mainWindow.AreWindowControlsFullyWithinViewport();
+        bool windowControlsOk = buttonsReachableAtLaunch && buttonsReachableAtMinWidth;
+
         // 2. Verify ScreenCaptureService (1280x720 JPEG, pixel diff, DPI coordinate round-trip)
         screenCapture.ResetDiffBaseline();
         var frame1 = screenCapture.CapturePrimaryMonitor();
@@ -218,6 +227,7 @@ public partial class App : Application
                       && hitPassThroughOk
                       && hookOk
                       && excludeCaptureOk
+                      && windowControlsOk
                       && jpegValid
                       && coordRoundTripOk
                       && uiaCapOk
@@ -231,6 +241,7 @@ public partial class App : Application
             $"WindowFromPointPassedThrough={hitPassThroughOk} (Overlay=0x{mainWindow.Overlay.Handle:X}, Hit=0x{hitHwnd:X})",
             $"KillSwitchHookInstalled={hookOk}",
             $"MainWindowExcludedFromCapture={excludeCaptureOk}",
+            $"WindowControlsReachable={windowControlsOk} (launch={launchWidth:F0}x{launchHeight:F0}:{buttonsReachableAtLaunch}, minWidth={mainWindow.MinWidth:F0}:{buttonsReachableAtMinWidth})",
             $"JpegCapture1280x720Valid={jpegValid} ({frame1.JpegBytes.Length} bytes, consecutiveDiff={frame2.DiffFromPrevious:P3})",
             $"CoordinateMappingOk={coordRoundTripOk} ((640,360)->({mappedPhysX},{mappedPhysY}) on {bounds.Width}x{bounds.Height})",
             $"UiAutomationExtractOk={uiaCapOk} (window='{uiContext.WindowTitle}', proc='{uiContext.ProcessName}', elements={uiContext.Elements.Count})",

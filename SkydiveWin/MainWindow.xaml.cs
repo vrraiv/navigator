@@ -53,6 +53,7 @@ public partial class MainWindow : Window
         _foregroundTracker.Tick += TrackExternalForegroundWindow;
 
         Loaded += OnLoaded;
+        StateChanged += OnWindowStateChanged;
         Closed += OnClosed;
     }
 
@@ -109,8 +110,18 @@ public partial class MainWindow : Window
     private void PositionFloatingBar()
     {
         var workArea = SystemParameters.WorkArea;
-        Left = workArea.Left + (workArea.Width - Width) / 2.0;
-        Top = workArea.Top + 14;
+        double targetWidth = Math.Clamp(Math.Round(workArea.Width * 0.62), MinWidth, Math.Max(MinWidth, Math.Min(920, workArea.Width - 32)));
+        double targetHeight = Math.Clamp(340, MinHeight, Math.Max(MinHeight, workArea.Height - 48));
+
+        Width = targetWidth;
+        Height = targetHeight;
+        Left = Math.Max(workArea.Left + 16, workArea.Left + (workArea.Width - targetWidth) / 2.0);
+        Top = Math.Max(workArea.Top + 12, workArea.Top + 16);
+    }
+
+    private void OnWindowStateChanged(object? sender, EventArgs e)
+    {
+        MaximizeRestoreButton.Content = WindowState == WindowState.Maximized ? "❐" : "□";
     }
 
     private void TrackExternalForegroundWindow(object? sender, EventArgs e)
@@ -128,17 +139,16 @@ public partial class MainWindow : Window
         }
     }
 
-    private void Header_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
-    {
-        if (e.ButtonState == MouseButtonState.Pressed)
-        {
-            DragMove();
-        }
-    }
-
     private void MinimizeButton_Click(object sender, RoutedEventArgs e)
     {
         WindowState = WindowState.Minimized;
+    }
+
+    private void MaximizeRestoreButton_Click(object sender, RoutedEventArgs e)
+    {
+        WindowState = WindowState == WindowState.Maximized
+            ? WindowState.Normal
+            : WindowState.Maximized;
     }
 
     private void CloseButton_Click(object sender, RoutedEventArgs e)
@@ -349,6 +359,32 @@ public partial class MainWindow : Window
         }
 
         ActionLogList.ScrollIntoView(line);
+    }
+
+    public bool AreWindowControlsFullyWithinViewport()
+    {
+        UpdateLayout();
+        if (ActualWidth <= 0 || ActualHeight <= 0)
+        {
+            return false;
+        }
+
+        FrameworkElement[] buttons = [MinimizeButton, MaximizeRestoreButton, CloseButton];
+        foreach (var btn in buttons)
+        {
+            if (btn.ActualWidth < 20 || btn.ActualHeight < 18)
+            {
+                return false;
+            }
+
+            Rect rect = btn.TransformToAncestor(this).TransformBounds(new Rect(0, 0, btn.ActualWidth, btn.ActualHeight));
+            if (rect.Left < 0 || rect.Top < 0 || rect.Right > ActualWidth + 0.5 || rect.Bottom > ActualHeight + 0.5)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private void OnClosed(object? sender, EventArgs e)
