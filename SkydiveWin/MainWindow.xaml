@@ -1,0 +1,255 @@
+<Window x:Class="SkydiveWin.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Navigator"
+        Width="620"
+        SizeToContent="Height"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        Topmost="True"
+        ResizeMode="NoResize">
+    <Border Margin="10"
+            CornerRadius="12"
+            Background="#F20F172A"
+            BorderBrush="#3F94A3B8"
+            BorderThickness="1">
+        <Border.Effect>
+            <DropShadowEffect BlurRadius="18"
+                              ShadowDepth="4"
+                              Opacity="0.45"
+                              Color="#000000" />
+        </Border.Effect>
+
+        <Grid Margin="14,10,14,12">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+
+            <!-- Row 0: Draggable Title & Telemetry Strip -->
+            <Grid Grid.Row="0"
+                  Background="Transparent"
+                  MouseLeftButtonDown="Header_MouseLeftButtonDown"
+                  Margin="0,0,0,8">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <!-- Brand + Live State -->
+                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Ellipse x:Name="HeaderStatusDot"
+                             Width="8"
+                             Height="8"
+                             Fill="#64748B"
+                             Margin="0,0,7,0"
+                             VerticalAlignment="Center" />
+                    <TextBlock Text="NAVIGATOR"
+                               Foreground="#F8FAFC"
+                               FontFamily="Segoe UI Variable Display, Segoe UI"
+                               FontWeight="Bold"
+                               FontSize="12"
+                               VerticalAlignment="Center" />
+                    <TextBlock x:Name="HeaderStateLabel"
+                               Text="Idle"
+                               Foreground="#94A3B8"
+                               FontFamily="Segoe UI Variable Text, Segoe UI"
+                               FontSize="11.5"
+                               Margin="8,0,0,0"
+                               VerticalAlignment="Center" />
+                </StackPanel>
+
+                <!-- Model Badge -->
+                <Border Grid.Column="1"
+                        Margin="10,0,0,0"
+                        Padding="7,2"
+                        CornerRadius="6"
+                        Background="#1E293B"
+                        BorderBrush="#334155"
+                        BorderThickness="1"
+                        VerticalAlignment="Center">
+                    <TextBlock x:Name="ModelBadgeText"
+                               Text="claude-haiku-5-5"
+                               Foreground="#7DD3FC"
+                               FontFamily="Cascadia Mono, Consolas"
+                               FontSize="10.5" />
+                </Border>
+
+                <!-- Token & Cost Counter -->
+                <TextBlock x:Name="TokenCostText"
+                           Grid.Column="3"
+                           Text="In 0 (0 cached) · Out 0 · $0.0000"
+                           Foreground="#CBD5E1"
+                           FontFamily="Cascadia Mono, Consolas"
+                           FontSize="10.5"
+                           VerticalAlignment="Center"
+                           Margin="8,0,10,0" />
+
+                <!-- Window Controls -->
+                <StackPanel Grid.Column="4" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button Content="—"
+                            Width="24"
+                            Height="22"
+                            Margin="0,0,4,0"
+                            Background="#1E293B"
+                            Foreground="#CBD5E1"
+                            BorderBrush="#334155"
+                            BorderThickness="1"
+                            FontSize="10"
+                            Cursor="Hand"
+                            ToolTip="Minimize"
+                            Click="MinimizeButton_Click" />
+                    <Button Content="✕"
+                            Width="24"
+                            Height="22"
+                            Background="#1E293B"
+                            Foreground="#FCA5A5"
+                            BorderBrush="#334155"
+                            BorderThickness="1"
+                            FontSize="10"
+                            Cursor="Hand"
+                            ToolTip="Close Navigator"
+                            Click="CloseButton_Click" />
+                </StackPanel>
+            </Grid>
+
+            <!-- Row 1: Instruction Input + Start/Stop Button -->
+            <Grid Grid.Row="1" Margin="0,0,0,8">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <Grid Grid.Column="0">
+                    <Border CornerRadius="7"
+                            Background="#1E293B"
+                            BorderBrush="#475569"
+                            BorderThickness="1">
+                        <TextBox x:Name="InstructionTextBox"
+                                 Background="Transparent"
+                                 BorderThickness="0"
+                                 Foreground="#F8FAFC"
+                                 CaretBrush="#38BDF8"
+                                 FontFamily="Segoe UI Variable Text, Segoe UI"
+                                 FontSize="13"
+                                 Padding="10,7"
+                                 VerticalContentAlignment="Center"
+                                 KeyDown="InstructionTextBox_KeyDown"
+                                 TextChanged="InstructionTextBox_TextChanged" />
+                    </Border>
+                    <TextBlock x:Name="PlaceholderText"
+                               Text="Tell Navigator what to do on screen..."
+                               Foreground="#64748B"
+                               FontFamily="Segoe UI Variable Text, Segoe UI"
+                               FontSize="13"
+                               Margin="12,0,0,0"
+                               VerticalAlignment="Center"
+                               IsHitTestVisible="False" />
+                </Grid>
+
+                <Button x:Name="StartStopButton"
+                        Grid.Column="1"
+                        Content="Start"
+                        Width="86"
+                        Height="34"
+                        Margin="8,0,0,0"
+                        Background="#0284C7"
+                        Foreground="#FFFFFF"
+                        BorderBrush="#38BDF8"
+                        BorderThickness="1"
+                        FontFamily="Segoe UI Variable Text, Segoe UI"
+                        FontWeight="SemiBold"
+                        FontSize="13"
+                        Cursor="Hand"
+                        Click="StartStopButton_Click" />
+            </Grid>
+
+            <!-- Row 2: Dry Run Toggle, Test Overlay, and Kill-Switch Hint -->
+            <Grid Grid.Row="2" Margin="0,0,0,8">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <CheckBox x:Name="DryRunCheckBox"
+                          Grid.Column="0"
+                          Content="Dry Run (Overlay Only)"
+                          Foreground="#E2E8F0"
+                          FontFamily="Segoe UI Variable Text, Segoe UI"
+                          FontSize="11.5"
+                          VerticalContentAlignment="Center"
+                          Cursor="Hand" />
+
+                <Button x:Name="TestOverlayButton"
+                        Grid.Column="1"
+                        Content="Preview Overlay"
+                        Margin="12,0,0,0"
+                        Padding="8,2"
+                        Background="#1E293B"
+                        Foreground="#94A3B8"
+                        BorderBrush="#334155"
+                        BorderThickness="1"
+                        FontSize="10.5"
+                        Cursor="Hand"
+                        ToolTip="Draw a sample click-through target highlight on the primary screen"
+                        Click="TestOverlayButton_Click" />
+
+                <TextBlock Grid.Column="3"
+                           Text="Kill switch: Ctrl+Shift+Esc or Esc×2"
+                           Foreground="#64748B"
+                           FontFamily="Segoe UI Variable Text, Segoe UI"
+                           FontSize="10.5"
+                           VerticalAlignment="Center" />
+            </Grid>
+
+            <!-- Row 3: Live Action Log -->
+            <Border Grid.Row="3"
+                    CornerRadius="7"
+                    Background="#0B1120"
+                    BorderBrush="#1E293B"
+                    BorderThickness="1"
+                    Height="116">
+                <ListBox x:Name="ActionLogList"
+                         Background="Transparent"
+                         BorderThickness="0"
+                         Foreground="#CBD5E1"
+                         FontFamily="Cascadia Mono, Consolas"
+                         FontSize="11"
+                         ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                         ScrollViewer.VerticalScrollBarVisibility="Auto"
+                         Padding="4">
+                    <ListBox.ItemContainerStyle>
+                        <Style TargetType="ListBoxItem">
+                            <Setter Property="Padding" Value="4,1" />
+                            <Setter Property="Focusable" Value="False" />
+                            <Setter Property="Template">
+                                <Setter.Value>
+                                    <ControlTemplate TargetType="ListBoxItem">
+                                        <Border Padding="{TemplateBinding Padding}">
+                                            <ContentPresenter />
+                                        </Border>
+                                    </ControlTemplate>
+                                </Setter.Value>
+                            </Setter>
+                        </Style>
+                    </ListBox.ItemContainerStyle>
+                    <ListBox.ItemTemplate>
+                        <DataTemplate>
+                            <TextBlock Text="{Binding}"
+                                       TextWrapping="Wrap"
+                                       Foreground="#CBD5E1" />
+                        </DataTemplate>
+                    </ListBox.ItemTemplate>
+                </ListBox>
+            </Border>
+        </Grid>
+    </Border>
+</Window>

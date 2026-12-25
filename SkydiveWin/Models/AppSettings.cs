@@ -1,0 +1,205 @@
+using System.IO;
+using System.Text.Json;
+
+namespace SkydiveWin.Models;
+
+public sealed class AppSettings
+{
+    public string Model { get; set; } = "claude-haiku-5-5";
+    public int MaxTurns { get; set; } = 20;
+    public double MaxCostUsd { get; set; } = 1.00;
+    public int OverlayPreviewDelayMs { get; set; } = 300;
+    public int SettleDelayMs { get; set; } = 350;
+    public int MaxUiElements { get; set; } = 60;
+    public int JpegQuality { get; set; } = 75;
+    public double? InputCostPerMillionTokens { get; set; }
+    public double? OutputCostPerMillionTokens { get; set; }
+    public double? CacheWriteCostPerMillionTokens { get; set; }
+    public double? CacheReadCostPerMillionTokens { get; set; }
+
+    public static AppSettings Load()
+    {
+        var candidates = new[]
+        {
+            Path.Combine(AppContext.BaseDirectory, "appsettings.json"),
+            Path.Combine(Directory.GetCurrentDirectory(), "appsettings.json"),
+            Path.Combine(Directory.GetCurrentDirectory(), "SkydiveWin", "appsettings.json")
+        };
+
+        foreach (var path in candidates)
+        {
+            if (!File.Exists(path))
+            {
+                continue;
+            }
+
+            try
+            {
+                var json = File.ReadAllText(path);
+                var loaded = JsonSerializer.Deserialize<AppSettings>(json, new JsonSerializerOptions
+                {
+                    PropertyNameCaseInsensitive = true,
+                    ReadCommentHandling = JsonCommentHandling.Skip,
+                    AllowTrailingCommas = true
+                });
+
+                if (loaded is not null)
+                {
+                    if (string.IsNullOrWhiteSpace(loaded.Model))
+                    {
+                        loaded.Model = "claude-haiku-5-5";
+                    }
+
+                    if (loaded.MaxTurns <= 0)
+                    {
+                        loaded.MaxTurns = 20;
+                    }
+
+                    if (loaded.MaxCostUsd <= 0)
+                    {
+                        loaded.MaxCostUsd = 1.00;
+                    }
+
+                    loaded.JpegQuality = Math.Clamp(loaded.JpegQuality, 30, 95);
+                    return loaded;
+                }
+            }
+            catch
+            {
+                // Fall back to defaults if local appsettings.json is malformed.
+            }
+        }
+
+        return new AppSettings();
+    }
+
+    public static string? ResolveAnthropicApiKey()
+    {
+        var key = Environment.GetEnvironmentVariable("ANTHROPIC_API_KEY");
+        if (!string.IsNullOrWhiteSpace(key))
+        {
+            return key.Trim();
+        }
+
+        key = TryReadDotEnvValue("ANTHROPIC_API_KEY");
+        if (!string.IsNullOrWhiteSpace(key))
+        {
+            return key;
+        }
+
+        key = Environment.GetEnvironmentVariable("ANTHROPIC_API_KEY", EnvironmentVariableTarget.User);
+        if (!string.IsNullOrWhiteSpace(key))
+        {
+            return key.Trim();
+        }
+
+        key = Environment.GetEnvironmentVariable("ANTHROPIC_API_KEY", EnvironmentVariableTarget.Machine);
+        return string.IsNullOrWhiteSpace(key) ? null : key.Trim();
+    }
+
+    private static string? TryReadDotEnvValue(string targetKey)
+    {
+        var roots = new[]
+        {
+            Directory.GetCurrentDirectory(),
+            AppContext.BaseDirectory
+        };
+
+        var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (string startDir in roots)
+        {
+            if (string.IsNullOrWhiteSpace(startDir))
+            {
+                continue;
+            }
+
+            DirectoryInfo? dir = new(startDir);
+            for (int depth = 0; dir is not null && depth < 6; depth++, dir = dir.Parent)
+            {
+                string envPath = Path.Combine(dir.FullName, ".env");
+                if (!visited.Add(envPath) || !File.Exists(envPath))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    foreach (string rawLine in File.ReadLines(envPath))
+                    {
+                        string line = rawLine.Trim();
+                        if (line.Length == 0 || line.StartsWith('#'))
+                        {
+                            continue;
+                        }
+
+                        if (line.StartsWith("export ", StringComparison.OrdinalIgnoreCase))
+                        {
+                            line = line[7..].Trim();
+                        }
+
+                        int eq = line.IndexOf('=');
+                        if (eq <= 0)
+                        {
+                            continue;
+                        }
+
+                        string k = line[..eq].Trim();
+                        if (!k.Equals(targetKey, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
+                        string val = line[(eq + 1)..].Trim();
+                        if (val.Length >= 2 &&
+                            ((val.StartsWith('"') && val.EndsWith('"')) ||
+                             (val.StartsWith('\'') && val.EndsWith('\''))))
+                        {
+                            val = val[1..^1].Trim();
+                        }
+
+                        if (!string.IsNullOrWhiteSpace(val))
+                        {
+                            return val;
+                        }
+                    }
+                }
+                catch
+                {
+                    // Ignore unreadable .env candidate and continue searching.
+                }
+            }
+        }
+
+        return null;
+    }
+
+    public double EstimateCostUsd(long inputTokens, long outputTokens, long cacheWriteTokens, long cacheReadTokens)
+    {
+        var (inRate, outRate, writeRate, readRate) = GetRatesPerMillion();
+        return (inputTokens * inRate
+              + outputTokens * outRate
+              + cacheWriteTokens * writeRate
+              + cacheReadTokens * readRate) / 1_000_000.0;
+    }
+
+    private (double InRate, double OutRate, double WriteRate, double ReadRate) GetRatesPerMillion()
+    {
+        var modelLower = (Model ?? string.Empty).ToLowerInvariant();
+
+        // Sensible defaults per Anthropic model tier, overridable via appsettings.json.
+        (double defIn, double defOut, double defWrite, double defRead) = modelLower switch
+        {
+            var m when m.Contains("opus") => (5.00, 25.00, 6.25, 0.50),
+            var m when m.Contains("sonnet") => (3.00, 15.00, 3.75, 0.30),
+            _ => (1.00, 5.00, 1.25, 0.10) // Haiku default
+        };
+
+        return (
+            InputCostPerMillionTokens ?? defIn,
+            OutputCostPerMillionTokens ?? defOut,
+            CacheWriteCostPerMillionTokens ?? defWrite,
+            CacheReadCostPerMillionTokens ?? defRead
+        );
+    }
+}

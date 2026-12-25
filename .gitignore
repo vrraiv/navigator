@@ -1,0 +1,12 @@
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+
+# .NET / Visual Studio build outputs
+[Bb]in/
+[Oo]bj/
+.vs/
+*.user
+*.suo
+*.DotSettings.user
