@@ -11,12 +11,15 @@ public sealed class AppSettings
     public double MaxCostUsd { get; set; } = 1.00;
     public int OverlayPreviewDelayMs { get; set; } = 300;
     public int SettleDelayMs { get; set; } = 350;
-    public int MaxUiElements { get; set; } = 60;
-    public int JpegQuality { get; set; } = 75;
+    public int MaxSettleWaitMs { get; set; } = 2400;
+    public int MaxUiElements { get; set; } = 75;
+    public int JpegQuality { get; set; } = 78;
     public int CaptureMaxLongEdge { get; set; } = 1568;
     public double SkipScreenshotDiffThreshold { get; set; } = 0.0015;
     public int PowerShellMaxOutputChars { get; set; } = 12000;
     public int ApprovalTimeoutSeconds { get; set; } = 30;
+    public bool AutoZoomUngroundedClicks { get; set; } = true;
+    public bool EnableDriftGuard { get; set; } = true;
     public string PushToTalkHotkey { get; set; } = "RightAlt";
     public string ToggleWindowHotkey { get; set; } = "Ctrl+Alt+Space";
     public string WhisperModel { get; set; } = "auto";
@@ -73,6 +76,9 @@ public sealed class AppSettings
                         loaded.MaxCostUsd = 1.00;
                     }
 
+                    loaded.MaxSettleWaitMs = loaded.MaxSettleWaitMs <= 0
+                        ? 2400
+                        : Math.Clamp(loaded.MaxSettleWaitMs, 400, 10000);
                     loaded.JpegQuality = Math.Clamp(loaded.JpegQuality, 30, 95);
                     loaded.CaptureMaxLongEdge = Math.Clamp(loaded.CaptureMaxLongEdge, 960, 1568);
                     loaded.SkipScreenshotDiffThreshold = Math.Clamp(loaded.SkipScreenshotDiffThreshold, 0.0, 0.05);

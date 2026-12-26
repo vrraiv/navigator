@@ -160,7 +160,7 @@ public static class SendGuardPolicy
         return false;
     }
 
-    private static bool IsSendLabel(string label)
+    public static bool IsSendLabel(string? label)
     {
         if (string.IsNullOrWhiteSpace(label))
         {

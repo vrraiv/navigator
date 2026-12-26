@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json.Nodes;
+using System.Windows;
 using SkydiveWin.Models;
 using SkydiveWin.Services;
 using Xunit;
@@ -37,8 +38,8 @@ public sealed class Phase2Tests
             WindowTitle = "#general - Discord",
             Elements =
             [
-                new UiElementInfo { Name = "Send", ControlType = "Button", X = 1200, Y = 800, Width = 60, Height = 30 },
-                new UiElementInfo { Name = "Cancel", ControlType = "Button", X = 1100, Y = 800, Width = 60, Height = 30 }
+                new UiElementInfo { Id = 1, Name = "Send", ControlType = "Button", X = 1200, Y = 800, Width = 60, Height = 30 },
+                new UiElementInfo { Id = 2, Name = "Cancel", ControlType = "Button", X = 1100, Y = 800, Width = 60, Height = 30 }
             ]
         };
 
@@ -351,7 +352,7 @@ public sealed class Phase2Tests
 
         using var client = new ClaudeAgentClient(handler);
         var uia = new FakeUia("discord", "#general - Discord",
-            [new UiElementInfo { Name = "Send", ControlType = "Button", X = 1200, Y = 800, Width = 60, Height = 30 }]);
+            [new UiElementInfo { Id = 1, Name = "Send", ControlType = "Button", X = 1200, Y = 800, Width = 60, Height = 30 }]);
 
         var controller = new AgentController(
             new AppSettings { GateMessagingSend = true, OverlayPreviewDelayMs = 100 },
@@ -367,6 +368,71 @@ public sealed class Phase2Tests
 
         Assert.NotNull(seenApproval);
         Assert.Contains("Send", seenApproval!.RawCommand, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task AgentController_ClickElementSendButtonInGmail_TriggersSendGuardApproval()
+    {
+        int callNum = 0;
+        var handler = new StubHttpHandler(_ =>
+        {
+            callNum++;
+            if (callNum == 1)
+            {
+                return """
+                {
+                  "id": "msg_ce1",
+                  "type": "message",
+                  "role": "assistant",
+                  "stop_reason": "tool_use",
+                  "content": [
+                    { "type": "tool_use", "id": "t_ce", "name": "click_element", "input": { "element_id": 7, "snapshot_id": 1 } }
+                  ],
+                  "usage": { "input_tokens": 500, "output_tokens": 30 }
+                }
+                """;
+            }
+
+            return """
+            {
+              "id": "msg_ce2",
+              "type": "message",
+              "role": "assistant",
+              "stop_reason": "tool_use",
+              "content": [
+                { "type": "tool_use", "id": "t_done", "name": "done", "input": { "summary": "Blocked click_element Send." } }
+              ],
+              "usage": { "input_tokens": 500, "output_tokens": 20 }
+            }
+            """;
+        });
+
+        ApprovalRequest? seenApproval = null;
+        var approval = new StubApproval(req =>
+        {
+            seenApproval = req;
+            return new ApprovalDecision(false, "Denied click_element send");
+        });
+
+        using var client = new ClaudeAgentClient(handler);
+        var uia = new FakeUia("chrome", "Compose - Gmail - Google Chrome",
+            [new UiElementInfo { Id = 7, Name = "Send", ControlType = "Button", X = 900, Y = 700, Width = 80, Height = 32 }]);
+
+        var controller = new AgentController(
+            new AppSettings { GateMessagingSend = true, OverlayPreviewDelayMs = 100 },
+            new FakeCapture(),
+            uia,
+            new InputService(),
+            new RecordingOverlayPresenter(),
+            client,
+            approvalService: approval,
+            apiKeyProvider: () => "sk-ant-test");
+
+        await controller.RunAsync("Send email via element", dryRun: false, IntPtr.Zero, CancellationToken.None);
+
+        Assert.NotNull(seenApproval);
+        Assert.Contains("Send", seenApproval!.RawCommand, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Gmail", seenApproval.RawCommand, StringComparison.OrdinalIgnoreCase);
     }
 
     private sealed class RecordingOverlayPresenter : IOverlayPresenter
@@ -388,15 +454,29 @@ public sealed class Phase2Tests
 
     private sealed class FakeCapture : IScreenCaptureService
     {
-        private readonly ScreenScaleMap _map = new(0, 0, 1920, 1080, 1568, 882);
+        private readonly ScreenScaleMap _map = new(0, 0, 1920, 1080, 1408, 792);
         public ScreenScaleMap GetCurrentScaleMap() => _map;
         public void ResetDiffBaseline() { }
         public void CommitDiffBaseline(ScreenCaptureFrame frame) { }
         public ScreenCaptureFrame CapturePrimaryMonitor(bool updateBaseline = true) => CaptureRegion(_map, updateBaseline, true);
         public ScreenCaptureFrame CaptureRegion(ScreenScaleMap scaleMap, bool updateBaseline = false, bool encodeJpeg = true) =>
-            new() { JpegBytes = encodeJpeg ? [0xFF, 0xD8] : [], Base64Jpeg = encodeJpeg ? "/9g=" : "", BgraPixels = new byte[16], ScaleMap = scaleMap, DiffFromPrevious = 1.0 };
+            new()
+            {
+                JpegBytes = encodeJpeg ? [0xFF, 0xD8] : [],
+                Base64Jpeg = encodeJpeg ? "/9g=" : "",
+                BgraPixels = new byte[16],
+                NativeBgraPixels = new byte[16],
+                ScaleMap = scaleMap,
+                DiffFromPrevious = 1.0
+            };
         public ScreenCaptureFrame EnsureJpegEncoded(ScreenCaptureFrame frame) => CaptureRegion(frame.ScaleMap, false, true);
-        public Task<double> WaitForUiSettleAsync(int initialDelayMs, int maxWaitMs, CancellationToken cancellationToken, double settleThreshold = 0.0025) => Task.FromResult(0.0);
+        public Task<DriftCheckResult> EvaluatePreClickDriftAsync(ScreenCaptureFrame decisionFrame, int targetPhysicalX, int targetPhysicalY, CancellationToken ct) =>
+            Task.FromResult(new DriftCheckResult(true, 0.0, 0.0, 160, 120, "Stable"));
+        public NativeZoomCrop CaptureNativeZoomCrop(ScreenScaleMap scaleMap, double modelCenterX, double modelCenterY, int desiredPhysicalWidth = 640, int desiredPhysicalHeight = 400, byte[]? existingNativeBgra = null) =>
+            new() { JpegBytes = [0xFF, 0xD8], Base64Jpeg = "/9g=", PhysicalLeft = 0, PhysicalTop = 0, PhysicalWidth = desiredPhysicalWidth, PhysicalHeight = desiredPhysicalHeight, ModelLeft = 0, ModelTop = 0, ModelRight = 200, ModelBottom = 150 };
+        public Task<UiSettleResult> WaitForUiSettleDetailedAsync(int initialDelayMs, int maxWaitMs, CancellationToken cancellationToken, double settleThreshold = 0.0020) =>
+            Task.FromResult(new UiSettleResult(0.0, true, 150));
+        public Task<double> WaitForUiSettleAsync(int initialDelayMs, int maxWaitMs, CancellationToken cancellationToken, double settleThreshold = 0.0020) => Task.FromResult(0.0);
     }
 
     private sealed class FakeUia : IUiAutomationService
@@ -411,7 +491,26 @@ public sealed class Phase2Tests
             _elements = elements ?? [];
         }
         public Task<ForegroundUiContext> ExtractForegroundContextAsync(ScreenScaleMap scaleMap, IntPtr preferredFallbackWindow, CancellationToken cancellationToken) =>
-            Task.FromResult(new ForegroundUiContext { ProcessName = _proc, WindowTitle = _title, Elements = _elements });
+            Task.FromResult(new ForegroundUiContext { SnapshotId = 1, ProcessName = _proc, WindowTitle = _title, Elements = _elements });
+        public Task<ResolvedLiveElement> ResolveLiveElementForActionAsync(int snapshotId, int elementId, ScreenScaleMap scaleMap, CancellationToken ct)
+        {
+            var match = _elements.FirstOrDefault(e => e.Id == elementId);
+            if (match is null)
+            {
+                return Task.FromResult(new ResolvedLiveElement(false, false, 0, 0, Rect.Empty, string.Empty, string.Empty, false, IntPtr.Zero, "Not found"));
+            }
+
+            return Task.FromResult(new ResolvedLiveElement(true, false, match.X + match.Width / 2, match.Y + match.Height / 2, new Rect(match.X, match.Y, match.Width, match.Height), match.Name, match.ControlType, false, IntPtr.Zero, string.Empty));
+        }
+        public Task<FocusVerificationResult> VerifyFocusAfterClickAsync(int snapshotId, int elementId, Rect clickedLivePhysicalBounds, int maxPollMs, CancellationToken ct) =>
+            Task.FromResult(new FocusVerificationResult(true, null, "OK"));
+        public Task<FocusedUiSummary?> QueryLiveFocusSummaryAsync(CancellationToken ct) =>
+            Task.FromResult<FocusedUiSummary?>(null);
+        public Task<string?> TryReadElementValueAsync(int snapshotId, int elementId, CancellationToken ct) =>
+            Task.FromResult<string?>(null);
+        public Task<PointHitTestSummary> HitTestPhysicalPointAsync(int physicalX, int physicalY, CancellationToken ct) =>
+            Task.FromResult(new PointHitTestSummary(false, null, string.Empty, string.Empty, Rect.Empty, false));
+        public IntPtr ResolveTargetWindow(IntPtr preferredFallbackWindow) => preferredFallbackWindow;
     }
 
     private sealed class StubApproval : IApprovalService

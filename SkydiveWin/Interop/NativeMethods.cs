@@ -29,6 +29,7 @@ internal static class NativeMethods
     public const int SM_YVIRTUALSCREEN = 77;
     public const int SM_CXVIRTUALSCREEN = 78;
     public const int SM_CYVIRTUALSCREEN = 79;
+    public const int SM_REMOTESESSION = 0x1000;
 
     // Monitor
     public const uint MONITOR_DEFAULTTOPRIMARY = 0x00000001;
@@ -40,9 +41,16 @@ internal static class NativeMethods
     public const uint DIB_RGB_COLORS = 0;
     public const uint BI_RGB = 0;
 
-    // Window walking / cloaking
+    // Window walking / cloaking / ancestry
     public const uint GW_HWNDNEXT = 2;
+    public const uint GA_ROOT = 2;
     public const int DWMWA_CLOAKED = 14;
+    public const uint OBJID_CLIENT = 0xFFFFFFFC;
+
+    // Process / Token elevation check (UIPI detection)
+    public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    public const uint TOKEN_QUERY = 0x0008;
+    public const int TokenElevation = 20;
 
     // Keyboard Hook
     public const int WH_KEYBOARD_LL = 13;
@@ -287,6 +295,19 @@ internal static class NativeMethods
         public ushort wParamH;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    public struct LASTINPUTINFO
+    {
+        public uint cbSize;
+        public uint dwTime;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct TOKEN_ELEVATION
+    {
+        public int TokenIsElevated;
+    }
+
     public static IntPtr GetWindowLongPtrSafe(IntPtr hWnd, int nIndex)
     {
         return IntPtr.Size == 8
@@ -369,6 +390,18 @@ internal static class NativeMethods
     public static extern bool SetBrushOrgEx(IntPtr hdc, int x, int y, IntPtr lppt);
 
     [DllImport("gdi32.dll", SetLastError = true)]
+    public static extern bool BitBlt(
+        IntPtr hdcDest,
+        int xDest,
+        int yDest,
+        int wDest,
+        int hDest,
+        IntPtr hdcSrc,
+        int xSrc,
+        int ySrc,
+        int rop);
+
+    [DllImport("gdi32.dll", SetLastError = true)]
     public static extern bool StretchBlt(
         IntPtr hdcDest,
         int xDest,
@@ -411,6 +444,9 @@ internal static class NativeMethods
 
     [DllImport("user32.dll")]
     public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetTopWindow(IntPtr hWnd);
 
     [DllImport("user32.dll")]
     public static extern bool IsWindowVisible(IntPtr hWnd);
@@ -499,6 +535,36 @@ internal static class NativeMethods
     [DllImport("user32.dll", SetLastError = true)]
     public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
 
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
+
+    [DllImport("user32.dll")]
+    public static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+
+    [DllImport("oleacc.dll")]
+    public static extern int AccessibleObjectFromWindow(
+        IntPtr hwnd,
+        uint dwId,
+        ref Guid riid,
+        [MarshalAs(UnmanagedType.IUnknown)] out object? ppvObject);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr OpenProcess(uint processAccess, bool bInheritHandle, uint processId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool CloseHandle(IntPtr hObject);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    public static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    public static extern bool GetTokenInformation(
+        IntPtr TokenHandle,
+        int TokenInformationClass,
+        out TOKEN_ELEVATION TokenInformation,
+        int TokenInformationLength,
+        out int ReturnLength);
+
     public static string GetWindowTitle(IntPtr hWnd)
     {
         if (hWnd == IntPtr.Zero)
@@ -515,6 +581,71 @@ internal static class NativeMethods
         var sb = new System.Text.StringBuilder(len + 1);
         int read = GetWindowText(hWnd, sb, sb.Capacity);
         return read > 0 ? sb.ToString(0, read) : string.Empty;
+    }
+
+    public static uint GetLastInputTick()
+    {
+        var info = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf<LASTINPUTINFO>() };
+        return GetLastInputInfo(ref info) ? info.dwTime : 0;
+    }
+
+    public static IntPtr GetRootWindow(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero)
+        {
+            return IntPtr.Zero;
+        }
+
+        IntPtr root = GetAncestor(hwnd, GA_ROOT);
+        return root != IntPtr.Zero ? root : hwnd;
+    }
+
+    public static bool? IsProcessElevated(uint pid)
+    {
+        if (pid == 0)
+        {
+            return null;
+        }
+
+        IntPtr hProc = IntPtr.Zero;
+        IntPtr hToken = IntPtr.Zero;
+        try
+        {
+            hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (hProc == IntPtr.Zero)
+            {
+                return null;
+            }
+
+            if (!OpenProcessToken(hProc, TOKEN_QUERY, out hToken) || hToken == IntPtr.Zero)
+            {
+                return null;
+            }
+
+            if (GetTokenInformation(
+                    hToken,
+                    TokenElevation,
+                    out TOKEN_ELEVATION elevation,
+                    Marshal.SizeOf<TOKEN_ELEVATION>(),
+                    out _))
+            {
+                return elevation.TokenIsElevated != 0;
+            }
+
+            return null;
+        }
+        finally
+        {
+            if (hToken != IntPtr.Zero)
+            {
+                CloseHandle(hToken);
+            }
+
+            if (hProc != IntPtr.Zero)
+            {
+                CloseHandle(hProc);
+            }
+        }
     }
 
     public static string GetWindowClassName(IntPtr hWnd)

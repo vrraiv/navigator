@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json.Nodes;
+using System.Windows;
 using SkydiveWin.Models;
 using SkydiveWin.Services;
 using Xunit;
@@ -571,6 +572,7 @@ public sealed class PrepAndPhase1Tests
                 JpegBytes = fakeJpeg,
                 Base64Jpeg = encodeJpeg ? Convert.ToBase64String(fakeJpeg) : string.Empty,
                 BgraPixels = new byte[16],
+                NativeBgraPixels = new byte[16],
                 ScaleMap = scaleMap,
                 DiffFromPrevious = diff
             };
@@ -589,12 +591,48 @@ public sealed class PrepAndPhase1Tests
                 JpegBytes = fakeJpeg,
                 Base64Jpeg = Convert.ToBase64String(fakeJpeg),
                 BgraPixels = frame.BgraPixels,
+                NativeBgraPixels = frame.NativeBgraPixels,
                 ScaleMap = frame.ScaleMap,
                 DiffFromPrevious = frame.DiffFromPrevious
             };
         }
 
-        public Task<double> WaitForUiSettleAsync(int initialDelayMs, int maxWaitMs, CancellationToken cancellationToken, double settleThreshold = 0.0025) =>
+        public Task<DriftCheckResult> EvaluatePreClickDriftAsync(
+            ScreenCaptureFrame decisionFrame,
+            int targetPhysicalX,
+            int targetPhysicalY,
+            CancellationToken ct) =>
+            Task.FromResult(new DriftCheckResult(true, 0.0, 0.0, 160, 120, "Stable"));
+
+        public NativeZoomCrop CaptureNativeZoomCrop(
+            ScreenScaleMap scaleMap,
+            double modelCenterX,
+            double modelCenterY,
+            int desiredPhysicalWidth = 640,
+            int desiredPhysicalHeight = 400,
+            byte[]? existingNativeBgra = null) =>
+            new()
+            {
+                JpegBytes = [0xFF, 0xD8, 0xFF, 0xD9],
+                Base64Jpeg = "/9j/2Q==",
+                PhysicalLeft = 0,
+                PhysicalTop = 0,
+                PhysicalWidth = desiredPhysicalWidth,
+                PhysicalHeight = desiredPhysicalHeight,
+                ModelLeft = 0,
+                ModelTop = 0,
+                ModelRight = 200,
+                ModelBottom = 150
+            };
+
+        public Task<UiSettleResult> WaitForUiSettleDetailedAsync(
+            int initialDelayMs,
+            int maxWaitMs,
+            CancellationToken cancellationToken,
+            double settleThreshold = 0.0020) =>
+            Task.FromResult(new UiSettleResult(0.0, true, 150));
+
+        public Task<double> WaitForUiSettleAsync(int initialDelayMs, int maxWaitMs, CancellationToken cancellationToken, double settleThreshold = 0.0020) =>
             Task.FromResult(0.0);
     }
 
@@ -606,10 +644,37 @@ public sealed class PrepAndPhase1Tests
             CancellationToken cancellationToken) =>
             Task.FromResult(new ForegroundUiContext
             {
+                SnapshotId = 1,
                 WindowTitle = "TestWindow",
                 ProcessName = "testapp",
                 Elements = []
             });
+
+        public Task<ResolvedLiveElement> ResolveLiveElementForActionAsync(
+            int snapshotId,
+            int elementId,
+            ScreenScaleMap scaleMap,
+            CancellationToken ct) =>
+            Task.FromResult(new ResolvedLiveElement(false, false, 0, 0, Rect.Empty, string.Empty, string.Empty, false, IntPtr.Zero, "Not found"));
+
+        public Task<FocusVerificationResult> VerifyFocusAfterClickAsync(
+            int snapshotId,
+            int elementId,
+            Rect clickedLivePhysicalBounds,
+            int maxPollMs,
+            CancellationToken ct) =>
+            Task.FromResult(new FocusVerificationResult(true, null, "OK"));
+
+        public Task<FocusedUiSummary?> QueryLiveFocusSummaryAsync(CancellationToken ct) =>
+            Task.FromResult<FocusedUiSummary?>(null);
+
+        public Task<string?> TryReadElementValueAsync(int snapshotId, int elementId, CancellationToken ct) =>
+            Task.FromResult<string?>(null);
+
+        public Task<PointHitTestSummary> HitTestPhysicalPointAsync(int physicalX, int physicalY, CancellationToken ct) =>
+            Task.FromResult(new PointHitTestSummary(false, null, string.Empty, string.Empty, Rect.Empty, false));
+
+        public IntPtr ResolveTargetWindow(IntPtr preferredFallbackWindow) => preferredFallbackWindow;
     }
 
     private sealed class StubOverlayPresenter : IOverlayPresenter
