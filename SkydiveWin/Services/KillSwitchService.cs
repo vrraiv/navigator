@@ -26,6 +26,7 @@ public sealed class KillSwitchService : IDisposable
     private int _pushToTalkHeld;
     private int _approvalListening;
     private int _pinnedAnnotationsActive;
+    private Func<IntPtr, bool>? _skipClearAnnotationsPredicate;
     private bool _disposed;
 
     public event Action<string>? Triggered;
@@ -55,6 +56,11 @@ public sealed class KillSwitchService : IDisposable
     public void SetPinnedAnnotationsActive(bool active)
     {
         Interlocked.Exchange(ref _pinnedAnnotationsActive, active ? 1 : 0);
+    }
+
+    public void SetSkipClearAnnotationsWindowPredicate(Func<IntPtr, bool>? predicate)
+    {
+        Volatile.Write(ref _skipClearAnnotationsPredicate, predicate);
     }
 
     public void ResetEscapeDoubleTap()
@@ -168,9 +174,14 @@ public sealed class KillSwitchService : IDisposable
                         bool shiftDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_SHIFT) & 0x8000) != 0;
                         if (ctrlDown && shiftDown)
                         {
-                            DispatchPushToTalkEvent(ClearAnnotationsKeyPressed);
-                            // Swallow Ctrl+Shift+C only while pinned annotations exist so DevTools/IDE shortcuts keep working otherwise.
-                            return new IntPtr(1);
+                            var skipPredicate = Volatile.Read(ref _skipClearAnnotationsPredicate);
+                            IntPtr fgHwnd = skipPredicate is not null ? NativeMethods.GetForegroundWindow() : IntPtr.Zero;
+                            if (skipPredicate is null || !skipPredicate(fgHwnd))
+                            {
+                                DispatchPushToTalkEvent(ClearAnnotationsKeyPressed);
+                                // Swallow Ctrl+Shift+C only while pinned annotations exist and an interactive widget isn't focused.
+                                return new IntPtr(1);
+                            }
                         }
                     }
                     else if (_pushToTalkVk != 0 && info.vkCode == _pushToTalkVk)

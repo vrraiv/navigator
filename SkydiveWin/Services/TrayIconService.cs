@@ -23,7 +23,10 @@ public sealed class TrayIconService : IDisposable
     private const nuint MenuSelectAreaId = 1002;
     private const nuint MenuToggleDryRunId = 1003;
     private const nuint MenuClearPinsId = 1004;
+    private const nuint MenuStopWatchersId = 1006;
     private const nuint MenuExitId = 1005;
+    private const uint MenuRoutineBaseId = 2000;
+    private const int MaxTrayRoutineItems = 25;
 
     private HwndSource? _hwndSource;
     private IntPtr _hwnd;
@@ -40,11 +43,15 @@ public sealed class TrayIconService : IDisposable
     public event Action? RegionSelectRequested;
     public event Action? ToggleDryRunRequested;
     public event Action? ClearPinsRequested;
+    public event Action? StopWatchersRequested;
+    public event Action<SavedRoutine>? RoutineRunRequested;
     public event Action? ExitRequested;
 
     public Func<bool>? IsWindowVisibleProvider { get; set; }
     public Func<bool>? IsDryRunEnabledProvider { get; set; }
     public Func<int>? PinnedCountProvider { get; set; }
+    public Func<int>? ActiveWatcherCountProvider { get; set; }
+    public Func<IReadOnlyList<SavedRoutine>>? RoutinesProvider { get; set; }
 
     public void Attach(IntPtr hwnd, string tooltip = "Navigator Desktop Agent")
     {
@@ -208,20 +215,44 @@ public sealed class TrayIconService : IDisposable
             return;
         }
 
+        IntPtr routinesSubMenu = IntPtr.Zero;
+        bool routinesSubMenuAttached = false;
+        IReadOnlyList<SavedRoutine> routinesSnapshot = Array.Empty<SavedRoutine>();
         try
         {
             bool visible = IsWindowVisibleProvider?.Invoke() ?? true;
             bool dryRun = IsDryRunEnabledProvider?.Invoke() ?? false;
             int pinCount = PinnedCountProvider?.Invoke() ?? 0;
+            int watcherCount = ActiveWatcherCountProvider?.Invoke() ?? 0;
+            routinesSnapshot = RoutinesProvider?.Invoke() ?? Array.Empty<SavedRoutine>();
 
             NativeMethods.AppendMenu(menu, NativeMethods.MF_STRING, MenuToggleWindowId,
                 visible ? "Hide Navigator" : "Show Navigator");
             NativeMethods.AppendMenu(menu, NativeMethods.MF_STRING, MenuSelectAreaId,
                 "Select Screen Area");
+            if (routinesSnapshot.Count > 0)
+            {
+                routinesSubMenu = NativeMethods.CreatePopupMenu();
+                if (routinesSubMenu != IntPtr.Zero)
+                {
+                    int limit = Math.Min(routinesSnapshot.Count, MaxTrayRoutineItems);
+                    for (int i = 0; i < limit; i++)
+                    {
+                        string label = routinesSnapshot[i].Name.Replace("&", "&&", StringComparison.Ordinal);
+                        NativeMethods.AppendMenu(routinesSubMenu, NativeMethods.MF_STRING, (nuint)(MenuRoutineBaseId + (uint)i), label);
+                    }
+                    routinesSubMenuAttached = NativeMethods.AppendMenu(menu, NativeMethods.MF_POPUP, (nuint)routinesSubMenu.ToInt64(), "Routines");
+                }
+            }
             if (pinCount > 0)
             {
                 NativeMethods.AppendMenu(menu, NativeMethods.MF_STRING, MenuClearPinsId,
                     $"Clear Pinned Highlights ({pinCount})");
+            }
+            if (watcherCount > 0)
+            {
+                NativeMethods.AppendMenu(menu, NativeMethods.MF_STRING, MenuStopWatchersId,
+                    $"Stop Screen Watchers ({watcherCount})");
             }
             NativeMethods.AppendMenu(
                 menu,
@@ -257,6 +288,10 @@ public sealed class TrayIconService : IDisposable
             {
                 ClearPinsRequested?.Invoke();
             }
+            else if (selected == (uint)MenuStopWatchersId)
+            {
+                StopWatchersRequested?.Invoke();
+            }
             else if (selected == (uint)MenuToggleDryRunId)
             {
                 ToggleDryRunRequested?.Invoke();
@@ -265,9 +300,18 @@ public sealed class TrayIconService : IDisposable
             {
                 ExitRequested?.Invoke();
             }
+            else if (selected >= MenuRoutineBaseId && selected < MenuRoutineBaseId + (uint)routinesSnapshot.Count)
+            {
+                int idx = (int)(selected - MenuRoutineBaseId);
+                RoutineRunRequested?.Invoke(routinesSnapshot[idx]);
+            }
         }
         finally
         {
+            if (routinesSubMenu != IntPtr.Zero && !routinesSubMenuAttached)
+            {
+                NativeMethods.DestroyMenu(routinesSubMenu);
+            }
             NativeMethods.DestroyMenu(menu);
         }
     }

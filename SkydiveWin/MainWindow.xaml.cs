@@ -16,6 +16,10 @@ public partial class MainWindow : Window
 {
     private readonly AppSettings _settings;
     private readonly IScreenCaptureService? _screenCapture;
+    private readonly IUiAutomationService? _uiAutomation;
+    private readonly IArtifactPresenter? _artifactPresenter;
+    private readonly IScreenWatcherService? _screenWatcher;
+    private readonly IRoutineService? _routineService;
     private readonly OverlayWindow _overlayWindow;
     private readonly AnnotationDismissBar _dismissBar;
     private readonly KillSwitchService _killSwitch;
@@ -33,6 +37,8 @@ public partial class MainWindow : Window
     private CancellationTokenSource? _runCts;
     private CancellationTokenSource? _voiceCts;
     private SelectedScreenRegion? _pendingRegion;
+    private Task<CursorPointContext?>? _pendingCursorContextTask;
+    private SavedRoutine? _pendingVoiceRoutine;
     private string? _activePttSource;
     private bool _isVoiceListening;
     private bool _isVoiceToggleMode;
@@ -45,7 +51,7 @@ public partial class MainWindow : Window
     private IntPtr _lastExternalForegroundWindow;
 
     public MainWindow()
-        : this(AppSettings.Load(), null, null, null)
+        : this(AppSettings.Load(), null, null, null, null, null, null, null, null)
     {
     }
 
@@ -53,15 +59,26 @@ public partial class MainWindow : Window
         AppSettings settings,
         IAgentController? agentController,
         VoiceService? voiceService = null,
-        IScreenCaptureService? screenCapture = null)
+        IScreenCaptureService? screenCapture = null,
+        IArtifactPresenter? artifactPresenter = null,
+        WindowAnchorTracker? sharedAnchorTracker = null,
+        IUiAutomationService? uiAutomation = null,
+        IScreenWatcherService? screenWatcher = null,
+        IRoutineService? routineService = null)
     {
         InitializeComponent();
 
         _settings = settings;
         _screenCapture = screenCapture;
-        _overlayWindow = new OverlayWindow();
+        _uiAutomation = uiAutomation;
+        _artifactPresenter = artifactPresenter;
+        _screenWatcher = screenWatcher;
+        _routineService = routineService;
+        _overlayWindow = new OverlayWindow(sharedAnchorTracker);
         _dismissBar = new AnnotationDismissBar();
         _killSwitch = new KillSwitchService(_settings.PushToTalkHotkey);
+        _killSwitch.SetSkipClearAnnotationsWindowPredicate(hwnd =>
+            _artifactPresenter?.IsArtifactWindowHandle(hwnd) == true);
         _trayIcon = new TrayIconService();
         _ownsVoiceService = voiceService is null;
         _voiceService = voiceService ?? new VoiceService(_settings.WhisperModel);
@@ -87,15 +104,31 @@ public partial class MainWindow : Window
         _killSwitch.PushToTalkReleased += OnGlobalPushToTalkReleased;
         _killSwitch.ClearAnnotationsKeyPressed += OnClearAnnotationsRequested;
 
-        _overlayWindow.PersistentAnnotationCountChanged += OnPersistentAnnotationCountChanged;
+        _overlayWindow.PersistentAnnotationCountChanged += _ => RefreshPinnedOverlayUi();
+        if (_artifactPresenter is not null)
+        {
+            _artifactPresenter.ActiveArtifactCountChanged += _ => RefreshPinnedOverlayUi();
+        }
+        if (_screenWatcher is not null)
+        {
+            _screenWatcher.ActiveWatcherCountChanged += _ => Dispatcher.InvokeAsync(() =>
+                UpdateInfoPopover(_agentController?.SessionUsage ?? TokenUsageSnapshot.Zero));
+            _screenWatcher.WatcherTriggered += OnScreenWatcherTriggered;
+            _screenWatcher.WatcherUsageIncurred += (inTok, outTok, costUsd) =>
+                _agentController?.RecordExternalUsage(inTok, outTok, costUsd);
+        }
         _dismissBar.ClearRequested += OnClearAnnotationsRequested;
 
         _trayIcon.IsWindowVisibleProvider = () => IsVisible && WindowState != WindowState.Minimized;
         _trayIcon.IsDryRunEnabledProvider = () => DryRunCheckBox.IsChecked == true;
-        _trayIcon.PinnedCountProvider = () => _overlayWindow.PersistentAnnotationCount;
+        _trayIcon.PinnedCountProvider = () => GetTotalPinnedOverlayCount();
+        _trayIcon.ActiveWatcherCountProvider = () => _screenWatcher?.ActiveWatcherCount ?? 0;
+        _trayIcon.RoutinesProvider = () => _routineService?.ListRoutines() ?? Array.Empty<SavedRoutine>();
         _trayIcon.ToggleWindowRequested += ToggleAmbientVisibility;
         _trayIcon.RegionSelectRequested += () => _ = BeginRegionSelectionAsync();
         _trayIcon.ClearPinsRequested += OnClearAnnotationsRequested;
+        _trayIcon.StopWatchersRequested += OnStopWatchersRequested;
+        _trayIcon.RoutineRunRequested += routine => Dispatcher.InvokeAsync(() => _ = LaunchSavedRoutineAsync(routine));
         _trayIcon.ToggleDryRunRequested += () => DryRunCheckBox.IsChecked = !(DryRunCheckBox.IsChecked == true);
         _trayIcon.ExitRequested += Close;
 
@@ -122,12 +155,14 @@ public partial class MainWindow : Window
             _agentController.LogMessage -= WriteDiagnosticLog;
             _agentController.ActivityMessage -= AppendActivity;
             _agentController.StateChanged -= OnAgentStateChanged;
+            _agentController.UsageChanged -= OnExternalUsageChanged;
         }
 
         _agentController = controller;
         _agentController.LogMessage += WriteDiagnosticLog;
         _agentController.ActivityMessage += AppendActivity;
         _agentController.StateChanged += OnAgentStateChanged;
+        _agentController.UsageChanged += OnExternalUsageChanged;
     }
 
     protected override void OnSourceInitialized(EventArgs e)
@@ -241,14 +276,28 @@ public partial class MainWindow : Window
         }
     }
 
-    private void OnPersistentAnnotationCountChanged(int count)
+    private int GetTotalPinnedOverlayCount() =>
+        _overlayWindow.PersistentAnnotationCount + (_artifactPresenter?.ActiveArtifactCount ?? 0);
+
+    private void RefreshPinnedOverlayUi()
     {
         Dispatcher.InvokeAsync(() =>
         {
-            _killSwitch.SetPinnedAnnotationsActive(count > 0);
-            _dismissBar.UpdatePinCount(count, _settings.ClearAnnotationsHotkey);
-            ClearPinsButton.Visibility = count > 0 ? Visibility.Visible : Visibility.Collapsed;
-            ClearPinsButton.Content = count == 1 ? "Clear 1 highlight" : $"Clear {count} highlights";
+            int pins = _overlayWindow.PersistentAnnotationCount;
+            int widgets = _artifactPresenter?.ActiveArtifactCount ?? 0;
+            int total = pins + widgets;
+
+            _killSwitch.SetPinnedAnnotationsActive(total > 0);
+            _dismissBar.UpdateCounts(pins, widgets, _settings.ClearAnnotationsHotkey);
+            ClearPinsButton.Visibility = total > 0 ? Visibility.Visible : Visibility.Collapsed;
+            ClearPinsButton.Content = (pins, widgets) switch
+            {
+                (> 0, > 0) => $"Clear {total} overlays",
+                (0, 1) => "Close interactive view",
+                (0, > 1) => $"Close {widgets} views",
+                (1, 0) => "Clear 1 highlight",
+                _ => $"Clear {pins} highlights"
+            };
             UpdateInfoPopover(_agentController?.SessionUsage ?? TokenUsageSnapshot.Zero);
         });
     }
@@ -257,11 +306,49 @@ public partial class MainWindow : Window
     {
         Dispatcher.InvokeAsync(() =>
         {
-            if (_overlayWindow.PersistentAnnotationCount > 0)
+            int pins = _overlayWindow.PersistentAnnotationCount;
+            int widgets = _artifactPresenter?.ActiveArtifactCount ?? 0;
+            if (pins > 0)
             {
                 _overlayWindow.ClearPersistentAnnotations();
-                AppendActivity("Cleared pinned highlights.");
             }
+
+            if (widgets > 0)
+            {
+                _artifactPresenter?.CloseArtifacts();
+            }
+
+            if (pins > 0 || widgets > 0)
+            {
+                AppendActivity(widgets > 0 && pins == 0 ? "Closed interactive view." : "Cleared onscreen overlays.");
+            }
+        });
+    }
+
+    private void OnStopWatchersRequested()
+    {
+        Dispatcher.InvokeAsync(() =>
+        {
+            int stopped = _screenWatcher?.StopWatchers() ?? 0;
+            if (stopped > 0)
+            {
+                AppendActivity(stopped == 1 ? "Stopped background screen watcher." : $"Stopped {stopped} screen watchers.");
+            }
+        });
+    }
+
+    private void OnScreenWatcherTriggered(ScreenWatcherTriggerEvent evt)
+    {
+        Dispatcher.InvokeAsync(() =>
+        {
+            WriteDiagnosticLog($"[WATCHER {evt.WatcherId}] {evt.Summary} (cost=${evt.CostUsd:F5})");
+            AppendActivity(evt.Summary);
+            _overlayWindow.ShowToast(
+                evt.Expired || evt.WindowClosed ? "Watcher Stopped" : evt.Title,
+                evt.Summary,
+                evt.Expired || evt.WindowClosed ? OverlayAccent.DryRun : OverlayAccent.TypeOrKey,
+                durationMs: 6000);
+            UpdateInfoPopover(_agentController?.SessionUsage ?? TokenUsageSnapshot.Zero);
         });
     }
 
@@ -649,6 +736,37 @@ public partial class MainWindow : Window
         Dispatcher.InvokeAsync(() => _ = EndPushToTalkAsync("hotkey"));
     }
 
+    private void NewThreadButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_runCts is not null)
+        {
+            return;
+        }
+
+        _agentController?.ResetThread("user clicked New Thread");
+        _pendingCursorContextTask = null;
+        NewThreadButton.Visibility = Visibility.Collapsed;
+        ContinueButton.Visibility = Visibility.Collapsed;
+        _activityEntries.Clear();
+        AppendActivity("Started a new conversation.");
+        InstructionTextBox.Focus();
+    }
+
+    private void DryRunCheckBox_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!IsLoaded || _runCts is not null)
+        {
+            return;
+        }
+
+        if (_agentController?.HasActiveThread == true)
+        {
+            _agentController.ResetThread("Preview Only toggled");
+            NewThreadButton.Visibility = Visibility.Collapsed;
+            ContinueButton.Visibility = Visibility.Collapsed;
+        }
+    }
+
     private void BeginPushToTalk(string source)
     {
         if (_runCts is not null || _isVoiceListening || _isVoiceTranscribing || _isRegionSelecting)
@@ -656,15 +774,20 @@ public partial class MainWindow : Window
             return;
         }
 
+        // Capture Point & Ask cursor coordinates and underlying external window at the exact moment PTT begins.
+        _pendingCursorContextTask = CaptureCursorPointContextAsync();
+
         try
         {
             if (!_voiceService.StartRecording())
             {
+                _pendingCursorContextTask = null;
                 return;
             }
         }
         catch (Exception ex)
         {
+            _pendingCursorContextTask = null;
             WriteDiagnosticLog($"Microphone error: {ex.Message}");
             AppendActivity("Could not access your microphone. Check your audio input device and try again.");
             return;
@@ -679,6 +802,68 @@ public partial class MainWindow : Window
         UpdateHeaderState(AgentRunState.Listening, dryRun);
         UpdateMicButtonVisual();
         WriteDiagnosticLog($"Listening started ({source}).");
+    }
+
+    private Task<CursorPointContext?> CaptureCursorPointContextAsync()
+    {
+        if (!NativeMethods.GetCursorPos(out var pt))
+        {
+            return Task.FromResult<CursorPointContext?>(null);
+        }
+
+        IntPtr hit = NativeMethods.WindowFromPoint(pt);
+        if (hit == IntPtr.Zero)
+        {
+            return Task.FromResult<CursorPointContext?>(null);
+        }
+
+        IntPtr root = NativeMethods.GetRootWindow(hit);
+        if (root == IntPtr.Zero || !NativeMethods.IsWindowVisible(root))
+        {
+            return Task.FromResult<CursorPointContext?>(null);
+        }
+
+        NativeMethods.GetWindowThreadProcessId(root, out uint pid);
+        if (pid == 0 || pid == (uint)Environment.ProcessId)
+        {
+            return Task.FromResult<CursorPointContext?>(null);
+        }
+
+        string winTitle = NativeMethods.GetWindowTitle(root);
+        string procName = string.Empty;
+        try
+        {
+            using var proc = System.Diagnostics.Process.GetProcessById((int)pid);
+            procName = proc.ProcessName;
+        }
+        catch
+        {
+            // Best-effort process name lookup.
+        }
+
+        int px = pt.X;
+        int py = pt.Y;
+        DateTimeOffset capturedAtUtc = DateTimeOffset.UtcNow;
+        var uia = _uiAutomation;
+
+        return Task.Run(async () =>
+        {
+            PointHitTestSummary? hitSummary = null;
+            if (uia is not null)
+            {
+                try
+                {
+                    using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(220));
+                    hitSummary = await uia.HitTestPhysicalPointAsync(px, py, cts.Token);
+                }
+                catch
+                {
+                    // Non-fatal: crop + cursor coordinates are still captured.
+                }
+            }
+
+            return (CursorPointContext?)new CursorPointContext(px, py, root, winTitle, procName, hitSummary, capturedAtUtc);
+        });
     }
 
     private async Task EndPushToTalkAsync(string source)
@@ -739,6 +924,7 @@ public partial class MainWindow : Window
 
         if (cancelled)
         {
+            _pendingCursorContextTask = null;
             _overlayWindow.UpdateStatus(AgentRunState.Stopped, usage.EstimatedCostUsd, dryRun);
             UpdateHeaderState(AgentRunState.Stopped, dryRun);
             AppendActivity("Listening cancelled.");
@@ -747,6 +933,7 @@ public partial class MainWindow : Window
 
         if (failure is not null)
         {
+            _pendingCursorContextTask = null;
             _overlayWindow.UpdateStatus(AgentRunState.Idle, usage.EstimatedCostUsd, dryRun);
             UpdateHeaderState(AgentRunState.Idle, dryRun);
             WriteDiagnosticLog($"Voice transcription failed: {failure.Message}");
@@ -756,6 +943,7 @@ public partial class MainWindow : Window
 
         if (string.IsNullOrWhiteSpace(transcript))
         {
+            _pendingCursorContextTask = null;
             _overlayWindow.UpdateStatus(AgentRunState.Idle, usage.EstimatedCostUsd, dryRun);
             UpdateHeaderState(AgentRunState.Idle, dryRun);
             AppendActivity("Didn't hear any speech — try speaking a little closer to the mic.");
@@ -765,6 +953,25 @@ public partial class MainWindow : Window
         InstructionTextBox.Text = transcript;
         WriteDiagnosticLog($"Voice transcript: \"{transcript}\"");
         AppendActivity($"Heard: \"{transcript}\"");
+
+        // Speech-misfire protection: when voice matches a saved routine, require explicit confirmation before launching.
+        var matchedRoutine = _routineService?.TryMatchVoiceTrigger(transcript);
+        if (matchedRoutine is not null)
+        {
+            _pendingCursorContextTask = null;
+            _pendingVoiceRoutine = matchedRoutine;
+            RoutineConfirmText.Text = $"Run saved routine \"{matchedRoutine.Name}\"?";
+            RoutineConfirmBanner.Visibility = Visibility.Visible;
+            _overlayWindow.UpdateStatus(AgentRunState.Idle, usage.EstimatedCostUsd, dryRun);
+            UpdateHeaderState(AgentRunState.Idle, dryRun);
+            _overlayWindow.ShowToast(
+                "Confirm Routine",
+                $"Voice matched \"{matchedRoutine.Name}\" — click Run in Navigator to start.",
+                OverlayAccent.Annotation,
+                durationMs: 5500);
+            AppendActivity($"Matched routine \"{matchedRoutine.Name}\" — click Run to start or Cancel.");
+            return;
+        }
 
         if (ConfirmVoiceCheckBox.IsChecked == true)
         {
@@ -776,11 +983,83 @@ public partial class MainWindow : Window
             return;
         }
 
-        await StartAgentRunAsync();
+        await StartAgentRunAsync(fromVoice: true);
     }
 
-    private async Task StartAgentRunAsync()
+    public Task<RoutineDraft?> ShowRoutineEditorAsync(RoutineDraft draft, CancellationToken ct)
     {
+        if (ct.IsCancellationRequested)
+        {
+            return Task.FromCanceled<RoutineDraft?>(ct);
+        }
+
+        return Dispatcher.InvokeAsync(() =>
+        {
+            if (ct.IsCancellationRequested)
+            {
+                return (RoutineDraft?)null;
+            }
+
+            var dlg = new RoutineEditorWindow(draft);
+            using var reg = ct.Register(() => Dispatcher.InvokeAsync(() =>
+            {
+                try
+                {
+                    if (dlg.IsLoaded)
+                    {
+                        dlg.DialogResult = false;
+                    }
+                }
+                catch
+                {
+                    // Ignore if already closed.
+                }
+            }));
+
+            bool? ok = dlg.ShowDialog();
+            return !ct.IsCancellationRequested && ok == true ? dlg.ApprovedDraft : null;
+        }).Task;
+    }
+
+    private void ConfirmRunRoutineButton_Click(object sender, RoutedEventArgs e)
+    {
+        var routine = _pendingVoiceRoutine;
+        ClearPendingVoiceRoutine();
+        if (routine is not null && _runCts is null)
+        {
+            _ = LaunchSavedRoutineAsync(routine);
+        }
+    }
+
+    private void CancelRunRoutineButton_Click(object sender, RoutedEventArgs e)
+    {
+        ClearPendingVoiceRoutine();
+        AppendActivity("Cancelled routine.");
+    }
+
+    private void ClearPendingVoiceRoutine()
+    {
+        _pendingVoiceRoutine = null;
+        RoutineConfirmBanner.Visibility = Visibility.Collapsed;
+    }
+
+    private async Task LaunchSavedRoutineAsync(SavedRoutine routine)
+    {
+        if (_runCts is not null || _routineService is null)
+        {
+            return;
+        }
+
+        _routineService.MarkRoutineRun(routine.Id);
+        InstructionTextBox.Text = _routineService.BuildExecutionInstruction(routine);
+        _agentController?.ResetThread($"starting routine '{routine.Name}'");
+        AppendActivity($"Running routine \"{routine.Name}\"...");
+        await StartAgentRunAsync(fromVoice: false);
+    }
+
+    private async Task StartAgentRunAsync(bool fromVoice = false)
+    {
+        ClearPendingVoiceRoutine();
         string instruction = InstructionTextBox.Text.Trim();
         if (string.IsNullOrWhiteSpace(instruction))
         {
@@ -793,6 +1072,26 @@ public partial class MainWindow : Window
         {
             WriteDiagnosticLog("Agent controller is not wired up yet.");
             return;
+        }
+
+        CursorPointContext? cursorContext = null;
+        var cursorTask = _pendingCursorContextTask;
+        _pendingCursorContextTask = null;
+        if (cursorTask is not null)
+        {
+            try
+            {
+                using var waitCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(250));
+                var candidate = await cursorTask.WaitAsync(waitCts.Token);
+                if (candidate is not null && !candidate.IsExpired(DateTimeOffset.UtcNow, TimeSpan.FromSeconds(90)))
+                {
+                    cursorContext = candidate;
+                }
+            }
+            catch
+            {
+                // Non-fatal: proceed without Point & Ask crop if hit-test timed out.
+            }
         }
 
         bool dryRun = DryRunCheckBox.IsChecked == true;
@@ -808,7 +1107,11 @@ public partial class MainWindow : Window
         // and wait two DWM frames before the first screenshot.
         SetCaptureExclusion(exclude: true);
 
-        IntPtr focusTarget = region is { AnchorWindowHandle: var ah } && ah != IntPtr.Zero ? ah : targetHwnd;
+        IntPtr focusTarget = region is { AnchorWindowHandle: var ah } && ah != IntPtr.Zero
+            ? ah
+            : cursorContext is { RootWindowHandle: var ch } && ch != IntPtr.Zero
+                ? ch
+                : targetHwnd;
         if (!dryRun && focusTarget != IntPtr.Zero && NativeMethods.IsWindowVisible(focusTarget))
         {
             NativeMethods.SetForegroundWindow(focusTarget);
@@ -818,7 +1121,7 @@ public partial class MainWindow : Window
 
         try
         {
-            await _agentController.RunAsync(instruction, dryRun, targetHwnd, _runCts.Token, region);
+            await _agentController.RunAsync(instruction, dryRun, targetHwnd, _runCts.Token, region, cursorContext);
         }
         catch (OperationCanceledException)
         {
@@ -909,6 +1212,7 @@ public partial class MainWindow : Window
         Dispatcher.InvokeAsync(() =>
         {
             bool wasActive = _runCts is not null || _voiceCts is not null || _isVoiceListening || _isVoiceTranscribing;
+            _pendingCursorContextTask = null;
             if (_isVoiceListening)
             {
                 _voiceService.CancelRecording();
@@ -934,6 +1238,17 @@ public partial class MainWindow : Window
         });
     }
 
+    private void OnExternalUsageChanged(TokenUsageSnapshot usage)
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.InvokeAsync(() => UpdateInfoPopover(usage));
+            return;
+        }
+
+        UpdateInfoPopover(usage);
+    }
+
     private void OnAgentStateChanged(AgentRunState state, TokenUsageSnapshot usage, bool dryRun)
     {
         if (!Dispatcher.CheckAccess())
@@ -955,8 +1270,16 @@ public partial class MainWindow : Window
 
         if (usage.LastTurnTokensPerSecond > 0)
         {
-            double secs = usage.LastTurnDurationMs / 1000.0;
-            InfoSpeedText.Text = $"{usage.LastTurnTokensPerSecond:F1} tok/s · {secs:F1}s";
+            if (usage.LastTurnTtftMs > 0)
+            {
+                double ttftSecs = usage.LastTurnTtftMs / 1000.0;
+                InfoSpeedText.Text = $"{usage.LastTurnTokensPerSecond:F1} tok/s · {ttftSecs:F1}s TTFT";
+            }
+            else
+            {
+                double secs = usage.LastTurnDurationMs / 1000.0;
+                InfoSpeedText.Text = $"{usage.LastTurnTokensPerSecond:F1} tok/s · {secs:F1}s";
+            }
         }
         else
         {
@@ -974,7 +1297,13 @@ public partial class MainWindow : Window
             : stepsText;
 
         int pins = _overlayWindow.PersistentAnnotationCount;
-        InfoPinsText.Text = pins == 0 ? "None" : pins == 1 ? "1 active" : $"{pins} active";
+        int widgets = _artifactPresenter?.ActiveArtifactCount ?? 0;
+        int watchers = _screenWatcher?.ActiveWatcherCount ?? 0;
+        var pinParts = new List<string>();
+        if (pins > 0) pinParts.Add(pins == 1 ? "1 highlight" : $"{pins} highlights");
+        if (widgets > 0) pinParts.Add(widgets == 1 ? "1 interactive" : $"{widgets} interactive");
+        if (watchers > 0) pinParts.Add(watchers == 1 ? "1 watcher" : $"{watchers} watchers");
+        InfoPinsText.Text = pinParts.Count == 0 ? "None" : string.Join(" · ", pinParts);
 
         bool usesGpu = _voiceService.HardwareSummary.Contains("CUDA", StringComparison.OrdinalIgnoreCase)
                     && !_voiceService.HardwareSummary.Contains("CPU", StringComparison.OrdinalIgnoreCase);
@@ -1022,6 +1351,9 @@ public partial class MainWindow : Window
         DryRunCheckBox.IsEnabled = !running;
         ConfirmVoiceCheckBox.IsEnabled = !running;
         ContinueButton.Visibility = !running && _agentController?.CanContinue == true
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        NewThreadButton.Visibility = !running && _agentController?.HasActiveThread == true
             ? Visibility.Visible
             : Visibility.Collapsed;
         UpdateMicButtonVisual();
@@ -1224,8 +1556,8 @@ public partial class MainWindow : Window
         _killSwitch.PushToTalkPressed -= OnGlobalPushToTalkPressed;
         _killSwitch.PushToTalkReleased -= OnGlobalPushToTalkReleased;
         _killSwitch.ClearAnnotationsKeyPressed -= OnClearAnnotationsRequested;
-        _overlayWindow.PersistentAnnotationCountChanged -= OnPersistentAnnotationCountChanged;
         _dismissBar.ClearRequested -= OnClearAnnotationsRequested;
+        _artifactPresenter?.CloseArtifacts();
 
         if (_agentController is not null)
         {

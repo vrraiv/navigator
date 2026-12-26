@@ -45,6 +45,7 @@
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
                     <RowDefinition Height="*" />
                 </Grid.RowDefinitions>
 
@@ -62,6 +63,18 @@
                                 Orientation="Horizontal"
                                 VerticalAlignment="Center"
                                 Margin="10,0,0,0">
+                        <Button x:Name="NewThreadButton"
+                                Content="+"
+                                Style="{StaticResource NavIconButton}"
+                                Width="28"
+                                Height="26"
+                                Margin="0,0,3,0"
+                                FontSize="15"
+                                FontWeight="Medium"
+                                Foreground="#7DD3FC"
+                                Visibility="Collapsed"
+                                ToolTip="Start a new conversation"
+                                Click="NewThreadButton_Click" />
                         <Button x:Name="InfoButton"
                                 Style="{StaticResource NavIconButton}"
                                 Width="28"
@@ -394,9 +407,45 @@
                             Click="StartStopButton_Click" />
                 </Grid>
 
-                <!-- Row 2: Quiet Options & Contextual Actions -->
+                <!-- Row 2: Voice-Matched Routine Confirmation Strip (prevents speech misfires) -->
+                <Border x:Name="RoutineConfirmBanner"
+                        Grid.Row="2"
+                        Visibility="Collapsed"
+                        CornerRadius="8"
+                        Background="#D80C4A6E"
+                        BorderBrush="#38BDF8"
+                        BorderThickness="1"
+                        Padding="10,6"
+                        Margin="0,0,0,8">
+                    <DockPanel LastChildFill="True">
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                            <Button x:Name="ConfirmRunRoutineButton"
+                                    Content="Run"
+                                    Style="{StaticResource NavPrimaryButton}"
+                                    Padding="12,3"
+                                    FontSize="11.5"
+                                    Margin="8,0,6,0"
+                                    Click="ConfirmRunRoutineButton_Click" />
+                            <Button x:Name="CancelRunRoutineButton"
+                                    Content="Cancel"
+                                    Style="{StaticResource NavSecondaryButton}"
+                                    Padding="10,3"
+                                    FontSize="11.5"
+                                    Click="CancelRunRoutineButton_Click" />
+                        </StackPanel>
+                        <TextBlock x:Name="RoutineConfirmText"
+                                   Text="Run saved routine?"
+                                   Foreground="#E0F2FE"
+                                   FontFamily="Segoe UI Variable Text, Segoe UI"
+                                   FontSize="12"
+                                   VerticalAlignment="Center"
+                                   TextTrimming="CharacterEllipsis" />
+                    </DockPanel>
+                </Border>
+
+                <!-- Row 3: Quiet Options & Contextual Actions -->
                 <WrapPanel x:Name="OptionsPanel"
-                           Grid.Row="2"
+                           Grid.Row="3"
                            Orientation="Horizontal"
                            VerticalAlignment="Center"
                            Margin="0,0,0,10">
@@ -404,6 +453,8 @@
                               Content="Preview Only"
                               Style="{StaticResource NavCheckBox}"
                               Margin="2,2,14,2"
+                              Checked="DryRunCheckBox_Changed"
+                              Unchecked="DryRunCheckBox_Changed"
                               ToolTip="Show highlights on screen without clicking or typing" />
 
                     <CheckBox x:Name="ConfirmVoiceCheckBox"
@@ -441,9 +492,9 @@
                                VerticalAlignment="Center" />
                 </WrapPanel>
 
-                <!-- Row 3: Calm, Translucent Human-Readable Activity Feed -->
+                <!-- Row 4: Calm, Translucent Human-Readable Activity Feed -->
                 <Border x:Name="ActionLogBorder"
-                        Grid.Row="3"
+                        Grid.Row="4"
                         CornerRadius="9"
                         Background="#96070D19"
                         BorderBrush="#3D475569"

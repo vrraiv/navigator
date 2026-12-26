@@ -5,7 +5,9 @@ namespace SkydiveWin.Interop;
 internal static class NativeMethods
 {
     // Window Styles & Extended Styles
+    public const int GWL_STYLE = -16;
     public const int GWL_EXSTYLE = -20;
+    public const int WS_MAXIMIZEBOX = 0x00010000;
     public const int WS_EX_TRANSPARENT = 0x00000020;
     public const int WS_EX_TOOLWINDOW = 0x00000080;
     public const int WS_EX_LAYERED = 0x00080000;
@@ -40,6 +42,7 @@ internal static class NativeMethods
     public const int HALFTONE = 4;
     public const uint DIB_RGB_COLORS = 0;
     public const uint BI_RGB = 0;
+    public const uint PW_RENDERFULLCONTENT = 0x00000002;
 
     // Window walking / cloaking / ancestry / DWM frosted backdrop
     public const uint GW_HWNDNEXT = 2;
@@ -47,6 +50,7 @@ internal static class NativeMethods
     public const int DWMWA_CLOAKED = 14;
     public const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
     public const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+    public const int DWMWA_BORDER_COLOR = 34;
     public const int DWMWA_SYSTEMBACKDROP_TYPE = 38;
     public const int DWMWCP_ROUND = 2;
     public const int DWMSBT_TRANSIENTWINDOW = 3; // Acrylic frosted translucency on Windows 11
@@ -112,6 +116,7 @@ internal static class NativeMethods
     public const int WM_RBUTTONUP = 0x0205;
     public const uint MF_STRING = 0x00000000;
     public const uint MF_CHECKED = 0x00000008;
+    public const uint MF_POPUP = 0x00000010;
     public const uint MF_SEPARATOR = 0x00000800;
     public const uint TPM_RIGHTALIGN = 0x0008;
     public const uint TPM_BOTTOMALIGN = 0x0020;
@@ -577,6 +582,12 @@ internal static class NativeMethods
 
     [DllImport("user32.dll")]
     public static extern bool UnhookWinEvent(IntPtr hWinEventHook);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
+
+    [DllImport("gdi32.dll", SetLastError = true)]
+    public static extern IntPtr CreateCompatibleBitmap(IntPtr hdc, int nWidth, int nHeight);
 
     [DllImport("user32.dll")]
     public static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);

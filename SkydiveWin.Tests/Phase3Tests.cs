@@ -124,7 +124,7 @@ public sealed class Phase3Tests
     public void ClaudeAgentClient_ExposesPhase3AnnotationSchemaAndClearTool()
     {
         var tools = ClaudeAgentClient.BuildCachedToolsArray(1408, 792);
-        Assert.Equal(17, tools.Count);
+        Assert.Equal(22, tools.Count);
 
         var drawTool = tools.First(t => t?["name"]?.GetValue<string>() == "draw_annotation")!.AsObject();
         var props = drawTool["input_schema"]!["properties"]!.AsObject();

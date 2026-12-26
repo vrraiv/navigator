@@ -46,15 +46,19 @@ public partial class AnnotationDismissBar : Window
         NativeMethods.SetWindowDisplayAffinity(_hwnd, NativeMethods.WDA_EXCLUDEFROMCAPTURE);
     }
 
-    public void UpdatePinCount(int count, string clearHotkeyHint = "Ctrl+Shift+C")
+    public void UpdatePinCount(int count, string clearHotkeyHint = "Ctrl+Shift+C") =>
+        UpdateCounts(count, 0, clearHotkeyHint);
+
+    public void UpdateCounts(int pinnedHighlights, int activeArtifacts, string clearHotkeyHint = "Ctrl+Shift+C")
     {
         if (!Dispatcher.CheckAccess())
         {
-            Dispatcher.InvokeAsync(() => UpdatePinCount(count, clearHotkeyHint));
+            Dispatcher.InvokeAsync(() => UpdateCounts(pinnedHighlights, activeArtifacts, clearHotkeyHint));
             return;
         }
 
-        if (count <= 0)
+        int total = Math.Max(0, pinnedHighlights) + Math.Max(0, activeArtifacts);
+        if (total <= 0)
         {
             if (IsVisible)
             {
@@ -63,8 +67,15 @@ public partial class AnnotationDismissBar : Window
             return;
         }
 
-        PinCountText.Text = count == 1 ? "1 pinned highlight" : $"{count} pinned highlights";
-        ClearPinsButton.ToolTip = $"Clear all pinned highlights ({clearHotkeyHint})";
+        PinCountText.Text = (pinnedHighlights, activeArtifacts) switch
+        {
+            (> 0, > 0) => $"{total} onscreen overlays",
+            (0, 1) => "1 interactive view",
+            (0, > 1) => $"{activeArtifacts} interactive views",
+            (1, 0) => "1 pinned highlight",
+            _ => $"{pinnedHighlights} pinned highlights"
+        };
+        ClearPinsButton.ToolTip = $"Clear all onscreen overlays ({clearHotkeyHint})";
 
         if (!IsVisible)
         {

@@ -31,16 +31,19 @@ public partial class OverlayWindow : Window, IOverlayPresenter
         public double OffsetDipY { get; set; }
     }
 
+    private const string AnchorOwnerKey = "overlay";
+
     private IntPtr _hwnd;
     private AgentRunState _currentState = AgentRunState.Idle;
     private readonly DispatcherTimer _toastTimer;
     private readonly WindowAnchorTracker _anchorTracker;
+    private readonly bool _ownsAnchorTracker;
     private readonly List<PinnedAnnotationItem> _pinnedItems = new();
     private UIElement? _selectedRegionVisual;
 
     public event Action<int>? PersistentAnnotationCountChanged;
 
-    public OverlayWindow()
+    public OverlayWindow(WindowAnchorTracker? sharedAnchorTracker = null)
     {
         InitializeComponent();
         _toastTimer = new DispatcherTimer();
@@ -50,7 +53,8 @@ public partial class OverlayWindow : Window, IOverlayPresenter
             ToastBorder.Visibility = Visibility.Collapsed;
         };
 
-        _anchorTracker = new WindowAnchorTracker();
+        _ownsAnchorTracker = sharedAnchorTracker is null;
+        _anchorTracker = sharedAnchorTracker ?? new WindowAnchorTracker();
         _anchorTracker.WindowPositionChanged += OnAnchoredWindowPositionChanged;
         _anchorTracker.WindowClosed += OnAnchoredWindowClosed;
 
@@ -120,7 +124,13 @@ public partial class OverlayWindow : Window, IOverlayPresenter
     private void OnClosed(object? sender, EventArgs e)
     {
         _toastTimer.Stop();
-        _anchorTracker.Dispose();
+        _anchorTracker.WindowPositionChanged -= OnAnchoredWindowPositionChanged;
+        _anchorTracker.WindowClosed -= OnAnchoredWindowClosed;
+        _anchorTracker.UntrackOwner(AnchorOwnerKey);
+        if (_ownsAnchorTracker)
+        {
+            _anchorTracker.Dispose();
+        }
         SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
     }
 
@@ -276,7 +286,7 @@ public partial class OverlayWindow : Window, IOverlayPresenter
         }
 
         _pinnedItems.Clear();
-        _anchorTracker.Clear();
+        _anchorTracker.UntrackOwner(AnchorOwnerKey);
         RebuildSpotlightDimLayer();
         NotifyPinCountChanged();
     }
@@ -430,7 +440,7 @@ public partial class OverlayWindow : Window, IOverlayPresenter
             if (spec.AnchorWindowHandle != IntPtr.Zero)
             {
                 IntPtr root = NativeMethods.GetRootWindow(spec.AnchorWindowHandle);
-                if (root != IntPtr.Zero && _anchorTracker.TrackWindow(root, out baseDx, out baseDy))
+                if (root != IntPtr.Zero && _anchorTracker.TrackWindow(root, out baseDx, out baseDy, AnchorOwnerKey))
                 {
                     anchorRoot = root;
                 }

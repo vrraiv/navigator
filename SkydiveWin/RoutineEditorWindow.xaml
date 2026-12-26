@@ -1,0 +1,132 @@
+<Window x:Class="SkydiveWin.RoutineEditorWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Save Routine · Navigator"
+        Width="480"
+        Height="440"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        Topmost="True"
+        ShowInTaskbar="False"
+        WindowStartupLocation="CenterScreen"
+        ResizeMode="NoResize">
+
+    <Border Background="#EB0F172A"
+            BorderBrush="#475569"
+            BorderThickness="1.2"
+            CornerRadius="12"
+            Padding="18,14,18,16">
+        <Border.Effect>
+            <DropShadowEffect BlurRadius="20" ShadowDepth="4" Opacity="0.5" Color="#000000" />
+        </Border.Effect>
+
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+
+            <!-- Header -->
+            <DockPanel Grid.Row="0" Margin="0,0,0,12" MouseLeftButtonDown="Header_MouseLeftButtonDown" Background="Transparent">
+                <Button DockPanel.Dock="Right"
+                        Content="✕"
+                        Style="{StaticResource NavCloseButton}"
+                        Width="26"
+                        Height="24"
+                        Click="CancelButton_Click" />
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Ellipse Width="7" Height="7" Fill="#38BDF8" Margin="0,0,8,0" VerticalAlignment="Center" />
+                    <TextBlock Text="Review &amp; Save Routine"
+                               Foreground="#F8FAFC"
+                               FontFamily="Segoe UI Variable Display, Segoe UI"
+                               FontSize="14"
+                               FontWeight="SemiBold" />
+                </StackPanel>
+            </DockPanel>
+
+            <!-- Routine Name -->
+            <StackPanel Grid.Row="1" Margin="0,0,0,9">
+                <TextBlock Text="Name" Foreground="#94A3B8" FontSize="11.5" Margin="0,0,0,4" />
+                <TextBox x:Name="NameBox"
+                         Background="#162033"
+                         Foreground="#F8FAFC"
+                         CaretBrush="#38BDF8"
+                         BorderBrush="#334155"
+                         BorderThickness="1"
+                         Padding="8,6"
+                         FontSize="13" />
+            </StackPanel>
+
+            <!-- Voice Trigger Phrase -->
+            <StackPanel Grid.Row="2" Margin="0,0,0,9">
+                <TextBlock Text="Voice phrase (say &quot;run ...&quot; or speak the phrase directly)" Foreground="#94A3B8" FontSize="11.5" Margin="0,0,0,4" />
+                <TextBox x:Name="TriggerBox"
+                         Background="#162033"
+                         Foreground="#F8FAFC"
+                         CaretBrush="#38BDF8"
+                         BorderBrush="#334155"
+                         BorderThickness="1"
+                         Padding="8,6"
+                         FontSize="13" />
+            </StackPanel>
+
+            <!-- Plain-English Goal -->
+            <StackPanel Grid.Row="3" Margin="0,0,0,9">
+                <TextBlock Text="Goal (plain English only)" Foreground="#94A3B8" FontSize="11.5" Margin="0,0,0,4" />
+                <TextBox x:Name="GoalBox"
+                         Background="#162033"
+                         Foreground="#F8FAFC"
+                         CaretBrush="#38BDF8"
+                         BorderBrush="#334155"
+                         BorderThickness="1"
+                         Padding="8,6"
+                         Height="58"
+                         AcceptsReturn="True"
+                         TextWrapping="Wrap"
+                         VerticalScrollBarVisibility="Auto"
+                         FontSize="12.5" />
+            </StackPanel>
+
+            <!-- Editable Steps List -->
+            <DockPanel Grid.Row="4" Margin="0,0,0,12" LastChildFill="True">
+                <TextBlock DockPanel.Dock="Top" Text="Steps (one plain-English step per line)" Foreground="#94A3B8" FontSize="11.5" Margin="0,0,0,4" />
+                <TextBox x:Name="StepsBox"
+                         Background="#162033"
+                         Foreground="#E2E8F0"
+                         CaretBrush="#38BDF8"
+                         BorderBrush="#334155"
+                         BorderThickness="1"
+                         Padding="8,6"
+                         AcceptsReturn="True"
+                         TextWrapping="Wrap"
+                         VerticalScrollBarVisibility="Auto"
+                         FontSize="12" />
+            </DockPanel>
+
+            <!-- Footer Buttons -->
+            <DockPanel Grid.Row="5">
+                <TextBlock Text="Always uses normal approval &amp; send-guard prompts."
+                           Foreground="#64748B"
+                           FontSize="11"
+                           VerticalAlignment="Center" />
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" HorizontalAlignment="Right">
+                    <Button Content="Cancel"
+                            IsCancel="True"
+                            Style="{StaticResource NavSecondaryButton}"
+                            Padding="14,6"
+                            Margin="0,0,8,0"
+                            Click="CancelButton_Click" />
+                    <Button Content="Save Routine"
+                            Style="{StaticResource NavPrimaryButton}"
+                            Padding="16,6"
+                            Click="SaveButton_Click" />
+                </StackPanel>
+            </DockPanel>
+        </Grid>
+    </Border>
+</Window>

@@ -6,6 +6,7 @@ namespace SkydiveWin.Models;
 public sealed class AppSettings
 {
     public string Model { get; set; } = "claude-haiku-5-5";
+    public string WatcherVerifyModel { get; set; } = "claude-haiku-5-5";
     public string Effort { get; set; } = "medium";
     public int MaxTurns { get; set; } = 35;
     public double MaxCostUsd { get; set; } = 1.00;
@@ -31,6 +32,8 @@ public sealed class AppSettings
     public int CursorGlideMs { get; set; } = 110;
     public bool GateMessagingSend { get; set; } = true;
     public bool StartMinimizedToTray { get; set; } = false;
+    public int ThreadIdleResetMinutes { get; set; } = 15;
+    public int StreamIdleTimeoutSeconds { get; set; } = 90;
     public double? InputCostPerMillionTokens { get; set; }
     public double? OutputCostPerMillionTokens { get; set; }
     public double? CacheWriteCostPerMillionTokens { get; set; }
@@ -69,6 +72,11 @@ public sealed class AppSettings
                         loaded.Model = "claude-haiku-5-5";
                     }
 
+                    if (string.IsNullOrWhiteSpace(loaded.WatcherVerifyModel))
+                    {
+                        loaded.WatcherVerifyModel = "claude-haiku-5-5";
+                    }
+
                     if (loaded.MaxTurns <= 0)
                     {
                         loaded.MaxTurns = 35;
@@ -93,6 +101,8 @@ public sealed class AppSettings
                         ? 0
                         : Math.Clamp(loaded.SendGuardTimeoutSeconds, 10, 600);
                     loaded.CursorGlideMs = Math.Clamp(loaded.CursorGlideMs, 40, 300);
+                    loaded.ThreadIdleResetMinutes = Math.Clamp(loaded.ThreadIdleResetMinutes <= 0 ? 15 : loaded.ThreadIdleResetMinutes, 1, 120);
+                    loaded.StreamIdleTimeoutSeconds = Math.Clamp(loaded.StreamIdleTimeoutSeconds <= 0 ? 90 : loaded.StreamIdleTimeoutSeconds, 15, 300);
                     loaded.Effort = NormalizeEffort(loaded.Effort);
                     if (string.IsNullOrWhiteSpace(loaded.PushToTalkHotkey))
                     {

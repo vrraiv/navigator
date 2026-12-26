@@ -9,9 +9,19 @@ namespace SkydiveWin.Services;
 /// </summary>
 public sealed class WindowAnchorTracker : IDisposable
 {
-    private readonly record struct TrackedWindow(
-        IntPtr Hwnd,
-        NativeMethods.RECT InitialRect);
+    private sealed class TrackedWindow
+    {
+        public IntPtr Hwnd { get; }
+        public NativeMethods.RECT InitialRect { get; }
+        public HashSet<string> Owners { get; }
+
+        public TrackedWindow(IntPtr hwnd, NativeMethods.RECT initialRect, string initialOwner)
+        {
+            Hwnd = hwnd;
+            InitialRect = initialRect;
+            Owners = new HashSet<string>(StringComparer.Ordinal) { initialOwner };
+        }
+    }
 
     private readonly NativeMethods.WinEventDelegate _eventCallback;
     private readonly Dictionary<IntPtr, TrackedWindow> _tracked = new();
@@ -31,7 +41,7 @@ public sealed class WindowAnchorTracker : IDisposable
 
     public bool HasTrackedWindows => _tracked.Count > 0;
 
-    public bool TrackWindow(IntPtr hwnd, out int currentDeltaX, out int currentDeltaY)
+    public bool TrackWindow(IntPtr hwnd, out int currentDeltaX, out int currentDeltaY, string ownerKey = "default")
     {
         currentDeltaX = 0;
         currentDeltaY = 0;
@@ -54,6 +64,7 @@ public sealed class WindowAnchorTracker : IDisposable
 
         if (_tracked.TryGetValue(root, out var existing))
         {
+            existing.Owners.Add(ownerKey);
             (currentDeltaX, currentDeltaY) = ComputeAnchorDelta(
                 existing.InitialRect.Left,
                 existing.InitialRect.Top,
@@ -62,11 +73,43 @@ public sealed class WindowAnchorTracker : IDisposable
         }
         else
         {
-            _tracked[root] = new TrackedWindow(root, nowRect);
+            _tracked[root] = new TrackedWindow(root, nowRect, ownerKey);
         }
 
         EnsureHooksInstalled();
         return true;
+    }
+
+    public void UntrackOwner(string ownerKey)
+    {
+        if (_tracked.Count == 0)
+        {
+            return;
+        }
+
+        List<IntPtr>? toRemove = null;
+        foreach (var (hwnd, entry) in _tracked)
+        {
+            entry.Owners.Remove(ownerKey);
+            if (entry.Owners.Count == 0)
+            {
+                toRemove ??= new List<IntPtr>();
+                toRemove.Add(hwnd);
+            }
+        }
+
+        if (toRemove is not null)
+        {
+            foreach (var hwnd in toRemove)
+            {
+                _tracked.Remove(hwnd);
+            }
+        }
+
+        if (_tracked.Count == 0)
+        {
+            UninstallHooks();
+        }
     }
 
     public void Clear()

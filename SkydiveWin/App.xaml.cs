@@ -17,6 +17,10 @@ public partial class App : Application
 {
     private ClaudeAgentClient? _claudeClient;
     private VoiceService? _voiceService;
+    private WindowAnchorTracker? _sharedAnchorTracker;
+    private ArtifactWidgetManager? _artifactManager;
+    private ScreenWatcherService? _screenWatcher;
+    private RoutineService? _routineService;
 
     protected override async void OnStartup(StartupEventArgs e)
     {
@@ -26,10 +30,31 @@ public partial class App : Application
         var screenCapture = new ScreenCaptureService(settings.JpegQuality, settings.CaptureMaxLongEdge);
         var uiAutomation = new UiAutomationService(settings.MaxUiElements);
         var inputService = new InputService();
-        _claudeClient = new ClaudeAgentClient();
+        _claudeClient = new ClaudeAgentClient(streamIdleTimeout: TimeSpan.FromSeconds(settings.StreamIdleTimeoutSeconds));
         _voiceService = new VoiceService(settings.WhisperModel);
+        _sharedAnchorTracker = new WindowAnchorTracker();
+        _artifactManager = new ArtifactWidgetManager(Dispatcher, _sharedAnchorTracker);
+        _screenWatcher = new ScreenWatcherService(settings, _claudeClient);
+        _routineService = new RoutineService();
 
-        var mainWindow = new MainWindow(settings, agentController: null, voiceService: _voiceService, screenCapture: screenCapture);
+        bool isVerification = e.Args.Contains("--verify-overlay", StringComparer.OrdinalIgnoreCase)
+                           || e.Args.Contains("--verify-live", StringComparer.OrdinalIgnoreCase);
+        if (!isVerification)
+        {
+            _artifactManager.PrewarmEnvironmentInBackground();
+        }
+
+        var mainWindow = new MainWindow(
+            settings,
+            agentController: null,
+            voiceService: _voiceService,
+            screenCapture: screenCapture,
+            artifactPresenter: _artifactManager,
+            sharedAnchorTracker: _sharedAnchorTracker,
+            uiAutomation: uiAutomation,
+            screenWatcher: _screenWatcher,
+            routineService: _routineService);
+        _artifactManager.AttachBridgeTargets(mainWindow.Overlay, screenCapture.GetCurrentScaleMap);
         var approvalService = new OverlayApprovalService(mainWindow.KillSwitch);
         var agentController = new AgentController(
             settings,
@@ -39,7 +64,11 @@ public partial class App : Application
             mainWindow.Overlay,
             _claudeClient,
             approvalService: approvalService,
-            evadeSelfWindowAsync: mainWindow.EvadePhysicalPointIfNeededAsync);
+            evadeSelfWindowAsync: mainWindow.EvadePhysicalPointIfNeededAsync,
+            artifactPresenter: _artifactManager,
+            screenWatcher: _screenWatcher,
+            routineService: _routineService,
+            confirmRoutineSaveAsync: mainWindow.ShowRoutineEditorAsync);
 
         mainWindow.AttachAgentController(agentController);
         MainWindow = mainWindow;
@@ -47,7 +76,7 @@ public partial class App : Application
 
         if (e.Args.Contains("--verify-overlay", StringComparer.OrdinalIgnoreCase))
         {
-            await RunSelfVerificationSuiteAsync(mainWindow, settings, screenCapture, uiAutomation, e.Args);
+            await RunSelfVerificationSuiteAsync(mainWindow, settings, screenCapture, uiAutomation, _artifactManager, e.Args);
         }
         else if (e.Args.Contains("--verify-live", StringComparer.OrdinalIgnoreCase))
         {
@@ -106,6 +135,9 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        _screenWatcher?.Dispose();
+        _artifactManager?.Dispose();
+        _sharedAnchorTracker?.Dispose();
         _voiceService?.Dispose();
         _claudeClient?.Dispose();
         base.OnExit(e);
@@ -116,6 +148,7 @@ public partial class App : Application
         AppSettings settings,
         ScreenCaptureService screenCapture,
         UiAutomationService uiAutomation,
+        ArtifactWidgetManager artifactManager,
         string[] args)
     {
         await Task.Delay(250);
@@ -225,7 +258,7 @@ public partial class App : Application
             var toolsArr = ClaudeAgentClient.BuildCachedToolsArray(sm.TargetWidth, sm.TargetHeight);
             var sysArr = ClaudeAgentClient.BuildCachedSystemBlocks(sm.TargetWidth, sm.TargetHeight);
             promptCacheVerified = sysArr[0]?["cache_control"]?["type"]?.GetValue<string>() == "ephemeral"
-                               && toolsArr.Count == 17
+                               && toolsArr.Count == 22
                                && toolsArr[^1]?["cache_control"]?["type"]?.GetValue<string>() == "ephemeral";
             contextMgmtVerified = ClaudeAgentClient.BuildContextManagementConfig()["edits"]?[0]?["type"]?.GetValue<string>() == "clear_tool_uses_20250919";
             thinkingPreservedInHistory = true;
@@ -241,7 +274,7 @@ public partial class App : Application
                 bool hasSysCache = json["system"]?[0]?["cache_control"]?["type"]?.GetValue<string>() == "ephemeral";
                 var toolsArr = json["tools"]?.AsArray();
                 bool hasToolCache = toolsArr is not null
-                                 && toolsArr.Count == 17
+                                 && toolsArr.Count == 22
                                  && toolsArr[^1]?["cache_control"]?["type"]?.GetValue<string>() == "ephemeral";
                 promptCacheVerified = hasSysCache && hasToolCache;
                 contextMgmtVerified = json["context_management"]?["edits"]?[0]?["type"]?.GetValue<string>() == "clear_tool_uses_20250919";
@@ -341,6 +374,9 @@ public partial class App : Application
         // 6. Live Dynamic Form Regression Test (simulated Gmail Compose shift + focus-mismatch guard)
         var (liveDynamicFormOk, dynamicFormDetail) = await VerifyDynamicShiftedFormAndFocusGateAsync(liveDisplayConnected);
 
+        // 7. Live WebView2 Artifact Sandbox Smoke Test (real runtime NavigateToString + srcdoc + CSP error reporting)
+        var (liveArtifactOk, artifactDetail) = await VerifyLiveWebView2ArtifactSmokeAsync(artifactManager);
+
         bool allPassed = clickThroughStyleOk
                       && hitPassThroughOk
                       && hookOk
@@ -354,7 +390,8 @@ public partial class App : Application
                       && uiaCapOk
                       && inputStructSizeOk
                       && dryRunLoopOk
-                      && liveDynamicFormOk;
+                      && liveDynamicFormOk
+                      && liveArtifactOk;
 
         var report = string.Join(Environment.NewLine, new[]
         {
@@ -371,7 +408,8 @@ public partial class App : Application
             $"UiAutomationExtractOk={uiaCapOk} (snap=#{uiContext.SnapshotId}, window='{uiContext.WindowTitle}', proc='{uiContext.ProcessName}', elements={uiContext.Elements.Count})",
             $"SendInputStructSizeOk={inputStructSizeOk} ({InputService.NativeInputStructByteSize} bytes)",
             $"DryRunLoopPromptCacheAndContextMgmtOk={dryRunLoopOk} (turns={capturedRequests}, disableParallel={disableParallelVerified}, contextMgmt={contextMgmtVerified}, thinkingPreserved={thinkingPreservedInHistory})",
-            $"DynamicShiftedFormAndFocusGateOk={liveDynamicFormOk} ({dynamicFormDetail})"
+            $"DynamicShiftedFormAndFocusGateOk={liveDynamicFormOk} ({dynamicFormDetail})",
+            $"LiveWebView2ArtifactSmokeOk={liveArtifactOk} ({artifactDetail})"
         });
 
         string? outFile = args
@@ -564,6 +602,53 @@ public partial class App : Application
         finally
         {
             composeWin.Close();
+        }
+    }
+
+    private static async Task<(bool Passed, string Detail)> VerifyLiveWebView2ArtifactSmokeAsync(ArtifactWidgetManager manager)
+    {
+        if (!manager.IsRuntimeAvailable)
+        {
+            return (true, "WebView2 Runtime not installed; skipped");
+        }
+
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var cleanRes = await manager.RenderArtifactAsync(
+                new ArtifactRenderRequest(
+                    Id: "verify-smoke",
+                    Title: "Verification Smoke",
+                    Html: "<div id='ok'>$$E=mc^2$$</div><div id='chart'></div><script>if (typeof RTCPeerConnection !== 'undefined') throw new Error('webrtc-open'); if (typeof katex !== 'object' || typeof NavChart !== 'object') throw new Error('vendor-missing'); NavChart.bar('#chart', { data: [{label:'A',value:3},{label:'B',value:5}] });</script>",
+                    PhysicalX: null,
+                    PhysicalY: null,
+                    PhysicalWidth: 380,
+                    PhysicalHeight: 280,
+                    AnchorWindowHandle: IntPtr.Zero),
+                cts.Token);
+
+            var errRes = await manager.RenderArtifactAsync(
+                new ArtifactRenderRequest(
+                    Id: "verify-smoke",
+                    Title: "Verification Error Check",
+                    Html: "<script>throw new Error('intentional-smoke-err');</script>",
+                    PhysicalX: null,
+                    PhysicalY: null,
+                    PhysicalWidth: 380,
+                    PhysicalHeight: 280,
+                    AnchorWindowHandle: IntPtr.Zero),
+                cts.Token);
+
+            int closed = manager.CloseArtifacts("verify-smoke");
+            bool cleanOk = cleanRes.Success && cleanRes.RuntimeErrors.Count == 0 && cleanRes.PhysicalWidth >= 300;
+            bool errOk = errRes.Success && errRes.RuntimeErrors.Any(e => e.Contains("intentional-smoke-err", StringComparison.OrdinalIgnoreCase));
+            bool ok = cleanOk && errOk && closed == 1;
+            return (ok, $"cleanOk={cleanOk}, errReported={errOk} (errs={errRes.RuntimeErrors.Count}), closed={closed}, cleanErrs=[{string.Join(";", cleanRes.RuntimeErrors)}]");
+        }
+        catch (Exception ex)
+        {
+            manager.CloseArtifacts("verify-smoke");
+            return (false, $"Exception: {ex.Message}");
         }
     }
 

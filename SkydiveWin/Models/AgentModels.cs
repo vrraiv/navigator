@@ -37,14 +37,22 @@ public sealed record TokenUsageSnapshot(
     long LastTurnDurationMs = 0,
     long TotalTurnDurationMs = 0,
     double LastTurnCostUsd = 0.0,
-    int FastPathCount = 0)
+    int FastPathCount = 0,
+    long LastTurnTtftMs = 0,
+    long LastTurnGenerationMs = 0)
 {
     public static readonly TokenUsageSnapshot Zero = new(0, 0, 0, 0, 0.0);
 
-    public double LastTurnTokensPerSecond =>
-        LastTurnDurationMs > 0 && LastTurnOutputTokens > 0
-            ? LastTurnOutputTokens / (LastTurnDurationMs / 1000.0)
-            : 0.0;
+    public double LastTurnTokensPerSecond
+    {
+        get
+        {
+            long speedMs = LastTurnGenerationMs > 0 ? LastTurnGenerationMs : LastTurnDurationMs;
+            return speedMs > 0 && LastTurnOutputTokens > 0
+                ? LastTurnOutputTokens / (speedMs / 1000.0)
+                : 0.0;
+        }
+    }
 
     public double AverageTokensPerSecond =>
         TotalTurnDurationMs > 0 && OutputTokens > 0
@@ -66,7 +74,9 @@ public sealed record TokenUsageSnapshot(
         long addCacheWrite,
         long addCacheRead,
         double addCostUsd,
-        long turnDurationMs = 0) =>
+        long turnDurationMs = 0,
+        long ttftMs = 0,
+        long generationMs = 0) =>
         new(
             InputTokens + addInput,
             OutputTokens + addOutput,
@@ -78,7 +88,20 @@ public sealed record TokenUsageSnapshot(
             turnDurationMs,
             TotalTurnDurationMs + Math.Max(0, turnDurationMs),
             addCostUsd,
-            FastPathCount);
+            FastPathCount,
+            ttftMs,
+            generationMs);
+
+    public TokenUsageSnapshot AddExternal(
+        long addInput,
+        long addOutput,
+        double addCostUsd) =>
+        this with
+        {
+            InputTokens = InputTokens + addInput,
+            OutputTokens = OutputTokens + addOutput,
+            EstimatedCostUsd = EstimatedCostUsd + addCostUsd
+        };
 
     public TokenUsageSnapshot AddFastPath() =>
         this with { FastPathCount = FastPathCount + 1 };

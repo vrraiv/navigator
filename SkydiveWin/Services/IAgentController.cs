@@ -6,17 +6,24 @@ public interface IAgentController
 {
     bool IsRunning { get; }
     bool CanContinue { get; }
+    bool HasActiveThread { get; }
+    int ThreadTurnCount { get; }
     TokenUsageSnapshot SessionUsage { get; }
     event Action<string>? LogMessage;
     event Action<string>? ActivityMessage;
     event Action<AgentRunState, TokenUsageSnapshot, bool>? StateChanged;
+    event Action<TokenUsageSnapshot>? UsageChanged;
 
     Task RunAsync(
         string instruction,
         bool dryRun,
         IntPtr preferredTargetWindow,
         CancellationToken cancellationToken,
-        SelectedScreenRegion? selectedRegion = null);
+        SelectedScreenRegion? selectedRegion = null,
+        CursorPointContext? cursorContext = null,
+        bool startNewThread = false);
 
     Task ContinueAsync(CancellationToken cancellationToken);
+    void ResetThread(string? reason = null);
+    void RecordExternalUsage(long inputTokens, long outputTokens, double costUsd);
 }

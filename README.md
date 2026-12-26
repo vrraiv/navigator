@@ -1,86 +1,152 @@
 # Navigator
 
-Navigator is a native Windows desktop agent prototype built on .NET 8 and Windows Presentation Foundation (WPF), modelled after OpenAI's Skydive. The program watches the primary display, draws click-through visual annotations directly over active applications, and executes mouse and keyboard actions through the Anthropic Claude Messages API.
+Navigator is a native Windows 11 desktop assistant built with .NET 8 and WPF, inspired by Skydive. It combines real-time visual perception, live Windows UI Automation grounding, local Push-to-Talk voice input, click-through onscreen annotations, sandboxed interactive WebView2 artifacts, zero-token background screen watchers, and reusable plain-English voice routines — powered by the Anthropic Claude Messages API (`/v1/messages` with SSE streaming).
 
-## How the agent loop works
+---
 
-Each task runs as a bounded perception-and-action loop between the Windows desktop and `/v1/messages`. Rather than relying on screen pixels alone, Navigator pairs a downscaled screenshot with structured accessibility metadata from the active window so that coordinate selection stays grounded in visible controls.
+## Core Capabilities
 
-1. **Screen capture and coordinate mapping:** `ScreenCaptureService` captures the primary monitor through Win32 GDI halftone stretching into a 1280×720 JPEG at quality 75, tracks the physical-to-model scale factors under `PerMonitorV2` DPI awareness, and computes a pixel-difference ratio across consecutive frames to detect whether the user interface has settled.
-2. **Foreground accessibility context:** `UiAutomationService` walks the active external window with Windows UI Automation (UIA) and extracts up to 60 visible interactive controls – buttons, text inputs, tabs, combo boxes and menu items – with their bounding rectangles projected into the same 1280×720 coordinate space as the screenshot.
-3. **Cached tool calling:** `ClaudeAgentClient` sends the current screenshot, the pruned UIA JSON snapshot and recent turn history to Claude with native tool definitions (`click`, `double_click`, `right_click`, `type_text`, `press_key`, `scroll`, `draw_annotation`, `wait` and `done`). Ephemeral prompt caching is enabled on both the system prompt and the tool catalogue so that repeated turns reuse cached prefix tokens.
-4. **Click-through preview and input injection:** Before an action runs, `OverlayWindow` draws an animated target ring or labelled bounding box at the physical screen coordinates for 300 milliseconds. Unless Dry Run mode is active, `InputService` then dispatches the mouse or keyboard event through Win32 `SendInput` and waits for frame differences to fall below the settle threshold before starting the next turn.
+### 1. Precision Desktop Automation & Safety
+- **UIA-grounded interaction + Smart Zoom:** Captures the primary display at aspect-preserving resolution (up to `1568px` long edge, `<= 1.12 MP` budget under `PerMonitorV2` DPI awareness) paired with snapshot-versioned UI Automation metadata (`UiAutomationService`). Clicks and typing resolve live control bounds at action time, verify keyboard focus before typing a single character, and automatically request a 1:1 native pixel **Smart Zoom** crop on dense or unindexed targets.
+- **Structure-normalized drift guard & self-window evasion:** Aborts clicks safely if the target window shifts or changes underneath the cursor (while filtering out blinking text carets), and automatically hides/evades Navigator's own windows so `SendInput` hits the underlying app cleanly.
+- **Hardened PowerShell & Recycle Bin floor:**
+  - `query_powershell`: AST-validated read-only queries with FileSystem-only runtime proxies, credential/token path denylist, and scrubbed child environment variables.
+  - `recycle_files`: Moves unwanted files/shortcuts safely to the Windows Recycle Bin (fixed drives only, protected system/AppData roots, size/count caps).
+  - `run_powershell_mutate`: Always requires explicit confirmation via a capture-excluded `ApprovalWindow` (`Ctrl+Shift+Y` / `Ctrl+Shift+N`, no timeout by default for scripts).
+- **Messaging Send Guard:** Detects mail/chat apps (Gmail, Outlook, Slack, Teams, Discord, etc.) and requires confirmation before `Enter`, `Ctrl+Enter`, `Alt+S`, embedded newlines, or clicking `Send`/`Post`/`Reply` buttons (3-minute default countdown).
+- **Tier-0 local fast path:** Common exact media/volume/window shortcuts execute locally in `<50ms` using zero API tokens.
 
-Two Win32 window attributes keep the agent from interfering with the desktop it observes. First, `OverlayWindow` applies `WS_EX_LAYERED`, `WS_EX_TRANSPARENT`, `WS_EX_TOOLWINDOW` and `WS_EX_NOACTIVATE`, which allows mouse clicks to pass straight through the canvas without stealing focus. Second, both `MainWindow` and `OverlayWindow` set `WDA_EXCLUDEFROMCAPTURE` through `SetWindowDisplayAffinity` so that neither the floating control bar nor the overlay annotations appear in screenshots sent to the model.
+### 2. Local Push-to-Talk Voice & "Point & Ask"
+- **Offline Whisper.net transcription (`VoiceService`):** Records 16 kHz mono audio via `NAudio` while holding `Right Alt` (or tap/hold the Mic button) and transcribes locally on GPU (CUDA auto-detection) or CPU. Automatically selects and downloads the appropriate `ggml` model to `%LocalAppData%\SkydiveWin\models\` on first use.
+- **Cursor-aware Point & Ask:** Captures the cursor's physical position, underlying external window, and UIA hit-test label at the exact instant voice recording begins, attaching a fresh 1:1 `480×320` crop centered on what you were pointing at.
 
-## Configuration and prerequisites
+### 3. Conversational Streaming & Rolling Thread Memory
+- **SSE Streaming (`ClaudeAgentClient`):** Streams `/v1/messages` via `HttpCompletionOption.ResponseHeadersRead` with per-event idle timeouts, `ping` heartbeat handling, mid-stream error recovery, live HUD progress (*"Building interactive view..."*), and **TTFT + true generation `tok/s`** metrics tucked behind the quiet `i` hover popover.
+- **Rolling multi-turn threads (`AgentController`):** Follow-ups (*"Add a K slider to that chart"*, *"Try again, I missed the approval"*) preserve append-only conversation history, signed `thinking`/`redacted_thinking` blocks, prompt cache breakpoints, and server-side `clear_tool_uses_20250919` context editing — with safe rollback on mid-stream cancellation and `is_error` recovery on mid-tool cancellation. Start a fresh thread anytime via the `+` button in the header bar.
 
-Building and running the solution requires Windows 10 (version 2004 or later) or Windows 11, the .NET 8 Windows Desktop SDK (`net8.0-windows`), and an Anthropic API key. Navigator resolves `ANTHROPIC_API_KEY` from the process environment, from a `.env` file in the repository root, or from user and machine environment variables:
+### 4. Onscreen Annotations & Sandboxed Interactive Artifacts
+- **Sticky click-through annotations (`OverlayWindow`):** Draws translucent highlights, boxes, arrows, spotlights, and floating callout cards (`draw_annotation`) that follow anchored windows via Win32 `SetWinEventHook` (`WindowAnchorTracker`), hide when minimized, and dismiss via the floating `AnnotationDismissBar` or `Ctrl+Shift+C`. Press `Ctrl+Alt+S` to lasso a specific screen area.
+- **Onscreen interactive WebView2 artifacts (`render_artifact`):** Renders interactive HTML/CSS/SVG/Canvas/JS visualizations directly beside your active window inside an opaque-origin `<iframe sandbox="allow-scripts" srcdoc>` with strict CSP, WebRTC blocking, and zero external internet access.
+- **Bundled offline KaTeX & `NavChart` + Save as HTML:** Ships MIT-licensed KaTeX v0.16.11 (CSS/JS + 20 WOFF2 math fonts) and `nav-chart.js` (responsive dark-mode SVG line/bar/scatter charts) locally over a locked-down `https://navigator.local` virtual host. Click the native **Save (`⬇`)** button in any widget header to export a self-contained, sandboxed standalone `.html` file with all vendor assets and fonts inlined.
+- **Safe click-triggered widget bridge (`WidgetBridgePolicy`):** Interactive widget buttons can call `NavigatorBridge.copyText(text)` (trailing newlines stripped, 16 KB cap, capture-excluded confirmation dialog for multi-line text, 60-char toast preview) or `NavigatorBridge.pulseHighlight(...)` (strictly clamped to the anchored window and tagged with `[WidgetTitle]`). Direct keystroke injection from widgets is intentionally excluded.
+
+### 5. Zero-Token Screen Watchers & Reusable Voice Routines
+- **Ambient screen watchers (`ScreenWatcherService`):** Ask Navigator to monitor a build, terminal, or lassoed region (`watch_screen`, `change` or `settle` mode). Polls via occlusion-proof Win32 `PrintWindow` on a single shared timer at **0 API tokens while idle**, skips minimized/cloaked/DRM frames, filters blinking carets, auto-pauses on Windows lock/session switch, and rate-limits optional 1-turn **tool-less** AI condition checks (`WatcherVerifyModel`, default Haiku) to at most 1 call/minute before firing a desktop toast and chime.
+- **Plain-English voice & tray routines (`RoutineService`):** Ask Navigator to save a task as a routine (`save_routine`) to open a capture-excluded review editor (`RoutineEditorWindow`) storing ONLY editable plain-English goals and steps in `%LocalAppData%\Navigator\routines.json` (never raw tool JSON, scripts, or screenshots). Replay from the system tray **Routines** submenu or by speaking its trigger phrase (gated by an explicit confirmation strip to prevent speech misfires), always enforcing normal approval and send-guard policies.
+
+---
+
+## Prerequisites & Configuration
+
+- **OS:** Windows 10 (2004+) or Windows 11 (designed for single-display primary monitor setups, including 4K high-DPI displays).
+- **SDK:** .NET 8 Windows Desktop SDK (`net8.0-windows`).
+- **WebView2 Runtime:** Microsoft Edge WebView2 Runtime (pre-installed on Windows 11; interactive artifacts gracefully omit themselves if absent).
+- **API Key:** Set `ANTHROPIC_API_KEY` in your environment or a `.env` file in the repository root:
 
 ```powershell
 $env:ANTHROPIC_API_KEY = "sk-ant-..."
 ```
 
-Runtime defaults live in `SkydiveWin/appsettings.json` and can be adjusted without recompiling:
+Runtime defaults live in `SkydiveWin/appsettings.json`:
 
 ```json
 {
   "Model": "claude-haiku-5-5",
-  "MaxTurns": 20,
+  "WatcherVerifyModel": "claude-haiku-5-5",
+  "Effort": "medium",
+  "MaxTurns": 35,
   "MaxCostUsd": 1.00,
-  "OverlayPreviewDelayMs": 300,
-  "SettleDelayMs": 350,
-  "MaxUiElements": 60,
-  "JpegQuality": 75
+  "CaptureMaxLongEdge": 1568,
+  "ApprovalTimeoutSeconds": 0,
+  "SendGuardTimeoutSeconds": 180,
+  "ThreadIdleResetMinutes": 15,
+  "StreamIdleTimeoutSeconds": 90,
+  "PushToTalkHotkey": "RightAlt",
+  "ToggleWindowHotkey": "Ctrl+Alt+Space",
+  "RegionSelectHotkey": "Ctrl+Alt+S",
+  "ClearAnnotationsHotkey": "Ctrl+Shift+C",
+  "WhisperModel": "auto",
+  "GateMessagingSend": true
 }
 ```
 
-## Building and running
+---
 
-From the `navigator` folder, build and launch the `SkydiveWin` solution with the .NET 8 CLI:
+## Building, Testing, and Verification
 
 ```powershell
+# Build Release
 dotnet build SkydiveWin.sln -c Release
+
+# Run the headless xUnit test suite (180 tests across Phases 1–7)
+dotnet test SkydiveWin.Tests\SkydiveWin.Tests.csproj -c Release
+
+# Run the native Win32/WPF/WebView2 self-verification suite
+SkydiveWin\bin\Release\net8.0-windows\Navigator.exe --verify-overlay
+
+# Launch Navigator
 dotnet run --project SkydiveWin -c Release
 ```
 
-On machines where `C:\Program Files\dotnet` contains only the base runtime host and the .NET 8 SDK is installed under the user profile, invoke the user-local SDK binary directly:
+---
 
-```powershell
-$dotnet = "$env:LOCALAPPDATA\Microsoft\dotnet\dotnet.exe"
-& $dotnet build SkydiveWin.sln -c Release
-& $dotnet run --project SkydiveWin -c Release
-```
+## Keyboard Shortcuts & Controls
 
-## Controls and safety
+| Shortcut | Action |
+|---|---|
+| **Hold `Right Alt`** (or click/hold Mic) | Push-to-Talk voice input (+ Point & Ask cursor capture) |
+| **`Ctrl+Alt+Space`** | Show / hide Navigator floating bar to system tray |
+| **`Ctrl+Alt+S`** | Lasso a screen area for focused questions, annotations, or watchers |
+| **`Ctrl+Shift+C`** | Dismiss pinned highlights and open interactive widgets |
+| **`Ctrl+Shift+Y` / `Ctrl+Shift+N`** | Approve / Deny an active safety confirmation card |
+| **`Esc` × 2** or **`Ctrl+Shift+Esc`** | Global kill-switch — cancels streaming, tools, voice, or open dialogs immediately |
 
-The floating control bar stays on top of other windows while remaining hidden from screen captures. Checking `Dry Run (Overlay Only)` runs the full vision and tool-calling loop against Claude and draws every target highlight on the transparent overlay without injecting mouse clicks or keystrokes into Windows.
+---
 
-A global low-level keyboard hook (`WH_KEYBOARD_LL`) in `KillSwitchService` remains active whenever the application is open. Pressing `Ctrl+Shift+Esc` or double-tapping `Esc` within 450 milliseconds cancels the active `CancellationTokenSource`, halts pending `SendInput` sequences while releasing any held modifier keys, and clears all annotations from the overlay.
-
-## Project layout
+## Project Layout
 
 ```text
 navigator/
 ├── SkydiveWin.sln
-└── SkydiveWin/
-    ├── SkydiveWin.csproj
-    ├── app.manifest                  # PerMonitorV2 DPI awareness
-    ├── appsettings.json              # Model, MaxTurns, MaxCostUsd, timing defaults
-    ├── App.xaml / App.xaml.cs        # Composition root and CLI verification modes
-    ├── MainWindow.xaml / .cs         # Capture-excluded floating command bar
-    ├── OverlayWindow.xaml / .cs      # Full-screen click-through annotation layer
-    ├── Interop/
-    │   └── NativeMethods.cs          # Win32 User32, GDI32 and DWM P/Invoke bindings
-    ├── Models/
-    │   ├── AgentModels.cs            # Run state, overlay accents and token counters
-    │   └── AppSettings.cs            # Environment, .env and JSON settings loader
-    └── Services/
-        ├── AgentController.cs        # Turn orchestration, cost guard and Dry Run mode
-        ├── ClaudeAgentClient.cs      # Anthropic /v1/messages client with prompt caching
-        ├── IAgentController.cs       # Controller contract for the UI layer
-        ├── InputService.cs           # Win32 SendInput mouse, Unicode and chord dispatch
-        ├── KillSwitchService.cs      # Global Ctrl+Shift+Esc and double-Esc hook
-        ├── ScreenCaptureService.cs   # 1280x720 GDI capture, DPI scaling and pixel diff
-        └── UiAutomationService.cs    # Pruned foreground interactive UIA extractor
+├── SkydiveWin/
+│   ├── SkydiveWin.csproj
+│   ├── app.manifest                     # PerMonitorV2 DPI awareness
+│   ├── appsettings.json                 # Runtime defaults & hotkeys
+│   ├── Assets/vendor/                   # Bundled offline KaTeX v0.16.11 (MIT) + nav-chart.js
+│   ├── App.xaml / .cs                   # Composition root & --verify-overlay / --verify-live
+│   ├── MainWindow.xaml / .cs            # Layered translucent glass command bar & info popover
+│   ├── OverlayWindow.xaml / .cs         # Click-through WDA_EXCLUDEFROMCAPTURE annotation canvas
+│   ├── AnnotationDismissBar.xaml / .cs  # Floating dismiss pill for pinned overlays & widgets
+│   ├── ApprovalWindow.xaml / .cs        # Capture-excluded confirmation card (scripts & send-guard)
+│   ├── ArtifactWidgetWindow.xaml / .cs  # Locked-down WebView2 host + Save as standalone HTML
+│   ├── RegionSelectWindow.xaml / .cs    # Ctrl+Alt+S screen area lasso selector
+│   ├── RoutineEditorWindow.xaml / .cs   # Capture-excluded plain-English routine review editor
+│   ├── Interop/
+│   │   └── NativeMethods.cs             # Win32 User32, GDI32, DWM, Shell, and PrintWindow P/Invoke
+│   ├── Models/
+│   │   ├── AgentModels.cs               # Run states, overlay accents, TTFT/tok/s/cost snapshots
+│   │   ├── AnnotationModels.cs          # AnnotationSpec, SelectedScreenRegion, CursorPointContext
+│   │   └── AppSettings.cs               # Settings loader, .env resolver, model cost table
+│   └── Services/
+│       ├── AgentController.cs           # Rolling-thread loop, guards, tools, watcher/routine hooks
+│       ├── ArtifactHtmlSandbox.cs       # Sandbox iframe shell, CSP, vendor allowlist, HTML export
+│       ├── ArtifactWidgetManager.cs     # UI-thread WebView2 lifecycle, anchoring, click evasion, bridge
+│       ├── ClaudeAgentClient.cs         # Streaming SSE /v1/messages client + tool-less watcher check
+│       ├── InputService.cs              # Win32 SendInput glide, clicks, chunked Unicode typing
+│       ├── KillSwitchService.cs         # WH_KEYBOARD_LL kill-switch, PTT, and approval chords
+│       ├── LocalFastPathService.cs      # Zero-token exact-match local media/volume fast path
+│       ├── OverlayApprovalService.cs    # Coordinates ApprovalWindow & keyboard approval chords
+│       ├── PowerShellSafety.cs          # AST validator, FileSystem read proxies, safe Recycle Bin
+│       ├── RoutineService.cs            # Schema-validated plain-English routine store & matcher
+│       ├── ScreenCaptureService.cs      # Aspect-safe <=1.12MP capture, Smart Zoom, drift guard
+│       ├── ScreenWatcherService.cs      # Shared-timer PrintWindow watcher & 1/min AI check gate
+│       ├── SendGuardPolicy.cs           # Messaging app detection & send action gating
+│       ├── TrayIconService.cs           # Win32 Shell_NotifyIcon, WM_HOTKEY, Routines submenu
+│       ├── UiAutomationService.cs       # Snapshot-versioned UIA extractor & live focus checks
+│       ├── UserFacingFormatter.cs       # Plain-English error, hotkey & activity formatting
+│       ├── VoiceService.cs              # Local NAudio + Whisper.net CUDA/CPU speech recognition
+│       ├── WidgetBridgePolicy.cs        # Bridge schema validator, rate limiter, anchor clamping
+│       ├── WindowAnchorTracker.cs       # Shared owner-keyed WinEvent window anchor tracker
+│       └── WindowFocusService.cs        # Reliable window restore & foreground focus verification
+└── SkydiveWin.Tests/                    # 180 headless xUnit unit tests (Prep & Phases 1–7)
 ```

@@ -43,3 +43,20 @@ public sealed record SelectedScreenRegion(
     ScreenCaptureFrame? CropFrame,
     IntPtr AnchorWindowHandle,
     string WindowTitle);
+
+/// <summary>
+/// Cursor snapshot captured at the exact moment Push-to-Talk voice recording begins, enabling
+/// cursor-aware "Point & Ask" with an automatic 1:1 480x320 crop centered on what the user pointed at.
+/// </summary>
+public sealed record CursorPointContext(
+    int PhysicalX,
+    int PhysicalY,
+    IntPtr RootWindowHandle,
+    string WindowTitle,
+    string ProcessName,
+    PointHitTestSummary? HitTest,
+    DateTimeOffset CapturedAtUtc = default)
+{
+    public bool IsExpired(DateTimeOffset nowUtc, TimeSpan maxAge) =>
+        CapturedAtUtc != default && (nowUtc - CapturedAtUtc) > maxAge;
+}
