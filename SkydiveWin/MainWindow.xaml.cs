@@ -16,6 +16,7 @@ public partial class MainWindow : Window
     private readonly AppSettings _settings;
     private readonly OverlayWindow _overlayWindow;
     private readonly KillSwitchService _killSwitch;
+    private readonly TrayIconService _trayIcon;
     private readonly VoiceService _voiceService;
     private readonly bool _ownsVoiceService;
     private readonly List<string> _logEntries = new();
@@ -23,6 +24,7 @@ public partial class MainWindow : Window
     private readonly string _logFilePath;
 
     private const long MicTapToggleThresholdMs = 300;
+    private const double CompactWindowHeight = 104;
 
     private IAgentController? _agentController;
     private CancellationTokenSource? _runCts;
@@ -31,6 +33,8 @@ public partial class MainWindow : Window
     private bool _isVoiceListening;
     private bool _isVoiceToggleMode;
     private bool _isVoiceTranscribing;
+    private bool _isCompactMode;
+    private double _expandedHeight = 340;
     private long _micPressTickMs;
     private IntPtr _hwnd;
     private IntPtr _lastExternalForegroundWindow;
@@ -47,6 +51,7 @@ public partial class MainWindow : Window
         _settings = settings;
         _overlayWindow = new OverlayWindow();
         _killSwitch = new KillSwitchService(_settings.PushToTalkHotkey);
+        _trayIcon = new TrayIconService();
         _ownsVoiceService = voiceService is null;
         _voiceService = voiceService ?? new VoiceService(_settings.WhisperModel);
         _logFilePath = ResolveSessionLogFilePath();
@@ -54,7 +59,8 @@ public partial class MainWindow : Window
         ModelBadgeText.Text = _settings.Model;
         ConfirmVoiceCheckBox.IsChecked = _settings.ConfirmVoiceBeforeSend;
         MicButton.ToolTip = $"Click to toggle, or hold to talk (hotkey: {_settings.PushToTalkHotkey})";
-        ShortcutHintText.Text = $"PTT: Hold {_settings.PushToTalkHotkey} · Kill switch: Ctrl+Shift+Esc or Esc×2";
+        AmbientHideButton.ToolTip = $"Hide to tray (Ambient mode · {_settings.ToggleWindowHotkey} to show)";
+        ShortcutHintText.Text = $"PTT: {_settings.PushToTalkHotkey} · Show/Hide: {_settings.ToggleWindowHotkey} · Stop: Ctrl+Shift+Esc / Esc×2";
 
         if (agentController is not null)
         {
@@ -66,6 +72,12 @@ public partial class MainWindow : Window
         _killSwitch.Triggered += OnKillSwitchTriggered;
         _killSwitch.PushToTalkPressed += OnGlobalPushToTalkPressed;
         _killSwitch.PushToTalkReleased += OnGlobalPushToTalkReleased;
+
+        _trayIcon.IsWindowVisibleProvider = () => IsVisible && WindowState != WindowState.Minimized;
+        _trayIcon.IsDryRunEnabledProvider = () => DryRunCheckBox.IsChecked == true;
+        _trayIcon.ToggleWindowRequested += ToggleAmbientVisibility;
+        _trayIcon.ToggleDryRunRequested += () => DryRunCheckBox.IsChecked = !(DryRunCheckBox.IsChecked == true);
+        _trayIcon.ExitRequested += Close;
 
         _foregroundTracker = new DispatcherTimer
         {
@@ -105,6 +117,11 @@ public partial class MainWindow : Window
         // Keep MainWindow visible to user screenshot tools (Win+Shift+S) while idle;
         // exclude from screen captures automatically while an agent run is executing.
         SetCaptureExclusion(exclude: false);
+        _trayIcon.Attach(_hwnd, $"Navigator · Hold {_settings.PushToTalkHotkey} to talk");
+        if (!_trayIcon.RegisterToggleHotkey(_settings.ToggleWindowHotkey))
+        {
+            AppendLog($"Note: Toggle hotkey '{_settings.ToggleWindowHotkey}' is already in use by another app; use the tray icon to show/hide.");
+        }
 
         PositionFloatingBar();
     }
@@ -141,6 +158,14 @@ public partial class MainWindow : Window
         }
 
         InstructionTextBox.Focus();
+
+        bool isVerificationRun = Environment.GetCommandLineArgs()
+            .Any(a => a.Equals("--verify-overlay", StringComparison.OrdinalIgnoreCase)
+                   || a.Equals("--verify-live", StringComparison.OrdinalIgnoreCase));
+        if (_settings.StartMinimizedToTray && !isVerificationRun)
+        {
+            HideToTray(showToast: true);
+        }
     }
 
     private void PositionFloatingBar()
@@ -172,6 +197,83 @@ public partial class MainWindow : Window
         if (pid != (uint)Environment.ProcessId && NativeMethods.IsWindowVisible(fg))
         {
             _lastExternalForegroundWindow = fg;
+        }
+    }
+
+    private void CompactToggleButton_Click(object sender, RoutedEventArgs e)
+    {
+        SetCompactMode(!_isCompactMode);
+    }
+
+    private void AmbientHideButton_Click(object sender, RoutedEventArgs e)
+    {
+        HideToTray(showToast: true);
+    }
+
+    public void SetCompactMode(bool compact)
+    {
+        if (_isCompactMode == compact)
+        {
+            return;
+        }
+
+        _isCompactMode = compact;
+        if (compact)
+        {
+            if (WindowState == WindowState.Maximized)
+            {
+                WindowState = WindowState.Normal;
+            }
+
+            _expandedHeight = Math.Max(MinHeight, ActualHeight > CompactWindowHeight + 40 ? ActualHeight : 340);
+            OptionsPanel.Visibility = Visibility.Collapsed;
+            ActionLogBorder.Visibility = Visibility.Collapsed;
+            MinHeight = CompactWindowHeight;
+            Height = CompactWindowHeight;
+            CompactToggleButton.Content = "▾";
+            CompactToggleButton.ToolTip = "Expand full console";
+        }
+        else
+        {
+            OptionsPanel.Visibility = Visibility.Visible;
+            ActionLogBorder.Visibility = Visibility.Visible;
+            MinHeight = 240;
+            Height = Math.Max(240, _expandedHeight);
+            CompactToggleButton.Content = "▴";
+            CompactToggleButton.ToolTip = "Toggle compact Spotlight bar";
+        }
+    }
+
+    public void HideToTray(bool showToast = false)
+    {
+        Hide();
+        if (showToast)
+        {
+            _overlayWindow.ShowToast(
+                "Ambient Mode",
+                $"Hold {_settings.PushToTalkHotkey} to speak · {_settings.ToggleWindowHotkey} to show bar",
+                OverlayAccent.Annotation,
+                durationMs: 3200);
+        }
+    }
+
+    private void ToggleAmbientVisibility()
+    {
+        if (IsVisible && WindowState != WindowState.Minimized)
+        {
+            HideToTray(showToast: false);
+        }
+        else
+        {
+            Show();
+            if (WindowState == WindowState.Minimized)
+            {
+                WindowState = WindowState.Normal;
+            }
+
+            Activate();
+            InstructionTextBox.Focus();
+            InstructionTextBox.SelectAll();
         }
     }
 
@@ -811,6 +913,7 @@ public partial class MainWindow : Window
         _killSwitch.PushToTalkReleased -= OnGlobalPushToTalkReleased;
         _killSwitch.TriggerManual("Window closed");
         _killSwitch.Dispose();
+        _trayIcon.Dispose();
         _overlayWindow.Close();
     }
 }

@@ -6,20 +6,29 @@ using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
 using System.Windows.Shapes;
+using System.Windows.Threading;
 using Microsoft.Win32;
 using SkydiveWin.Interop;
 using SkydiveWin.Models;
+using SkydiveWin.Services;
 
 namespace SkydiveWin;
 
-public partial class OverlayWindow : Window
+public partial class OverlayWindow : Window, IOverlayPresenter
 {
     private IntPtr _hwnd;
     private AgentRunState _currentState = AgentRunState.Idle;
+    private readonly DispatcherTimer _toastTimer;
 
     public OverlayWindow()
     {
         InitializeComponent();
+        _toastTimer = new DispatcherTimer();
+        _toastTimer.Tick += (_, _) =>
+        {
+            _toastTimer.Stop();
+            ToastBorder.Visibility = Visibility.Collapsed;
+        };
         Loaded += OnLoaded;
         Closed += OnClosed;
         SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
@@ -80,6 +89,7 @@ public partial class OverlayWindow : Window
 
     private void OnClosed(object? sender, EventArgs e)
     {
+        _toastTimer.Stop();
         SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
     }
 
@@ -205,6 +215,110 @@ public partial class OverlayWindow : Window
         }
 
         AnnotationCanvas.Children.Clear();
+        ActionHudBorder.Visibility = Visibility.Collapsed;
+    }
+
+    public void ShowActionHud(string actionText, OverlayAccent accent = OverlayAccent.Annotation)
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.InvokeAsync(() => ShowActionHud(actionText, accent));
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(actionText))
+        {
+            ActionHudBorder.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        Color color = GetAccentColor(accent);
+        ActionHudDot.Fill = new SolidColorBrush(color);
+        ActionHudBorder.BorderBrush = new SolidColorBrush(Color.FromArgb(0x88, color.R, color.G, color.B));
+        ActionHudText.Text = actionText.Length > 90 ? actionText[..87] + "..." : actionText;
+        ActionHudBorder.Visibility = Visibility.Visible;
+    }
+
+    public void HideActionHud()
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.InvokeAsync(HideActionHud);
+            return;
+        }
+
+        ActionHudBorder.Visibility = Visibility.Collapsed;
+    }
+
+    public void ShowToast(string title, string message, OverlayAccent accent = OverlayAccent.Annotation, int durationMs = 4500)
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.InvokeAsync(() => ShowToast(title, message, accent, durationMs));
+            return;
+        }
+
+        Color color = GetAccentColor(accent);
+        ToastBorder.BorderBrush = new SolidColorBrush(color);
+        ToastTitleText.Foreground = new SolidColorBrush(color);
+        ToastTitleText.Text = string.IsNullOrWhiteSpace(title) ? "Navigator" : title;
+        ToastBodyText.Text = message.Length > 240 ? message[..237] + "..." : message;
+        ToastBorder.Visibility = Visibility.Visible;
+
+        _toastTimer.Stop();
+        _toastTimer.Interval = TimeSpan.FromMilliseconds(Math.Clamp(durationMs, 1200, 12000));
+        _toastTimer.Start();
+    }
+
+    public void ShowCursorTrail(
+        int startPhysicalX,
+        int startPhysicalY,
+        int endPhysicalX,
+        int endPhysicalY,
+        int durationMs = 350)
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.InvokeAsync(() => ShowCursorTrail(startPhysicalX, startPhysicalY, endPhysicalX, endPhysicalY, durationMs));
+            return;
+        }
+
+        Point start = PhysicalToCanvasDip(startPhysicalX, startPhysicalY);
+        Point end = PhysicalToCanvasDip(endPhysicalX, endPhysicalY);
+
+        double dx = end.X - start.X;
+        double dy = end.Y - start.Y;
+        if (dx * dx + dy * dy < 16 * 16)
+        {
+            return;
+        }
+
+        Color strokeColor = Color.FromRgb(0x38, 0xBD, 0xF8);
+        var brush = new LinearGradientBrush(
+            Color.FromArgb(0x20, strokeColor.R, strokeColor.G, strokeColor.B),
+            Color.FromArgb(0xD8, strokeColor.R, strokeColor.G, strokeColor.B),
+            start,
+            end)
+        {
+            MappingMode = BrushMappingMode.Absolute
+        };
+        brush.Freeze();
+
+        var line = new Line
+        {
+            X1 = start.X,
+            Y1 = start.Y,
+            X2 = end.X,
+            Y2 = end.Y,
+            Stroke = brush,
+            StrokeThickness = 2.2,
+            StrokeStartLineCap = PenLineCap.Round,
+            StrokeEndLineCap = PenLineCap.Round,
+            IsHitTestVisible = false
+        };
+
+        AnnotationCanvas.Children.Add(line);
+        ScheduleFadeAndRemove(line, Math.Clamp(durationMs, 200, 1200));
     }
 
     /// <summary>

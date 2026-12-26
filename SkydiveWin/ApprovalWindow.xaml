@@ -1,0 +1,181 @@
+<Window x:Class="SkydiveWin.ApprovalWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Navigator Approval"
+        Width="480"
+        SizeToContent="Height"
+        MaxHeight="420"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        Topmost="True"
+        ShowInTaskbar="False"
+        ShowActivated="False"
+        ResizeMode="NoResize">
+    <Border CornerRadius="10"
+            Background="#F20F172A"
+            BorderBrush="#F59E0B"
+            BorderThickness="1.5"
+            Padding="14,12">
+        <Border.Effect>
+            <DropShadowEffect BlurRadius="16"
+                              ShadowDepth="4"
+                              Opacity="0.55"
+                              Color="#000000" />
+        </Border.Effect>
+
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+
+            <!-- Header -->
+            <DockPanel Grid.Row="0" Margin="0,0,0,8">
+                <TextBlock x:Name="CountdownText"
+                           DockPanel.Dock="Right"
+                           Text="Denies in 30s"
+                           Foreground="#FBBF24"
+                           FontFamily="Cascadia Mono, Consolas"
+                           FontSize="11"
+                           VerticalAlignment="Center" />
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Ellipse Width="9"
+                             Height="9"
+                             Fill="#F59E0B"
+                             Margin="0,0,8,0"
+                             VerticalAlignment="Center" />
+                    <TextBlock x:Name="TitleText"
+                               Text="Approve PowerShell Mutation"
+                               Foreground="#F8FAFC"
+                               FontFamily="Segoe UI Variable Display, Segoe UI"
+                               FontWeight="SemiBold"
+                               FontSize="13"
+                               VerticalAlignment="Center" />
+                </StackPanel>
+            </DockPanel>
+
+            <!-- Raw Command FIRST (untrusted model claims below) -->
+            <StackPanel Grid.Row="1" Margin="0,0,0,8">
+                <DockPanel Margin="0,0,0,4">
+                    <Button x:Name="ExpandCommandButton"
+                            DockPanel.Dock="Right"
+                            Content="Expand"
+                            Visibility="Collapsed"
+                            Padding="7,1"
+                            Background="#1E293B"
+                            Foreground="#93C5FD"
+                            BorderBrush="#334155"
+                            BorderThickness="1"
+                            FontSize="10"
+                            Cursor="Hand"
+                            Click="ExpandCommandButton_Click" />
+                    <TextBlock x:Name="RawCommandHeaderText"
+                               Text="RAW COMMAND"
+                               Foreground="#94A3B8"
+                               FontFamily="Segoe UI Variable Text, Segoe UI"
+                               FontWeight="SemiBold"
+                               FontSize="10"
+                               VerticalAlignment="Center" />
+                </DockPanel>
+                <Border x:Name="RawCommandContainer"
+                        CornerRadius="6"
+                        Background="#020617"
+                        BorderBrush="#334155"
+                        BorderThickness="1"
+                        MaxHeight="150">
+                    <TextBox x:Name="RawCommandBox"
+                             IsReadOnly="True"
+                             TextWrapping="Wrap"
+                             Background="Transparent"
+                             BorderThickness="0"
+                             Foreground="#FDE68A"
+                             FontFamily="Cascadia Mono, Consolas"
+                             FontSize="11.5"
+                             Padding="8,6"
+                             VerticalScrollBarVisibility="Auto"
+                             HorizontalScrollBarVisibility="Disabled"
+                             ScrollViewer.ScrollChanged="RawCommandBox_ScrollChanged" />
+                </Border>
+                <TextBlock x:Name="ScrollNoticeText"
+                           Text="Scroll to the bottom of the command (or Expand) to enable Approve."
+                           Visibility="Collapsed"
+                           Foreground="#FBBF24"
+                           FontFamily="Segoe UI Variable Text, Segoe UI"
+                           FontSize="10.5"
+                           Margin="0,4,0,0" />
+            </StackPanel>
+
+            <!-- Secondary metadata: model-claimed reason, target paths, reversibility -->
+            <StackPanel Grid.Row="2" Margin="0,0,0,10">
+                <TextBlock x:Name="ReasonText"
+                           TextWrapping="Wrap"
+                           Foreground="#CBD5E1"
+                           FontFamily="Segoe UI Variable Text, Segoe UI"
+                           FontSize="11.5"
+                           Margin="0,0,0,4" />
+                <TextBlock x:Name="PathsText"
+                           TextWrapping="Wrap"
+                           Foreground="#94A3B8"
+                           FontFamily="Cascadia Mono, Consolas"
+                           FontSize="10.5"
+                           Margin="0,0,0,4" />
+                <Border x:Name="ReversibilityBadge"
+                        HorizontalAlignment="Left"
+                        CornerRadius="4"
+                        Padding="6,2"
+                        Background="#451A03"
+                        BorderBrush="#F59E0B"
+                        BorderThickness="1">
+                    <TextBlock x:Name="ReversibilityText"
+                               Text="Reversible: No (irreversible)"
+                               Foreground="#FDE68A"
+                               FontFamily="Segoe UI Variable Text, Segoe UI"
+                               FontSize="10.5"
+                               FontWeight="SemiBold" />
+                </Border>
+            </StackPanel>
+
+            <!-- Action Buttons -->
+            <DockPanel Grid.Row="3">
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                    <Button x:Name="DenyButton"
+                            Content="Deny (Ctrl+Shift+N)"
+                            Height="30"
+                            Padding="12,0"
+                            Margin="0,0,8,0"
+                            Background="#1E293B"
+                            Foreground="#FCA5A5"
+                            BorderBrush="#475569"
+                            BorderThickness="1"
+                            FontFamily="Segoe UI Variable Text, Segoe UI"
+                            FontWeight="SemiBold"
+                            FontSize="11.5"
+                            Cursor="Hand"
+                            Click="DenyButton_Click" />
+                    <Button x:Name="ApproveButton"
+                            Content="Approve (Ctrl+Shift+Y)"
+                            Height="30"
+                            Padding="12,0"
+                            Background="#0284C7"
+                            Foreground="#FFFFFF"
+                            BorderBrush="#38BDF8"
+                            BorderThickness="1"
+                            FontFamily="Segoe UI Variable Text, Segoe UI"
+                            FontWeight="SemiBold"
+                            FontSize="11.5"
+                            Cursor="Hand"
+                            Click="ApproveButton_Click" />
+                </StackPanel>
+                <TextBlock Text="Focus stays on target app"
+                           Foreground="#64748B"
+                           FontFamily="Segoe UI Variable Text, Segoe UI"
+                           FontSize="10.5"
+                           VerticalAlignment="Center" />
+            </DockPanel>
+        </Grid>
+    </Border>
+</Window>

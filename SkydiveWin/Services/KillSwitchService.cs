@@ -24,13 +24,31 @@ public sealed class KillSwitchService : IDisposable
     private CancellationTokenSource? _activeCts;
     private long _lastEscapeTickMs;
     private int _pushToTalkHeld;
+    private int _approvalListening;
     private bool _disposed;
 
     public event Action<string>? Triggered;
     public event Action? PushToTalkPressed;
     public event Action? PushToTalkReleased;
+    public event Action<bool>? ApprovalDecisionKeyPressed;
 
     public bool IsHookInstalled => _hookId != IntPtr.Zero;
+
+    private bool HasActiveCancellationSource
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _activeCts is not null;
+            }
+        }
+    }
+
+    public void SetApprovalListening(bool active)
+    {
+        Interlocked.Exchange(ref _approvalListening, active ? 1 : 0);
+    }
 
     public KillSwitchService(string? pushToTalkHotkey = null)
     {
@@ -94,7 +112,12 @@ public sealed class KillSwitchService : IDisposable
                         if (ctrlDown && shiftDown)
                         {
                             _lastEscapeTickMs = 0;
-                            FireKillSwitch("Ctrl+Shift+Esc kill-switch");
+                            if (HasActiveCancellationSource)
+                            {
+                                FireKillSwitch("Ctrl+Shift+Esc kill-switch");
+                                // Swallow Ctrl+Shift+Esc only while a run/voice operation is active so Task Manager still works when idle.
+                                return new IntPtr(1);
+                            }
                         }
                         else
                         {
@@ -109,6 +132,20 @@ public sealed class KillSwitchService : IDisposable
                             {
                                 _lastEscapeTickMs = now;
                             }
+                        }
+                    }
+                    else if (isKeyDown
+                             && Volatile.Read(ref _approvalListening) == 1
+                             && (info.vkCode == NativeMethods.VK_Y || info.vkCode == NativeMethods.VK_N))
+                    {
+                        bool ctrlDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_CONTROL) & 0x8000) != 0;
+                        bool shiftDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_SHIFT) & 0x8000) != 0;
+                        if (ctrlDown && shiftDown)
+                        {
+                            bool approved = info.vkCode == NativeMethods.VK_Y;
+                            DispatchApprovalEvent(ApprovalDecisionKeyPressed, approved);
+                            // Swallow consumed approval chord so it never leaks to the foreground app.
+                            return new IntPtr(1);
                         }
                     }
                     else if (_pushToTalkVk != 0 && info.vkCode == _pushToTalkVk)
@@ -143,27 +180,29 @@ public sealed class KillSwitchService : IDisposable
             ctsToCancel = _activeCts;
         }
 
-        if (ctsToCancel is not null && !ctsToCancel.IsCancellationRequested)
-        {
-            try
-            {
-                ctsToCancel.Cancel();
-            }
-            catch (ObjectDisposedException)
-            {
-                // Already disposed after run completion.
-            }
-        }
-
-        // Dispatch event off the critical keyboard hook callback path.
         var handler = Triggered;
-        if (handler is not null)
+
+        // Dispatch both CTS cancellation and event off the critical WH_KEYBOARD_LL hook callback thread
+        // so synchronous cancellation continuations can never stall the hook and cause Windows to drop it.
+        if (ctsToCancel is not null || handler is not null)
         {
             ThreadPool.UnsafeQueueUserWorkItem(static state =>
             {
-                var (cb, r) = ((Action<string>, string))state!;
-                cb(r);
-            }, (handler, reason));
+                var (cts, cb, r) = ((CancellationTokenSource?, Action<string>?, string))state!;
+                if (cts is not null && !cts.IsCancellationRequested)
+                {
+                    try
+                    {
+                        cts.Cancel();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        // Already disposed after run completion.
+                    }
+                }
+
+                cb?.Invoke(r);
+            }, (ctsToCancel, handler, reason));
         }
     }
 
@@ -178,6 +217,20 @@ public sealed class KillSwitchService : IDisposable
         {
             ((Action)state!)();
         }, handler);
+    }
+
+    private static void DispatchApprovalEvent(Action<bool>? handler, bool approved)
+    {
+        if (handler is null)
+        {
+            return;
+        }
+
+        ThreadPool.UnsafeQueueUserWorkItem(static state =>
+        {
+            var (cb, val) = ((Action<bool>, bool))state!;
+            cb(val);
+        }, (handler, approved));
     }
 
     private static uint ResolveVirtualKey(string? hotkeyName)

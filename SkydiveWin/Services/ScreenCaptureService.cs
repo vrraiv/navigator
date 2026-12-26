@@ -49,6 +49,33 @@ public readonly record struct ScreenScaleMap(
         int mh = Math.Max(1, (int)Math.Round(physHeight / ScaleY));
         return (mx, my, mw, mh);
     }
+
+    /// <summary>
+    /// Computes aspect-preserving target dimensions capped at maxLongEdge (rounded to even integers).
+    /// Avoids distorting non-16:9 panels (e.g. 16:10 or 3:2 laptops) and keeps 4K text legible up to 1568px.
+    /// </summary>
+    public static (int TargetWidth, int TargetHeight) ComputeTargetDimensions(
+        int physicalWidth,
+        int physicalHeight,
+        int maxLongEdge = 1568)
+    {
+        int pw = Math.Max(2, physicalWidth);
+        int ph = Math.Max(2, physicalHeight);
+        int cap = Math.Clamp(maxLongEdge, 320, 1568);
+
+        int longEdge = Math.Max(pw, ph);
+        if (longEdge <= cap)
+        {
+            return (RoundToEven(pw), RoundToEven(ph));
+        }
+
+        double scale = (double)cap / longEdge;
+        int tw = Math.Max(2, RoundToEven((int)Math.Round(pw * scale)));
+        int th = Math.Max(2, RoundToEven((int)Math.Round(ph * scale)));
+        return (tw, th);
+    }
+
+    private static int RoundToEven(int value) => Math.Max(2, (value / 2) * 2);
 }
 
 public sealed class ScreenCaptureFrame
@@ -62,29 +89,34 @@ public sealed class ScreenCaptureFrame
 }
 
 /// <summary>
-/// Captures the primary display via Win32 GDI Halftone StretchBlt directly into a 1280x720 top-down BGRA buffer,
-/// encodes to JPEG (quality ~75), tracks physical-to-model DPI scale factors, and computes sub-millisecond pixel diffs.
+/// Captures the primary display (or an arbitrary ScreenScaleMap region) via Win32 GDI Halftone StretchBlt
+/// into an aspect-preserving top-down BGRA buffer, encodes to JPEG, tracks physical-to-model DPI scale factors,
+/// and computes sub-millisecond pixel diffs.
 /// </summary>
-public sealed class ScreenCaptureService
+public sealed class ScreenCaptureService : IScreenCaptureService
 {
-    public const int TargetWidth = 1280;
-    public const int TargetHeight = 720;
+    public const int DefaultMaxLongEdge = 1568;
 
     private readonly int _jpegQuality;
+    private readonly int _maxLongEdge;
     private readonly object _frameLock = new();
     private byte[]? _previousBgra;
 
-    public ScreenCaptureService(int jpegQuality = 75)
+    public ScreenCaptureService(int jpegQuality = 75, int maxLongEdge = DefaultMaxLongEdge)
     {
         _jpegQuality = Math.Clamp(jpegQuality, 30, 95);
+        _maxLongEdge = Math.Clamp(maxLongEdge, 960, 1568);
     }
+
+    public int MaxLongEdge => _maxLongEdge;
 
     public ScreenScaleMap GetCurrentScaleMap()
     {
         var bounds = OverlayWindow.GetPrimaryMonitorPhysicalBounds();
-        int physW = Math.Max(1, bounds.Width);
-        int physH = Math.Max(1, bounds.Height);
-        return new ScreenScaleMap(bounds.Left, bounds.Top, physW, physH, TargetWidth, TargetHeight);
+        int physW = Math.Max(2, bounds.Width);
+        int physH = Math.Max(2, bounds.Height);
+        var (targetW, targetH) = ScreenScaleMap.ComputeTargetDimensions(physW, physH, _maxLongEdge);
+        return new ScreenScaleMap(bounds.Left, bounds.Top, physW, physH, targetW, targetH);
     }
 
     public void ResetDiffBaseline()
@@ -95,9 +127,34 @@ public sealed class ScreenCaptureService
         }
     }
 
+    public void CommitDiffBaseline(ScreenCaptureFrame frame)
+    {
+        if (frame.BgraPixels is not { Length: > 0 })
+        {
+            return;
+        }
+
+        lock (_frameLock)
+        {
+            _previousBgra = frame.BgraPixels;
+        }
+    }
+
     public ScreenCaptureFrame CapturePrimaryMonitor(bool updateBaseline = true)
     {
         var scaleMap = GetCurrentScaleMap();
+        return CaptureRegion(scaleMap, updateBaseline, encodeJpeg: true);
+    }
+
+    /// <summary>
+    /// Captures any physical screen region described by scaleMap. When encodeJpeg is false,
+    /// computes the pixel diff without spending CPU on JPEG encoding.
+    /// </summary>
+    public ScreenCaptureFrame CaptureRegion(
+        ScreenScaleMap scaleMap,
+        bool updateBaseline = false,
+        bool encodeJpeg = true)
+    {
         byte[] bgra = CaptureScaledBgra(scaleMap);
 
         double diff;
@@ -113,11 +170,14 @@ public sealed class ScreenCaptureService
             }
         }
 
-        byte[] jpeg = EncodeJpeg(bgra, TargetWidth, TargetHeight, _jpegQuality);
+        byte[] jpeg = encodeJpeg
+            ? EncodeJpeg(bgra, scaleMap.TargetWidth, scaleMap.TargetHeight, _jpegQuality)
+            : Array.Empty<byte>();
+
         return new ScreenCaptureFrame
         {
             JpegBytes = jpeg,
-            Base64Jpeg = Convert.ToBase64String(jpeg),
+            Base64Jpeg = jpeg.Length > 0 ? Convert.ToBase64String(jpeg) : string.Empty,
             BgraPixels = bgra,
             ScaleMap = scaleMap,
             DiffFromPrevious = diff
@@ -125,7 +185,29 @@ public sealed class ScreenCaptureService
     }
 
     /// <summary>
-    /// Fast pixel-diff check across all 1280x720 BGRA pixels.
+    /// Encodes a previously captured BGRA frame to JPEG on demand (e.g. when a diff check decides to send it).
+    /// </summary>
+    public ScreenCaptureFrame EnsureJpegEncoded(ScreenCaptureFrame frame)
+    {
+        if (frame.JpegBytes.Length > 0)
+        {
+            return frame;
+        }
+
+        byte[] jpeg = EncodeJpeg(frame.BgraPixels, frame.ScaleMap.TargetWidth, frame.ScaleMap.TargetHeight, _jpegQuality);
+        return new ScreenCaptureFrame
+        {
+            JpegBytes = jpeg,
+            Base64Jpeg = Convert.ToBase64String(jpeg),
+            BgraPixels = frame.BgraPixels,
+            ScaleMap = frame.ScaleMap,
+            DiffFromPrevious = frame.DiffFromPrevious,
+            CapturedAt = frame.CapturedAt
+        };
+    }
+
+    /// <summary>
+    /// Fast pixel-diff check across all captured BGRA pixels.
     /// Returns the fraction [0.0 .. 1.0] of pixels whose Manhattan RGB delta exceeds channelDeltaThreshold.
     /// </summary>
     public static double ComputePixelDiffRatio(
@@ -196,6 +278,9 @@ public sealed class ScreenCaptureService
 
     private static byte[] CaptureScaledBgra(ScreenScaleMap scaleMap)
     {
+        int dstW = Math.Max(2, scaleMap.TargetWidth);
+        int dstH = Math.Max(2, scaleMap.TargetHeight);
+
         IntPtr screenDc = IntPtr.Zero;
         IntPtr memDc = IntPtr.Zero;
         IntPtr hDib = IntPtr.Zero;
@@ -220,12 +305,12 @@ public sealed class ScreenCaptureService
                 bmiHeader = new NativeMethods.BITMAPINFOHEADER
                 {
                     biSize = (uint)Marshal.SizeOf<NativeMethods.BITMAPINFOHEADER>(),
-                    biWidth = TargetWidth,
-                    biHeight = -TargetHeight, // Negative height = top-down DIB scanline order
+                    biWidth = dstW,
+                    biHeight = -dstH, // Negative height = top-down DIB scanline order
                     biPlanes = 1,
                     biBitCount = 32,
                     biCompression = NativeMethods.BI_RGB,
-                    biSizeImage = TargetWidth * TargetHeight * 4
+                    biSizeImage = (uint)(dstW * dstH * 4)
                 }
             };
 
@@ -251,8 +336,8 @@ public sealed class ScreenCaptureService
                 memDc,
                 0,
                 0,
-                TargetWidth,
-                TargetHeight,
+                dstW,
+                dstH,
                 screenDc,
                 scaleMap.OriginX,
                 scaleMap.OriginY,
@@ -265,7 +350,7 @@ public sealed class ScreenCaptureService
                 throw new InvalidOperationException("StretchBlt screen capture failed.");
             }
 
-            byte[] buffer = new byte[TargetWidth * TargetHeight * 4];
+            byte[] buffer = new byte[dstW * dstH * 4];
             Marshal.Copy(bitsPtr, buffer, 0, buffer.Length);
             return buffer;
         }
@@ -312,7 +397,7 @@ public sealed class ScreenCaptureService
         };
         encoder.Frames.Add(BitmapFrame.Create(bitmap));
 
-        using var ms = new MemoryStream(capacity: 128 * 1024);
+        using var ms = new MemoryStream(capacity: 192 * 1024);
         encoder.Save(ms);
         return ms.ToArray();
     }

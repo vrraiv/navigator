@@ -24,11 +24,53 @@ public sealed class InputService
         SendInputs(input);
     }
 
+    public static (int PhysicalX, int PhysicalY) GetCurrentCursorPhysicalPosition()
+    {
+        return NativeMethods.GetCursorPos(out var pt) ? (pt.X, pt.Y) : (0, 0);
+    }
+
+    public async Task<(int StartX, int StartY)> GlideMouseAsync(
+        int physicalX,
+        int physicalY,
+        int durationMs,
+        CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var (startX, startY) = GetCurrentCursorPhysicalPosition();
+
+        int dx = physicalX - startX;
+        int dy = physicalY - startY;
+        if (durationMs <= 0 || dx * dx + dy * dy < 24 * 24)
+        {
+            MoveMouse(physicalX, physicalY);
+            return (startX, startY);
+        }
+
+        const int steps = 6;
+        int stepDelay = Math.Max(8, Math.Clamp(durationMs, 40, 300) / steps);
+        for (int i = 1; i <= steps; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            double t = i / (double)steps;
+            double eased = 1.0 - Math.Pow(1.0 - t, 2.0); // ease-out quadratic
+            int x = (int)Math.Round(startX + dx * eased);
+            int y = (int)Math.Round(startY + dy * eased);
+            MoveMouse(x, y);
+            if (i < steps)
+            {
+                await Task.Delay(stepDelay, ct);
+            }
+        }
+
+        return (startX, startY);
+    }
+
     public async Task LeftClickAsync(
         int physicalX,
         int physicalY,
         CancellationToken ct,
-        IReadOnlyList<string>? modifiers = null)
+        IReadOnlyList<string>? modifiers = null,
+        int glideMs = 0)
     {
         ct.ThrowIfCancellationRequested();
         var pressedModifiers = new Stack<(ushort Vk, bool Extended)>();
@@ -55,7 +97,14 @@ public sealed class InputService
                 }
             }
 
-            MoveMouse(physicalX, physicalY);
+            if (glideMs > 0)
+            {
+                await GlideMouseAsync(physicalX, physicalY, glideMs, ct);
+            }
+            else
+            {
+                MoveMouse(physicalX, physicalY);
+            }
             await Task.Delay(20, ct);
 
             SendInputs(CreateMouseInput(0, 0, 0, NativeMethods.MOUSEEVENTF_LEFTDOWN));
@@ -112,10 +161,17 @@ public sealed class InputService
         }
     }
 
-    public async Task DoubleClickAsync(int physicalX, int physicalY, CancellationToken ct)
+    public async Task DoubleClickAsync(int physicalX, int physicalY, CancellationToken ct, int glideMs = 0)
     {
         ct.ThrowIfCancellationRequested();
-        MoveMouse(physicalX, physicalY);
+        if (glideMs > 0)
+        {
+            await GlideMouseAsync(physicalX, physicalY, glideMs, ct);
+        }
+        else
+        {
+            MoveMouse(physicalX, physicalY);
+        }
         await Task.Delay(20, ct);
 
         SendInputs(
@@ -129,10 +185,17 @@ public sealed class InputService
             CreateMouseInput(0, 0, 0, NativeMethods.MOUSEEVENTF_LEFTUP));
     }
 
-    public async Task RightClickAsync(int physicalX, int physicalY, CancellationToken ct)
+    public async Task RightClickAsync(int physicalX, int physicalY, CancellationToken ct, int glideMs = 0)
     {
         ct.ThrowIfCancellationRequested();
-        MoveMouse(physicalX, physicalY);
+        if (glideMs > 0)
+        {
+            await GlideMouseAsync(physicalX, physicalY, glideMs, ct);
+        }
+        else
+        {
+            MoveMouse(physicalX, physicalY);
+        }
         await Task.Delay(20, ct);
 
         SendInputs(CreateMouseInput(0, 0, 0, NativeMethods.MOUSEEVENTF_RIGHTDOWN));
@@ -233,6 +296,14 @@ public sealed class InputService
 
             await Task.Delay(8, ct);
         }
+    }
+
+    public async Task TapRawVirtualKeyAsync(ushort vk, bool extended, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        SendVirtualKey(vk, extended, keyUp: false);
+        await Task.Delay(18, ct);
+        SendVirtualKey(vk, extended, keyUp: true);
     }
 
     public async Task PressKeyAsync(string keyCombo, CancellationToken ct)

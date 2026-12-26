@@ -1,9 +1,7 @@
 using System.Net;
 using System.Net.Http;
 using System.Text;
-using System.Text.Json;
 using System.Text.Json.Nodes;
-using SkydiveWin.Models;
 
 namespace SkydiveWin.Services;
 
@@ -23,29 +21,15 @@ public sealed record ClaudeTurnResponse(
     long CacheReadInputTokens);
 
 /// <summary>
-/// Lightweight client for the Anthropic Messages API (/v1/messages) supporting
-/// native desktop-agent tool definitions and ephemeral prompt caching.
+/// Client for the Anthropic Messages API (/v1/messages) supporting append-only history,
+/// server-side context editing (context-management-2025-06-27), configurable effort,
+/// ephemeral prompt caching, and aspect-preserving desktop-agent tool definitions.
 /// </summary>
 public sealed class ClaudeAgentClient : IDisposable
 {
     private const string MessagesEndpoint = "https://api.anthropic.com/v1/messages";
     private const string AnthropicVersion = "2023-06-01";
-
-    private static readonly string SystemPromptText = """
-        You are Navigator, a native Windows desktop agent inspired by Skydive.
-        You observe the user's primary display as a 1280x720 screenshot (origin (0,0) at top-left, x in [0..1280], y in [0..720]) alongside a pruned Windows UI Automation (UIA) JSON list of visible interactive elements from the active foreground window.
-
-        Guidelines:
-        1. All UIA element bounding boxes (x, y, width, height) are already scaled to the exact same 1280x720 coordinate space as the screenshot. When clicking an element, target its visual center (approximately x + width/2, y + height/2) verified against the screenshot.
-        2. Prefer executing one clear action per turn so you can verify the visual outcome on the next screenshot. You may pass x and y directly to type_text to click-and-type into an input field in one step.
-        3. Use standard Windows and browser keyboard shortcuts via press_key when faster and more reliable than pixel clicking (for example: 'Ctrl+L' to focus a browser address bar before type_text with press_enter=true, 'Ctrl+T' for a new tab, or 'Win' to search and launch an app).
-        4. For multi-item GUI selection, use click with modifiers (e.g. modifiers: ["Shift"] for contiguous range selection or ["Ctrl"] to add items) or drag for box-selection instead of clicking and deleting items one by one.
-        5. For bulk file, shortcut, folder, or system inspection/cleanup tasks (for example: finding duplicate or broken desktop shortcuts, checking .lnk/.url targets, organizing many files), prefer run_powershell over opening dozens of GUI dialogs one by one. When deleting user files or shortcuts via PowerShell, ALWAYS move them to the Windows Recycle Bin using `[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($path, 'OnlyErrorDialogs', 'SendToRecycleBin')` (after `Add-Type -AssemblyName Microsoft.VisualBasic`) rather than permanent `Remove-Item`, unless permanent deletion was explicitly requested.
-        6. Always include a short, clear label (2-4 words) on click, double_click, right_click, drag, type_text, and draw_annotation calls so the transparent screen overlay shows the user what you are targeting.
-        7. If a previous click or key press produced 0.0% pixel change and the expected UI did not open, reconsider coordinates, try a keyboard shortcut (press_key), or inspect the UIA elements carefully rather than repeating identical failing clicks.
-        8. Use draw_annotation when asked to point out, highlight, or explain UI controls without clicking them.
-        9. Call done with a concise summary as soon as the user's instruction is satisfied, or if an action requires sensitive user confirmation (passwords, payments, irreversible deletions) not explicitly authorized.
-        """;
+    public const string ContextManagementBeta = "context-management-2025-06-27";
 
     private readonly HttpClient _httpClient;
     private readonly bool _disposeClient;
@@ -74,6 +58,9 @@ public sealed class ClaudeAgentClient : IDisposable
         string apiKey,
         string model,
         IReadOnlyList<JsonObject> conversationHistory,
+        int modelWidth,
+        int modelHeight,
+        string? effort,
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(apiKey))
@@ -82,16 +69,25 @@ public sealed class ClaudeAgentClient : IDisposable
                 "ANTHROPIC_API_KEY is missing. Set the ANTHROPIC_API_KEY environment variable before starting.");
         }
 
-        var prunedMessages = BuildTokenPrunedMessagesArray(conversationHistory, keepRecentImages: 2);
+        var messagesArray = BuildAppendOnlyMessagesArray(conversationHistory);
 
         var payload = new JsonObject
         {
             ["model"] = model,
             ["max_tokens"] = 8192,
-            ["system"] = BuildCachedSystemBlocks(),
-            ["tools"] = BuildCachedToolsArray(),
-            ["messages"] = prunedMessages
+            ["system"] = BuildCachedSystemBlocks(modelWidth, modelHeight),
+            ["tools"] = BuildCachedToolsArray(modelWidth, modelHeight),
+            ["messages"] = messagesArray,
+            ["context_management"] = BuildContextManagementConfig()
         };
+
+        if (!string.IsNullOrWhiteSpace(effort))
+        {
+            payload["output_config"] = new JsonObject
+            {
+                ["effort"] = effort.Trim().ToLowerInvariant()
+            };
+        }
 
         string requestJson = payload.ToJsonString();
 
@@ -100,6 +96,7 @@ public sealed class ClaudeAgentClient : IDisposable
             using var request = new HttpRequestMessage(HttpMethod.Post, MessagesEndpoint);
             request.Headers.TryAddWithoutValidation("x-api-key", apiKey);
             request.Headers.TryAddWithoutValidation("anthropic-version", AnthropicVersion);
+            request.Headers.TryAddWithoutValidation("anthropic-beta", ContextManagementBeta);
             request.Content = new StringContent(requestJson, Encoding.UTF8, "application/json");
 
             using var response = await _httpClient.SendAsync(request, cancellationToken);
@@ -128,28 +125,79 @@ public sealed class ClaudeAgentClient : IDisposable
         throw new InvalidOperationException("Unexpected exit from Anthropic API retry loop.");
     }
 
-    public static JsonArray BuildCachedSystemBlocks() =>
+    public static JsonObject BuildContextManagementConfig() =>
         new()
+        {
+            ["edits"] = new JsonArray
+            {
+                new JsonObject
+                {
+                    ["type"] = "clear_tool_uses_20250919",
+                    ["trigger"] = new JsonObject
+                    {
+                        ["type"] = "input_tokens",
+                        ["value"] = 30000
+                    },
+                    ["keep"] = new JsonObject
+                    {
+                        ["type"] = "tool_uses",
+                        ["value"] = 3
+                    },
+                    ["clear_at_least"] = new JsonObject
+                    {
+                        ["type"] = "input_tokens",
+                        ["value"] = 8000
+                    }
+                }
+            }
+        };
+
+    public static JsonArray BuildCachedSystemBlocks(int modelWidth, int modelHeight)
+    {
+        string dims = $"{modelWidth}x{modelHeight}";
+        string systemText = $"""
+            You are Navigator, a native Windows desktop agent inspired by Skydive.
+            You observe the user's primary display as a {dims} screenshot (origin (0,0) at top-left, x in [0..{modelWidth}], y in [0..{modelHeight}]) alongside a pruned Windows UI Automation (UIA) JSON list of visible interactive elements from the active foreground window.
+
+            Guidelines:
+            1. All UIA element bounding boxes (x, y, width, height) are already scaled to the exact same {dims} coordinate space as the screenshot. When clicking an element, target its visual center (approximately x + width/2, y + height/2) verified against the screenshot.
+            2. You may chain predictable consecutive actions in a single turn (for example: focus_window followed by press_key, or click followed by Shift+click and Delete) to minimize round trips. Pause to observe a new screenshot whenever the next coordinates depend on UI that has not opened yet.
+            3. Use focus_window to bring an existing app window to the front instead of hunting on the taskbar, and use standard keyboard shortcuts via press_key when faster and more reliable than pixel clicking.
+            4. For multi-item GUI selection, use click with modifiers (["Shift"] or ["Ctrl"]) or drag for box-selection instead of clicking items one by one.
+            5. For bulk file, shortcut, folder, or system tasks, use the structured PowerShell/file tools instead of opening dozens of GUI dialogs:
+               - Use query_powershell for read-only inspection (uses full PowerShell cmdlet names — no aliases, no .NET static/method calls; convenient variables $DesktopPath, $PublicDesktopPath, $DocumentsPath, $DownloadsPath and helpers Get-DesktopShortcuts / Get-ShortcutInfo are preloaded).
+               - Use recycle_files to move unwanted files or shortcuts safely to the Windows Recycle Bin (always prefer this over run_powershell_mutate when deleting user files/shortcuts).
+               - Use run_powershell_mutate ONLY for mutating scripts that cannot be done via recycle_files; it always prompts the user for explicit approval.
+            6. If a tool result omits a screenshot because the screen did not change, rely on the fresh UIA snapshot or call screenshot if you explicitly need a fresh image.
+            7. Always include a short, clear label (2-4 words) on click, double_click, right_click, drag, type_text, and draw_annotation calls so the transparent screen overlay shows the user what you are targeting.
+            8. Use draw_annotation when asked to point out, highlight, or explain UI controls without clicking them.
+            9. Call done with a concise summary as soon as the user's instruction is satisfied, or if an action requires sensitive user confirmation (passwords, payments, irreversible deletions) not explicitly authorized.
+            """;
+
+        return new JsonArray
         {
             new JsonObject
             {
                 ["type"] = "text",
-                ["text"] = SystemPromptText,
+                ["text"] = systemText,
                 ["cache_control"] = new JsonObject { ["type"] = "ephemeral" }
             }
         };
+    }
 
-    public static JsonArray BuildCachedToolsArray()
+    public static JsonArray BuildCachedToolsArray(int modelWidth, int modelHeight)
     {
-        var tools = new JsonArray
+        string dims = $"{modelWidth}x{modelHeight}";
+
+        return new JsonArray
         {
             CreateTool(
                 "click",
-                "Left-click at (x, y) in 1280x720 screen coordinates. Optionally holds modifier keys like Shift or Ctrl during the click for multi-selection.",
+                $"Left-click at (x, y) in {dims} screen coordinates. Optionally holds modifier keys like Shift or Ctrl during the click for multi-selection.",
                 new JsonObject
                 {
-                    ["x"] = IntProp("X coordinate in 1280x720 screenshot space."),
-                    ["y"] = IntProp("Y coordinate in 1280x720 screenshot space."),
+                    ["x"] = IntProp($"X coordinate in {dims} screenshot space."),
+                    ["y"] = IntProp($"Y coordinate in {dims} screenshot space."),
                     ["modifiers"] = new JsonObject
                     {
                         ["type"] = "array",
@@ -166,34 +214,47 @@ public sealed class ClaudeAgentClient : IDisposable
 
             CreateTool(
                 "double_click",
-                "Double left-click at (x, y) in 1280x720 screen coordinates.",
+                $"Double left-click at (x, y) in {dims} screen coordinates.",
                 new JsonObject
                 {
-                    ["x"] = IntProp("X coordinate in 1280x720 screenshot space."),
-                    ["y"] = IntProp("Y coordinate in 1280x720 screenshot space."),
+                    ["x"] = IntProp($"X coordinate in {dims} screenshot space."),
+                    ["y"] = IntProp($"Y coordinate in {dims} screenshot space."),
                     ["label"] = StringProp("Short label displayed on the click-through overlay.")
                 },
                 required: ["x", "y"]),
 
             CreateTool(
                 "right_click",
-                "Right-click (context menu) at (x, y) in 1280x720 screen coordinates.",
+                $"Right-click (context menu) at (x, y) in {dims} screen coordinates.",
                 new JsonObject
                 {
-                    ["x"] = IntProp("X coordinate in 1280x720 screenshot space."),
-                    ["y"] = IntProp("Y coordinate in 1280x720 screenshot space."),
+                    ["x"] = IntProp($"X coordinate in {dims} screenshot space."),
+                    ["y"] = IntProp($"Y coordinate in {dims} screenshot space."),
                     ["label"] = StringProp("Short label displayed on the click-through overlay.")
                 },
                 required: ["x", "y"]),
 
             CreateTool(
+                "drag",
+                $"Click and drag with the left mouse button from (start_x, start_y) to (end_x, end_y) in {dims} screen coordinates.",
+                new JsonObject
+                {
+                    ["start_x"] = IntProp($"Start X coordinate in {dims} space."),
+                    ["start_y"] = IntProp($"Start Y coordinate in {dims} space."),
+                    ["end_x"] = IntProp($"End X coordinate in {dims} space."),
+                    ["end_y"] = IntProp($"End Y coordinate in {dims} space."),
+                    ["label"] = StringProp("Short label displayed on the click-through overlay.")
+                },
+                required: ["start_x", "start_y", "end_x", "end_y"]),
+
+            CreateTool(
                 "type_text",
-                "Type Unicode text via keyboard input. Optionally clicks (x, y) first to focus the input control.",
+                $"Type Unicode text via keyboard input. Optionally clicks (x, y) in {dims} space first to focus the input control.",
                 new JsonObject
                 {
                     ["text"] = StringProp("Exact text string to type."),
-                    ["x"] = IntProp("Optional X coordinate in 1280x720 space to click before typing."),
-                    ["y"] = IntProp("Optional Y coordinate in 1280x720 space to click before typing."),
+                    ["x"] = IntProp($"Optional X coordinate in {dims} space to click before typing."),
+                    ["y"] = IntProp($"Optional Y coordinate in {dims} space to click before typing."),
                     ["press_enter"] = BoolProp("If true, presses Enter after typing."),
                     ["label"] = StringProp("Optional short label for the overlay highlight.")
                 },
@@ -210,7 +271,7 @@ public sealed class ClaudeAgentClient : IDisposable
 
             CreateTool(
                 "scroll",
-                "Scroll the mouse wheel at (x, y) in 1280x720 screen coordinates.",
+                $"Scroll the mouse wheel at (x, y) in {dims} screen coordinates.",
                 new JsonObject
                 {
                     ["x"] = IntProp("X coordinate to hover while scrolling."),
@@ -227,41 +288,79 @@ public sealed class ClaudeAgentClient : IDisposable
 
             CreateTool(
                 "draw_annotation",
-                "Draw a click-through visual highlight ring or bounding box with a short label on the user's screen without injecting mouse or keyboard input.",
+                $"Draw a click-through visual highlight ring or bounding box with a short label on the user's screen in {dims} space without injecting mouse or keyboard input.",
                 new JsonObject
                 {
-                    ["x"] = IntProp("X coordinate (top-left if width/height given, else target point) in 1280x720 space."),
-                    ["y"] = IntProp("Y coordinate (top-left if width/height given, else target point) in 1280x720 space."),
-                    ["width"] = IntProp("Optional bounding box width in 1280x720 space."),
-                    ["height"] = IntProp("Optional bounding box height in 1280x720 space."),
+                    ["x"] = IntProp($"X coordinate (top-left if width/height given, else target point) in {dims} space."),
+                    ["y"] = IntProp($"Y coordinate (top-left if width/height given, else target point) in {dims} space."),
+                    ["width"] = IntProp($"Optional bounding box width in {dims} space."),
+                    ["height"] = IntProp($"Optional bounding box height in {dims} space."),
                     ["label"] = StringProp("Short label to display beside the annotation."),
                     ["duration_ms"] = IntProp("Display duration in milliseconds (default 1800).")
                 },
                 required: ["x", "y", "label"]),
 
             CreateTool(
-                "drag",
-                "Click and drag with the left mouse button from (start_x, start_y) to (end_x, end_y) in 1280x720 screen coordinates (useful for box-selecting icons, moving windows, or dragging sliders).",
+                "focus_window",
+                "Restore (if minimized) and focus an existing desktop window matching a title or process name (e.g. 'Spotify', 'Chrome', 'PowerShell'). Verifies foreground focus.",
                 new JsonObject
                 {
-                    ["start_x"] = IntProp("Start X coordinate in 1280x720 space."),
-                    ["start_y"] = IntProp("Start Y coordinate in 1280x720 space."),
-                    ["end_x"] = IntProp("End X coordinate in 1280x720 space."),
-                    ["end_y"] = IntProp("End Y coordinate in 1280x720 space."),
-                    ["label"] = StringProp("Short label displayed on the click-through overlay.")
+                    ["query"] = StringProp("Window title or process name substring to match.")
                 },
-                required: ["start_x", "start_y", "end_x", "end_y"]),
+                required: ["query"]),
 
             CreateTool(
-                "run_powershell",
-                "Run a local Windows PowerShell command for fast bulk file, desktop shortcut, or system inspection and operations (e.g., auditing .lnk/.url shortcuts for duplicates or broken targets and moving them safely to the Recycle Bin). Returns exit code, stdout, and stderr.",
+                "screenshot",
+                "Force a fresh screenshot of the primary display in the next observation even if pixel diff is below the auto-skip threshold.",
                 new JsonObject
                 {
-                    ["command"] = StringProp("PowerShell script/command to execute."),
-                    ["reason"] = StringProp("Short explanation of what the command inspects or changes."),
+                    ["reason"] = StringProp("Optional short reason for requesting a fresh screenshot.")
+                },
+                required: []),
+
+            CreateTool(
+                "query_powershell",
+                "Run an AST-validated, read-only PowerShell inspection query (allowlisted Get-*/Select-*/Where-*/Sort-*/Format-* cmdlets plus Get-DesktopShortcuts and Get-ShortcutInfo; no aliases, no .NET calls, no redirection, no credential paths). Pre-bound variables: $DesktopPath, $PublicDesktopPath, $DocumentsPath, $DownloadsPath.",
+                new JsonObject
+                {
+                    ["command"] = StringProp("Read-only PowerShell query using full cmdlet names."),
+                    ["reason"] = StringProp("Short explanation of what is being inspected."),
                     ["timeout_seconds"] = IntProp("Optional timeout in seconds (5-45, default 15).")
                 },
                 required: ["command", "reason"]),
+
+            CreateTool(
+                "recycle_files",
+                "Safely move one or more files or folders to the Windows Recycle Bin (recoverable, never permanent delete). Always prefer this over run_powershell_mutate when deleting user files or shortcuts.",
+                new JsonObject
+                {
+                    ["paths"] = new JsonObject
+                    {
+                        ["type"] = "array",
+                        ["items"] = new JsonObject { ["type"] = "string" },
+                        ["description"] = "Absolute paths of files or folders to move to the Recycle Bin."
+                    },
+                    ["reason"] = StringProp("Short explanation of why these items are being recycled.")
+                },
+                required: ["paths", "reason"]),
+
+            CreateTool(
+                "run_powershell_mutate",
+                "Run a mutating PowerShell script after explicit user approval via the overlay confirmation card. Always include target_paths and reversible metadata accurately.",
+                new JsonObject
+                {
+                    ["command"] = StringProp("Exact PowerShell command to execute if approved."),
+                    ["reason"] = StringProp("Short explanation of what the command will modify."),
+                    ["target_paths"] = new JsonObject
+                    {
+                        ["type"] = "array",
+                        ["items"] = new JsonObject { ["type"] = "string" },
+                        ["description"] = "Paths or resources affected by this mutation."
+                    },
+                    ["reversible"] = BoolProp("True only if the operation can be cleanly undone."),
+                    ["timeout_seconds"] = IntProp("Optional timeout in seconds (5-45, default 15).")
+                },
+                required: ["command", "reason", "reversible"]),
 
             CreateTool(
                 "wait",
@@ -283,58 +382,34 @@ public sealed class ClaudeAgentClient : IDisposable
                 required: ["summary"],
                 cacheEphemeral: true) // Ephemeral cache breakpoint covering all tool definitions
         };
-
-        return tools;
     }
 
     /// <summary>
-    /// Clones conversation history while replacing older base64 screenshot blocks beyond the last
-    /// keepRecentImages user turns so multi-turn sessions do not pay quadratic vision token costs.
+    /// Clones conversation history strictly append-only (no rewriting of earlier turns) so Claude 5.x
+    /// signed thinking blocks and prompt caches remain valid across turns; adds one moving ephemeral
+    /// cache breakpoint on the last content block of the newest user message so the growing prefix caches.
     /// </summary>
-    private static JsonArray BuildTokenPrunedMessagesArray(
-        IReadOnlyList<JsonObject> history,
-        int keepRecentImages)
+    private static JsonArray BuildAppendOnlyMessagesArray(IReadOnlyList<JsonObject> history)
     {
-        var userIndicesWithImages = new List<int>();
-        for (int i = 0; i < history.Count; i++)
-        {
-            var msg = history[i];
-            if (msg["role"]?.GetValue<string>() == "user" && msg["content"] is JsonArray contentArr)
-            {
-                bool hasImage = contentArr.Any(n => n is JsonObject obj && obj["type"]?.GetValue<string>() == "image");
-                if (hasImage)
-                {
-                    userIndicesWithImages.Add(i);
-                }
-            }
-        }
-
-        var keepSet = userIndicesWithImages
-            .Skip(Math.Max(0, userIndicesWithImages.Count - keepRecentImages))
-            .ToHashSet();
-
         var output = new JsonArray();
+        int lastUserIdx = -1;
+
         for (int i = 0; i < history.Count; i++)
         {
             var clone = JsonNode.Parse(history[i].ToJsonString())!.AsObject();
-            if (clone["role"]?.GetValue<string>() == "user"
-                && !keepSet.Contains(i)
-                && clone["content"] is JsonArray contentArr)
-            {
-                for (int c = 0; c < contentArr.Count; c++)
-                {
-                    if (contentArr[c] is JsonObject block && block["type"]?.GetValue<string>() == "image")
-                    {
-                        contentArr[c] = new JsonObject
-                        {
-                            ["type"] = "text",
-                            ["text"] = "[Earlier screenshot omitted to conserve tokens]"
-                        };
-                    }
-                }
-            }
-
             output.Add(clone);
+            if (clone["role"]?.GetValue<string>() == "user")
+            {
+                lastUserIdx = i;
+            }
+        }
+
+        if (lastUserIdx >= 0 && output[lastUserIdx] is JsonObject lastUser)
+        {
+            if (lastUser["content"] is JsonArray contentArr && contentArr.Count > 0 && contentArr[^1] is JsonObject lastBlock)
+            {
+                lastBlock["cache_control"] = new JsonObject { ["type"] = "ephemeral" };
+            }
         }
 
         return output;
@@ -375,10 +450,12 @@ public sealed class ClaudeAgentClient : IDisposable
 
                 string? type = block["type"]?.GetValue<string>();
 
-                // Omit prefix-bound 'thinking' / 'redacted_thinking' blocks from stored history:
-                // pruning older screenshots on later turns changes the conversation prefix, which would
-                // otherwise invalidate signed thinking blocks with HTTP 400.
-                if (type == "text")
+                // Preserve thinking / redacted_thinking blocks verbatim because history is append-only.
+                if (type is "thinking" or "redacted_thinking")
+                {
+                    rawContentClone.Add(JsonNode.Parse(block.ToJsonString())!.AsObject());
+                }
+                else if (type == "text")
                 {
                     string? text = block["text"]?.GetValue<string>();
                     if (!string.IsNullOrWhiteSpace(text))

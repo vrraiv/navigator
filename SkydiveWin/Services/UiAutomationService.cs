@@ -53,7 +53,7 @@ public sealed class ForegroundUiContext
 /// Extracts a lightweight, pruned JSON snapshot of up to ~60 visible interactive UIA elements
 /// from the currently foregrounded application window, scaled to the 1280x720 model coordinate space.
 /// </summary>
-public sealed class UiAutomationService
+public sealed class UiAutomationService : IUiAutomationService
 {
     private const int MaxVisitedNodes = 750;
     private static readonly TimeSpan ExtractionTimeout = TimeSpan.FromMilliseconds(1600);

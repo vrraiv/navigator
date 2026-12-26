@@ -1,0 +1,329 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Windows.Input;
+using System.Windows.Interop;
+using SkydiveWin.Interop;
+
+namespace SkydiveWin.Services;
+
+/// <summary>
+/// Pure Win32 Shell_NotifyIcon system-tray integration + WM_HOTKEY window toggle registration
+/// attached to MainWindow's HWND message loop. Handles TaskbarCreated recovery after Explorer
+/// restarts and grants proper foreground activation rights via WM_HOTKEY.
+/// </summary>
+public sealed class TrayIconService : IDisposable
+{
+    private const uint TrayIconId = 1;
+    private const int ToggleHotKeyId = 0x51D1;
+    private const uint CallbackMessage = NativeMethods.WM_APP + 0x42;
+
+    private const nuint MenuToggleWindowId = 1001;
+    private const nuint MenuToggleDryRunId = 1002;
+    private const nuint MenuExitId = 1003;
+
+    private HwndSource? _hwndSource;
+    private IntPtr _hwnd;
+    private IntPtr _iconHandle;
+    private uint _taskbarCreatedMsg;
+    private string _lastTooltip = "Navigator Desktop Agent";
+    private bool _ownsIconHandle;
+    private bool _installed;
+    private bool _hotKeyRegistered;
+    private bool _disposed;
+
+    public event Action? ToggleWindowRequested;
+    public event Action? ToggleDryRunRequested;
+    public event Action? ExitRequested;
+
+    public Func<bool>? IsWindowVisibleProvider { get; set; }
+    public Func<bool>? IsDryRunEnabledProvider { get; set; }
+
+    public void Attach(IntPtr hwnd, string tooltip = "Navigator Desktop Agent")
+    {
+        if (_disposed || _installed || hwnd == IntPtr.Zero)
+        {
+            return;
+        }
+
+        _hwnd = hwnd;
+        _lastTooltip = TruncateTip(tooltip);
+        _taskbarCreatedMsg = NativeMethods.RegisterWindowMessage("TaskbarCreated");
+        _hwndSource = HwndSource.FromHwnd(hwnd);
+        _hwndSource?.AddHook(WndProc);
+
+        _iconHandle = LoadProcessIcon(out _ownsIconHandle);
+        _installed = AddTrayIcon();
+    }
+
+    /// <summary>
+    /// Registers a configurable system hotkey (e.g. "Ctrl+Alt+Space") using Win32 RegisterHotKey
+    /// so WM_HOTKEY grants real foreground activation permission and avoids stealing chords owned by other apps.
+    /// </summary>
+    public bool RegisterToggleHotkey(string? hotkeySpec)
+    {
+        if (_disposed || _hwnd == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        if (_hotKeyRegistered)
+        {
+            NativeMethods.UnregisterHotKey(_hwnd, ToggleHotKeyId);
+            _hotKeyRegistered = false;
+        }
+
+        if (!TryParseHotKey(hotkeySpec, out uint modifiers, out uint vk))
+        {
+            return false;
+        }
+
+        _hotKeyRegistered = NativeMethods.RegisterHotKey(
+            _hwnd,
+            ToggleHotKeyId,
+            modifiers | NativeMethods.MOD_NOREPEAT,
+            vk);
+        return _hotKeyRegistered;
+    }
+
+    public void UpdateTooltip(string tooltip)
+    {
+        if (!_installed || _disposed || _hwnd == IntPtr.Zero)
+        {
+            return;
+        }
+
+        _lastTooltip = TruncateTip(tooltip);
+        var data = new NativeMethods.NOTIFYICONDATA
+        {
+            cbSize = (uint)Marshal.SizeOf<NativeMethods.NOTIFYICONDATA>(),
+            hWnd = _hwnd,
+            uID = TrayIconId,
+            uFlags = NativeMethods.NIF_TIP,
+            szTip = _lastTooltip
+        };
+
+        NativeMethods.Shell_NotifyIcon(NativeMethods.NIM_MODIFY, ref data);
+    }
+
+    private bool AddTrayIcon()
+    {
+        var data = new NativeMethods.NOTIFYICONDATA
+        {
+            cbSize = (uint)Marshal.SizeOf<NativeMethods.NOTIFYICONDATA>(),
+            hWnd = _hwnd,
+            uID = TrayIconId,
+            uFlags = NativeMethods.NIF_MESSAGE | NativeMethods.NIF_ICON | NativeMethods.NIF_TIP,
+            uCallbackMessage = CallbackMessage,
+            hIcon = _iconHandle,
+            szTip = _lastTooltip
+        };
+
+        return NativeMethods.Shell_NotifyIcon(NativeMethods.NIM_ADD, ref data);
+    }
+
+    private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (msg == NativeMethods.WM_HOTKEY && wParam.ToInt32() == ToggleHotKeyId)
+        {
+            ToggleWindowRequested?.Invoke();
+            handled = true;
+            return IntPtr.Zero;
+        }
+
+        if (_taskbarCreatedMsg != 0 && (uint)msg == _taskbarCreatedMsg)
+        {
+            // Restore tray icon automatically if Windows Explorer restarts.
+            _installed = AddTrayIcon();
+            return IntPtr.Zero;
+        }
+
+        if (msg == (int)CallbackMessage)
+        {
+            int mouseMsg = lParam.ToInt32() & 0xFFFF;
+            if (mouseMsg == NativeMethods.WM_LBUTTONUP)
+            {
+                ToggleWindowRequested?.Invoke();
+                handled = true;
+            }
+            else if (mouseMsg == NativeMethods.WM_RBUTTONUP)
+            {
+                ShowContextMenu();
+                handled = true;
+            }
+        }
+
+        return IntPtr.Zero;
+    }
+
+    private void ShowContextMenu()
+    {
+        IntPtr menu = NativeMethods.CreatePopupMenu();
+        if (menu == IntPtr.Zero)
+        {
+            return;
+        }
+
+        try
+        {
+            bool visible = IsWindowVisibleProvider?.Invoke() ?? true;
+            bool dryRun = IsDryRunEnabledProvider?.Invoke() ?? false;
+
+            NativeMethods.AppendMenu(menu, NativeMethods.MF_STRING, MenuToggleWindowId,
+                visible ? "Hide Navigator (Ambient)" : "Show Navigator");
+            NativeMethods.AppendMenu(
+                menu,
+                NativeMethods.MF_STRING | (dryRun ? NativeMethods.MF_CHECKED : 0),
+                MenuToggleDryRunId,
+                "Dry Run (Overlay Only)");
+            NativeMethods.AppendMenu(menu, NativeMethods.MF_SEPARATOR, 0, null);
+            NativeMethods.AppendMenu(menu, NativeMethods.MF_STRING, MenuExitId, "Exit Navigator");
+
+            NativeMethods.GetCursorPos(out var pt);
+            NativeMethods.SetForegroundWindow(_hwnd);
+            uint selected = NativeMethods.TrackPopupMenu(
+                menu,
+                NativeMethods.TPM_RIGHTALIGN | NativeMethods.TPM_BOTTOMALIGN | NativeMethods.TPM_RETURNCMD,
+                pt.X,
+                pt.Y,
+                0,
+                _hwnd,
+                IntPtr.Zero);
+
+            // Per Win32 TrackPopupMenu docs, post WM_NULL so the menu dismisses cleanly on subsequent opens.
+            NativeMethods.PostMessage(_hwnd, NativeMethods.WM_NULL, IntPtr.Zero, IntPtr.Zero);
+
+            if (selected == (uint)MenuToggleWindowId)
+            {
+                ToggleWindowRequested?.Invoke();
+            }
+            else if (selected == (uint)MenuToggleDryRunId)
+            {
+                ToggleDryRunRequested?.Invoke();
+            }
+            else if (selected == (uint)MenuExitId)
+            {
+                ExitRequested?.Invoke();
+            }
+        }
+        finally
+        {
+            NativeMethods.DestroyMenu(menu);
+        }
+    }
+
+    public static bool TryParseHotKey(string? spec, out uint modifiers, out uint vk)
+    {
+        modifiers = 0;
+        vk = 0;
+
+        if (string.IsNullOrWhiteSpace(spec))
+        {
+            return false;
+        }
+
+        string[] parts = spec.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        foreach (string part in parts)
+        {
+            string norm = part.ToLowerInvariant();
+            switch (norm)
+            {
+                case "ctrl":
+                case "control":
+                    modifiers |= NativeMethods.MOD_CONTROL;
+                    break;
+                case "alt":
+                    modifiers |= NativeMethods.MOD_ALT;
+                    break;
+                case "shift":
+                    modifiers |= NativeMethods.MOD_SHIFT;
+                    break;
+                case "win":
+                case "windows":
+                    modifiers |= NativeMethods.MOD_WIN;
+                    break;
+                case "space":
+                case "spacebar":
+                    vk = NativeMethods.VK_SPACE;
+                    break;
+                default:
+                    if (Enum.TryParse<Key>(part, ignoreCase: true, out var wpfKey))
+                    {
+                        int parsed = KeyInterop.VirtualKeyFromKey(wpfKey);
+                        if (parsed > 0)
+                        {
+                            vk = (uint)parsed;
+                        }
+                    }
+                    break;
+            }
+        }
+
+        return modifiers != 0 && vk != 0;
+    }
+
+    private static IntPtr LoadProcessIcon(out bool ownsIcon)
+    {
+        try
+        {
+            string? exePath = Process.GetCurrentProcess().MainModule?.FileName;
+            if (!string.IsNullOrWhiteSpace(exePath))
+            {
+                var sb = new StringBuilder(exePath, 260);
+                ushort iconIndex = 0;
+                IntPtr hIcon = NativeMethods.ExtractAssociatedIcon(IntPtr.Zero, sb, ref iconIndex);
+                if (hIcon != IntPtr.Zero)
+                {
+                    ownsIcon = true;
+                    return hIcon;
+                }
+            }
+        }
+        catch
+        {
+            // Fall back to standard application icon below.
+        }
+
+        ownsIcon = false;
+        return NativeMethods.LoadIcon(IntPtr.Zero, new IntPtr(NativeMethods.IDI_APPLICATION));
+    }
+
+    private static string TruncateTip(string tip) =>
+        string.IsNullOrEmpty(tip) ? "Navigator" : tip.Length > 120 ? tip[..120] : tip;
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        if (_hotKeyRegistered && _hwnd != IntPtr.Zero)
+        {
+            NativeMethods.UnregisterHotKey(_hwnd, ToggleHotKeyId);
+            _hotKeyRegistered = false;
+        }
+
+        _hwndSource?.RemoveHook(WndProc);
+        _hwndSource = null;
+
+        if (_installed && _hwnd != IntPtr.Zero)
+        {
+            var data = new NativeMethods.NOTIFYICONDATA
+            {
+                cbSize = (uint)Marshal.SizeOf<NativeMethods.NOTIFYICONDATA>(),
+                hWnd = _hwnd,
+                uID = TrayIconId
+            };
+            NativeMethods.Shell_NotifyIcon(NativeMethods.NIM_DELETE, ref data);
+            _installed = false;
+        }
+
+        if (_ownsIconHandle && _iconHandle != IntPtr.Zero)
+        {
+            NativeMethods.DestroyIcon(_iconHandle);
+            _iconHandle = IntPtr.Zero;
+        }
+    }
+}

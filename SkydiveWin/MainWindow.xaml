@@ -58,6 +58,32 @@
                             VerticalAlignment="Center"
                             Margin="10,0,0,0"
                             shell:WindowChrome.IsHitTestVisibleInChrome="True">
+                    <Button x:Name="CompactToggleButton"
+                            Content="▴"
+                            Width="28"
+                            Height="26"
+                            Margin="0,0,4,0"
+                            Background="#1E293B"
+                            Foreground="#93C5FD"
+                            BorderBrush="#334155"
+                            BorderThickness="1"
+                            FontSize="11"
+                            Cursor="Hand"
+                            ToolTip="Toggle compact Spotlight bar"
+                            Click="CompactToggleButton_Click" />
+                    <Button x:Name="AmbientHideButton"
+                            Content="◎"
+                            Width="28"
+                            Height="26"
+                            Margin="0,0,4,0"
+                            Background="#1E293B"
+                            Foreground="#A7F3D0"
+                            BorderBrush="#334155"
+                            BorderThickness="1"
+                            FontSize="11"
+                            Cursor="Hand"
+                            ToolTip="Hide to tray (Ambient mode · Ctrl+Shift+Space to show)"
+                            Click="AmbientHideButton_Click" />
                     <Button x:Name="MinimizeButton"
                             Content="—"
                             Width="30"
@@ -243,7 +269,8 @@
             </Grid>
 
             <!-- Row 2: Dry Run Toggle, Review Voice, Continue, Test Overlay, and Shortcuts -->
-            <WrapPanel Grid.Row="2"
+            <WrapPanel x:Name="OptionsPanel"
+                       Grid.Row="2"
                        Orientation="Horizontal"
                        VerticalAlignment="Center"
                        Margin="0,0,0,8">
@@ -317,7 +344,8 @@
             </WrapPanel>
 
             <!-- Row 3: Selectable & Copyable Live Action Log -->
-            <Border Grid.Row="3"
+            <Border x:Name="ActionLogBorder"
+                    Grid.Row="3"
                     CornerRadius="7"
                     Background="#0B1120"
                     BorderBrush="#1E293B"

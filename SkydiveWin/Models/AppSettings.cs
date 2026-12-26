@@ -6,15 +6,25 @@ namespace SkydiveWin.Models;
 public sealed class AppSettings
 {
     public string Model { get; set; } = "claude-haiku-5-5";
+    public string Effort { get; set; } = "medium";
     public int MaxTurns { get; set; } = 35;
     public double MaxCostUsd { get; set; } = 1.00;
     public int OverlayPreviewDelayMs { get; set; } = 300;
     public int SettleDelayMs { get; set; } = 350;
     public int MaxUiElements { get; set; } = 60;
     public int JpegQuality { get; set; } = 75;
+    public int CaptureMaxLongEdge { get; set; } = 1568;
+    public double SkipScreenshotDiffThreshold { get; set; } = 0.0015;
+    public int PowerShellMaxOutputChars { get; set; } = 12000;
+    public int ApprovalTimeoutSeconds { get; set; } = 30;
     public string PushToTalkHotkey { get; set; } = "RightAlt";
+    public string ToggleWindowHotkey { get; set; } = "Ctrl+Alt+Space";
     public string WhisperModel { get; set; } = "auto";
     public bool ConfirmVoiceBeforeSend { get; set; } = false;
+    public bool SmoothCursorGlide { get; set; } = true;
+    public int CursorGlideMs { get; set; } = 110;
+    public bool GateMessagingSend { get; set; } = true;
+    public bool StartMinimizedToTray { get; set; } = false;
     public double? InputCostPerMillionTokens { get; set; }
     public double? OutputCostPerMillionTokens { get; set; }
     public double? CacheWriteCostPerMillionTokens { get; set; }
@@ -64,9 +74,20 @@ public sealed class AppSettings
                     }
 
                     loaded.JpegQuality = Math.Clamp(loaded.JpegQuality, 30, 95);
+                    loaded.CaptureMaxLongEdge = Math.Clamp(loaded.CaptureMaxLongEdge, 960, 1568);
+                    loaded.SkipScreenshotDiffThreshold = Math.Clamp(loaded.SkipScreenshotDiffThreshold, 0.0, 0.05);
+                    loaded.PowerShellMaxOutputChars = Math.Clamp(loaded.PowerShellMaxOutputChars, 2000, 24000);
+                    loaded.ApprovalTimeoutSeconds = Math.Clamp(loaded.ApprovalTimeoutSeconds, 5, 120);
+                    loaded.CursorGlideMs = Math.Clamp(loaded.CursorGlideMs, 40, 300);
+                    loaded.Effort = NormalizeEffort(loaded.Effort);
                     if (string.IsNullOrWhiteSpace(loaded.PushToTalkHotkey))
                     {
                         loaded.PushToTalkHotkey = "RightAlt";
+                    }
+
+                    if (string.IsNullOrWhiteSpace(loaded.ToggleWindowHotkey))
+                    {
+                        loaded.ToggleWindowHotkey = "Ctrl+Alt+Space";
                     }
 
                     if (string.IsNullOrWhiteSpace(loaded.WhisperModel))
@@ -196,16 +217,28 @@ public sealed class AppSettings
               + cacheReadTokens * readRate) / 1_000_000.0;
     }
 
+    private static string NormalizeEffort(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return string.Empty;
+        }
+
+        string norm = value.Trim().ToLowerInvariant();
+        return norm is "low" or "medium" or "high" ? norm : "medium";
+    }
+
     private (double InRate, double OutRate, double WriteRate, double ReadRate) GetRatesPerMillion()
     {
         var modelLower = (Model ?? string.Empty).ToLowerInvariant();
 
-        // Sensible defaults per Anthropic model tier, overridable via appsettings.json.
+        // Standard Anthropic API rates per million tokens, overridable via appsettings.json.
         (double defIn, double defOut, double defWrite, double defRead) = modelLower switch
         {
             var m when m.Contains("opus") => (5.00, 25.00, 6.25, 0.50),
             var m when m.Contains("sonnet") => (3.00, 15.00, 3.75, 0.30),
-            _ => (1.00, 5.00, 1.25, 0.10) // Haiku default
+            var m when m.Contains("haiku-4") || m.Contains("haiku-3") => (1.00, 5.00, 1.25, 0.10),
+            _ => (0.10, 0.50, 0.125, 0.01) // Claude Haiku 5.5 standard tier
         };
 
         return (

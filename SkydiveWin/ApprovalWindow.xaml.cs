@@ -1,0 +1,223 @@
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Threading;
+using SkydiveWin.Interop;
+using SkydiveWin.Services;
+
+namespace SkydiveWin;
+
+/// <summary>
+/// Separate small interactive HWND with WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW and WDA_EXCLUDEFROMCAPTURE.
+/// Renders above the click-through OverlayWindow without stealing foreground focus or appearing in screenshots.
+/// </summary>
+public partial class ApprovalWindow : Window
+{
+    private readonly TaskCompletionSource<ApprovalDecision> _tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly DispatcherTimer _countdownTimer;
+    private int _remainingSeconds;
+    private bool _fullCommandReviewed = true;
+    private bool _isExpanded;
+    private IntPtr _hwnd;
+
+    public ApprovalWindow(ApprovalRequest request)
+    {
+        InitializeComponent();
+
+        TitleText.Text = string.IsNullOrWhiteSpace(request.Title)
+            ? "Approve Action"
+            : request.Title;
+        RawCommandBox.Text = request.RawCommand;
+        int lineCount = string.IsNullOrEmpty(request.RawCommand)
+            ? 0
+            : request.RawCommand.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n').Length;
+        RawCommandHeaderText.Text = $"RAW COMMAND · {lineCount} {(lineCount == 1 ? "line" : "lines")}";
+        ReasonText.Text = $"Claimed reason: {request.Reason}";
+
+        if (request.TargetPaths is { Count: > 0 })
+        {
+            PathsText.Text = "Claimed targets: " + string.Join(", ", request.TargetPaths.Take(6))
+                + (request.TargetPaths.Count > 6 ? $" (+{request.TargetPaths.Count - 6} more)" : string.Empty);
+            PathsText.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            PathsText.Visibility = Visibility.Collapsed;
+        }
+
+        if (request.IsReversible)
+        {
+            ReversibilityText.Text = "Claimed reversible: Yes";
+            ReversibilityBadge.Background = new SolidColorBrush(Color.FromRgb(0x06, 0x4E, 0x3B));
+            ReversibilityBadge.BorderBrush = new SolidColorBrush(Color.FromRgb(0x34, 0xD3, 0x99));
+            ReversibilityText.Foreground = new SolidColorBrush(Color.FromRgb(0xA7, 0xF3, 0xD0));
+        }
+        else
+        {
+            ReversibilityText.Text = "Claimed reversible: No (may be irreversible)";
+        }
+
+        _remainingSeconds = Math.Clamp(request.TimeoutSeconds, 5, 120);
+        CountdownText.Text = $"Denies in {_remainingSeconds}s";
+
+        _countdownTimer = new DispatcherTimer
+        {
+            Interval = TimeSpan.FromSeconds(1)
+        };
+        _countdownTimer.Tick += OnCountdownTick;
+
+        Loaded += OnLoaded;
+        Closed += OnClosed;
+    }
+
+    public Task<ApprovalDecision> DecisionTask => _tcs.Task;
+
+    protected override void OnSourceInitialized(EventArgs e)
+    {
+        base.OnSourceInitialized(e);
+
+        _hwnd = new WindowInteropHelper(this).Handle;
+
+        // Interactive (NOT WS_EX_TRANSPARENT), non-activating so the target app keeps focus, hidden from Alt+Tab.
+        long exStyle = NativeMethods.GetWindowLongPtrSafe(_hwnd, NativeMethods.GWL_EXSTYLE).ToInt64();
+        exStyle |= NativeMethods.WS_EX_NOACTIVATE | NativeMethods.WS_EX_TOOLWINDOW;
+        NativeMethods.SetWindowLongPtrSafe(_hwnd, NativeMethods.GWL_EXSTYLE, new IntPtr(exStyle));
+
+        // Never visible in screenshots sent to the model.
+        NativeMethods.SetWindowDisplayAffinity(_hwnd, NativeMethods.WDA_EXCLUDEFROMCAPTURE);
+    }
+
+    private void OnLoaded(object sender, RoutedEventArgs e)
+    {
+        UpdateCommandOverflowState();
+        PositionAboveOverlayPill();
+        BringAboveOverlay();
+        _countdownTimer.Start();
+    }
+
+    private void RawCommandBox_ScrollChanged(object sender, ScrollChangedEventArgs e)
+    {
+        bool hasOverflow = e.ExtentHeight > e.ViewportHeight + 2.0;
+        if (hasOverflow)
+        {
+            ExpandCommandButton.Visibility = Visibility.Visible;
+            bool atBottom = e.VerticalOffset + e.ViewportHeight >= e.ExtentHeight - 4.0;
+            if (atBottom)
+            {
+                _fullCommandReviewed = true;
+            }
+        }
+        else
+        {
+            _fullCommandReviewed = true;
+            if (!_isExpanded)
+            {
+                ExpandCommandButton.Visibility = Visibility.Collapsed;
+            }
+        }
+
+        UpdateApproveGateUi();
+    }
+
+    private void UpdateCommandOverflowState()
+    {
+        UpdateLayout();
+        bool hasOverflow = RawCommandBox.ExtentHeight > RawCommandBox.ViewportHeight + 2.0;
+        _fullCommandReviewed = !hasOverflow;
+        ExpandCommandButton.Visibility = hasOverflow ? Visibility.Visible : Visibility.Collapsed;
+        UpdateApproveGateUi();
+    }
+
+    private void UpdateApproveGateUi()
+    {
+        ApproveButton.IsEnabled = _fullCommandReviewed;
+        ScrollNoticeText.Visibility = _fullCommandReviewed ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private void ExpandCommandButton_Click(object sender, RoutedEventArgs e)
+    {
+        _isExpanded = !_isExpanded;
+        MaxHeight = _isExpanded ? 680 : 420;
+        RawCommandContainer.MaxHeight = _isExpanded ? 420 : 150;
+        ExpandCommandButton.Content = _isExpanded ? "Collapse" : "Expand";
+        UpdateLayout();
+        if (RawCommandBox.ExtentHeight <= RawCommandBox.ViewportHeight + 2.0)
+        {
+            _fullCommandReviewed = true;
+        }
+        UpdateApproveGateUi();
+        PositionAboveOverlayPill();
+    }
+
+    private void PositionAboveOverlayPill()
+    {
+        var workArea = SystemParameters.WorkArea;
+        Left = Math.Max(workArea.Left + 16, workArea.Right - ActualWidth - 20);
+        Top = Math.Max(workArea.Top + 16, workArea.Bottom - ActualHeight - 76);
+    }
+
+    private void BringAboveOverlay()
+    {
+        if (_hwnd == IntPtr.Zero)
+        {
+            return;
+        }
+
+        // Later HWND_TOPMOST SetWindowPos lands above OverlayWindow without stealing focus.
+        NativeMethods.SetWindowPos(
+            _hwnd,
+            NativeMethods.HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW);
+    }
+
+    private void OnCountdownTick(object? sender, EventArgs e)
+    {
+        _remainingSeconds--;
+        if (_remainingSeconds <= 0)
+        {
+            Resolve(approved: false, "Timed out (default deny)");
+            return;
+        }
+
+        CountdownText.Text = $"Denies in {_remainingSeconds}s";
+    }
+
+    public void Resolve(bool approved, string source)
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.InvokeAsync(() => Resolve(approved, source));
+            return;
+        }
+
+        if (approved && !_fullCommandReviewed)
+        {
+            // Refuse keyboard/click approval until long command text has been scrolled into view.
+            ScrollNoticeText.Visibility = Visibility.Visible;
+            return;
+        }
+
+        if (_tcs.TrySetResult(new ApprovalDecision(approved, source)))
+        {
+            _countdownTimer.Stop();
+            Close();
+        }
+    }
+
+    private void ApproveButton_Click(object sender, RoutedEventArgs e) =>
+        Resolve(approved: true, "Overlay Approve button");
+
+    private void DenyButton_Click(object sender, RoutedEventArgs e) =>
+        Resolve(approved: false, "Overlay Deny button");
+
+    private void OnClosed(object? sender, EventArgs e)
+    {
+        _countdownTimer.Stop();
+        _tcs.TrySetResult(new ApprovalDecision(false, "Approval card closed"));
+    }
+}

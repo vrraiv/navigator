@@ -12,53 +12,131 @@
         IsHitTestVisible="False"
         ResizeMode="NoResize">
     <Grid IsHitTestVisible="False">
-        <!-- Dynamic click-through annotation layer -->
+        <!-- Dynamic click-through annotation & cursor trail layer -->
         <Canvas x:Name="AnnotationCanvas"
                 IsHitTestVisible="False"
                 ClipToBounds="True" />
 
-        <!-- Subtle corner status pill (bottom-right above taskbar, 100% click-through) -->
-        <Border x:Name="StatusPill"
-                HorizontalAlignment="Right"
-                VerticalAlignment="Bottom"
-                Margin="0,0,20,56"
-                Padding="11,6"
-                CornerRadius="14"
-                Background="#D80F172A"
-                BorderBrush="#4494A3B8"
-                BorderThickness="1"
-                IsHitTestVisible="False">
-            <Border.Effect>
-                <DropShadowEffect BlurRadius="10"
-                                  ShadowDepth="2"
-                                  Opacity="0.35"
-                                  Color="#000000" />
-            </Border.Effect>
-            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                <Ellipse x:Name="StatusDot"
-                         Width="8"
-                         Height="8"
-                         Fill="#64748B"
-                         Margin="0,0,7,0"
-                         VerticalAlignment="Center" />
-                <TextBlock x:Name="StatusStateText"
-                           Text="Idle"
-                           Foreground="#F8FAFC"
-                           FontFamily="Segoe UI Variable Text, Segoe UI"
-                           FontSize="11.5"
-                           FontWeight="SemiBold"
-                           VerticalAlignment="Center" />
-                <TextBlock Text=" · "
-                           Foreground="#64748B"
-                           FontSize="11.5"
-                           VerticalAlignment="Center" />
-                <TextBlock x:Name="StatusCostText"
-                           Text="$0.0000"
-                           Foreground="#94A3B8"
-                           FontFamily="Cascadia Mono, Consolas"
-                           FontSize="11"
-                           VerticalAlignment="Center" />
-            </StackPanel>
-        </Border>
+        <!-- Bottom-right click-through HUD stack (Toast -> Live Action Ticker -> Status Pill) -->
+        <StackPanel HorizontalAlignment="Right"
+                    VerticalAlignment="Bottom"
+                    Margin="0,0,20,56"
+                    IsHitTestVisible="False">
+
+            <!-- Completion / Fast-Path Toast Card -->
+            <Border x:Name="ToastBorder"
+                    Visibility="Collapsed"
+                    HorizontalAlignment="Right"
+                    MaxWidth="380"
+                    Margin="0,0,0,8"
+                    Padding="12,8"
+                    CornerRadius="10"
+                    Background="#E60F172A"
+                    BorderBrush="#38BDF8"
+                    BorderThickness="1.2"
+                    IsHitTestVisible="False">
+                <Border.Effect>
+                    <DropShadowEffect BlurRadius="12"
+                                      ShadowDepth="3"
+                                      Opacity="0.45"
+                                      Color="#000000" />
+                </Border.Effect>
+                <StackPanel>
+                    <TextBlock x:Name="ToastTitleText"
+                               Text="Done"
+                               Foreground="#7DD3FC"
+                               FontFamily="Segoe UI Variable Text, Segoe UI"
+                               FontSize="11"
+                               FontWeight="SemiBold"
+                               Margin="0,0,0,2" />
+                    <TextBlock x:Name="ToastBodyText"
+                               Text=""
+                               Foreground="#F1F5F9"
+                               FontFamily="Segoe UI Variable Text, Segoe UI"
+                               FontSize="11.5"
+                               TextWrapping="Wrap"
+                               TextTrimming="CharacterEllipsis"
+                               MaxHeight="68" />
+                </StackPanel>
+            </Border>
+
+            <!-- Live Action HUD Ticker (narrates headless PowerShell, focus_window, keystrokes, etc.) -->
+            <Border x:Name="ActionHudBorder"
+                    Visibility="Collapsed"
+                    HorizontalAlignment="Right"
+                    MaxWidth="380"
+                    Margin="0,0,0,6"
+                    Padding="10,5"
+                    CornerRadius="10"
+                    Background="#DC0F172A"
+                    BorderBrush="#55818CF8"
+                    BorderThickness="1"
+                    IsHitTestVisible="False">
+                <Border.Effect>
+                    <DropShadowEffect BlurRadius="10"
+                                      ShadowDepth="2"
+                                      Opacity="0.35"
+                                      Color="#000000" />
+                </Border.Effect>
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Ellipse x:Name="ActionHudDot"
+                             Width="6"
+                             Height="6"
+                             Fill="#818CF8"
+                             Margin="0,0,7,0"
+                             VerticalAlignment="Center" />
+                    <TextBlock x:Name="ActionHudText"
+                               Text=""
+                               Foreground="#E2E8F0"
+                               FontFamily="Segoe UI Variable Text, Segoe UI"
+                               FontSize="11"
+                               TextTrimming="CharacterEllipsis"
+                               MaxWidth="345"
+                               VerticalAlignment="Center" />
+                </StackPanel>
+            </Border>
+
+            <!-- Subtle corner status pill (100% click-through) -->
+            <Border x:Name="StatusPill"
+                    HorizontalAlignment="Right"
+                    Padding="11,6"
+                    CornerRadius="14"
+                    Background="#D80F172A"
+                    BorderBrush="#4494A3B8"
+                    BorderThickness="1"
+                    IsHitTestVisible="False">
+                <Border.Effect>
+                    <DropShadowEffect BlurRadius="10"
+                                      ShadowDepth="2"
+                                      Opacity="0.35"
+                                      Color="#000000" />
+                </Border.Effect>
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Ellipse x:Name="StatusDot"
+                             Width="8"
+                             Height="8"
+                             Fill="#64748B"
+                             Margin="0,0,7,0"
+                             VerticalAlignment="Center" />
+                    <TextBlock x:Name="StatusStateText"
+                               Text="Idle"
+                               Foreground="#F8FAFC"
+                               FontFamily="Segoe UI Variable Text, Segoe UI"
+                               FontSize="11.5"
+                               FontWeight="SemiBold"
+                               VerticalAlignment="Center" />
+                    <TextBlock Text=" · "
+                               Foreground="#64748B"
+                               FontSize="11.5"
+                               VerticalAlignment="Center" />
+                    <TextBlock x:Name="StatusCostText"
+                               Text="$0.0000"
+                               Foreground="#94A3B8"
+                               FontFamily="Cascadia Mono, Consolas"
+                               FontSize="11"
+                               VerticalAlignment="Center" />
+                </StackPanel>
+            </Border>
+        </StackPanel>
     </Grid>
 </Window>

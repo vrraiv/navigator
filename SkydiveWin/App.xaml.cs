@@ -20,20 +20,22 @@ public partial class App : Application
         base.OnStartup(e);
 
         var settings = AppSettings.Load();
-        var screenCapture = new ScreenCaptureService(settings.JpegQuality);
+        var screenCapture = new ScreenCaptureService(settings.JpegQuality, settings.CaptureMaxLongEdge);
         var uiAutomation = new UiAutomationService(settings.MaxUiElements);
         var inputService = new InputService();
         _claudeClient = new ClaudeAgentClient();
         _voiceService = new VoiceService(settings.WhisperModel);
 
         var mainWindow = new MainWindow(settings, agentController: null, voiceService: _voiceService);
+        var approvalService = new OverlayApprovalService(mainWindow.KillSwitch);
         var agentController = new AgentController(
             settings,
             screenCapture,
             uiAutomation,
             inputService,
             mainWindow.Overlay,
-            _claudeClient);
+            _claudeClient,
+            approvalService: approvalService);
 
         mainWindow.AttachAgentController(agentController);
         MainWindow = mainWindow;
@@ -141,12 +143,14 @@ public partial class App : Application
         bool buttonsReachableAtMinWidth = mainWindow.AreWindowControlsFullyWithinViewport();
         bool windowControlsOk = buttonsReachableAtLaunch && buttonsReachableAtMinWidth;
 
-        // 2. Verify ScreenCaptureService (1280x720 JPEG, pixel diff, DPI coordinate round-trip)
+        // 2. Verify ScreenCaptureService (aspect-preserving JPEG, pixel diff, DPI coordinate round-trip)
         screenCapture.ResetDiffBaseline();
         var frame1 = screenCapture.CapturePrimaryMonitor();
         var frame2 = screenCapture.CapturePrimaryMonitor();
         bool jpegValid = frame1.JpegBytes.Length > 2048 && frame1.JpegBytes[0] == 0xFF && frame1.JpegBytes[1] == 0xD8;
-        var (mappedPhysX, mappedPhysY) = frame1.ScaleMap.ModelToPhysical(640, 360);
+        int midModelX = frame1.ScaleMap.TargetWidth / 2;
+        int midModelY = frame1.ScaleMap.TargetHeight / 2;
+        var (mappedPhysX, mappedPhysY) = frame1.ScaleMap.ModelToPhysical(midModelX, midModelY);
         bool coordRoundTripOk = Math.Abs(mappedPhysX - testX) <= 2 && Math.Abs(mappedPhysY - testY) <= 2;
 
         // 3. Verify UiAutomationService foreground interactive element extraction (<= 60 elements)
@@ -157,9 +161,11 @@ public partial class App : Application
         int expectedInputBytes = IntPtr.Size == 8 ? 40 : 28;
         bool inputStructSizeOk = InputService.NativeInputStructByteSize == expectedInputBytes;
 
-        // 5. Verify ClaudeAgentClient + AgentController 4-turn Dry Run loop (prompt caching + signed thinking blocks + image pruning)
+        // 5. Verify ClaudeAgentClient + AgentController 4-turn Dry Run loop
+        //    (prompt caching + append-only thinking block preservation + context_management + effort)
         bool promptCacheVerified = false;
-        bool noThinkingBlocksLeakedInHistory = true;
+        bool contextMgmtVerified = false;
+        bool thinkingPreservedInHistory = false;
         int capturedRequests = 0;
         var mockHandler = new StubAnthropicHandler(reqBody =>
         {
@@ -168,19 +174,20 @@ public partial class App : Application
             bool hasSysCache = json["system"]?[0]?["cache_control"]?["type"]?.GetValue<string>() == "ephemeral";
             var toolsArr = json["tools"]?.AsArray();
             bool hasToolCache = toolsArr is not null
-                             && toolsArr.Count == 11
+                             && toolsArr.Count == 15
                              && toolsArr[^1]?["cache_control"]?["type"]?.GetValue<string>() == "ephemeral";
             promptCacheVerified = hasSysCache && hasToolCache;
+            contextMgmtVerified = json["context_management"]?["edits"]?[0]?["type"]?.GetValue<string>() == "clear_tool_uses_20250919";
 
-            if (json["messages"] is JsonArray msgs)
+            if (capturedRequests >= 2 && json["messages"] is JsonArray msgs)
             {
                 foreach (var m in msgs)
                 {
                     if (m?["role"]?.GetValue<string>() == "assistant" && m["content"] is JsonArray arr)
                     {
-                        if (arr.Any(b => b?["type"]?.GetValue<string>() is "thinking" or "redacted_thinking"))
+                        if (arr.Any(b => b?["type"]?.GetValue<string>() == "thinking"))
                         {
-                            noThinkingBlocksLeakedInHistory = false;
+                            thinkingPreservedInHistory = true;
                         }
                     }
                 }
@@ -197,7 +204,7 @@ public partial class App : Application
                   "content": [
                     { "type": "thinking", "thinking": "", "signature": "sig_bound_to_prefix_{{capturedRequests}}" },
                     { "type": "text", "text": "Step {{capturedRequests}} preview." },
-                    { "type": "tool_use", "id": "toolu_test_{{capturedRequests}}", "name": "click", "input": { "x": 640, "y": 360, "label": "Target {{capturedRequests}}" } }
+                    { "type": "tool_use", "id": "toolu_test_{{capturedRequests}}", "name": "click", "input": { "x": {{midModelX}}, "y": {{midModelY}}, "label": "Target {{capturedRequests}}" } }
                   ],
                   "usage": {
                     "input_tokens": 900,
@@ -242,7 +249,8 @@ public partial class App : Application
         await testController.RunAsync("Preview 4 steps", dryRun: true, IntPtr.Zero, CancellationToken.None);
         bool dryRunLoopOk = capturedRequests == 4
                          && promptCacheVerified
-                         && noThinkingBlocksLeakedInHistory
+                         && contextMgmtVerified
+                         && thinkingPreservedInHistory
                          && testController.SessionUsage.CacheReadInputTokens == 4200
                          && testController.SessionUsage.EstimatedCostUsd > 0;
 
@@ -265,8 +273,8 @@ public partial class App : Application
             $"KillSwitchHookInstalled={hookOk}",
             $"MainWindowExcludedFromCapture={excludeCaptureOk}",
             $"WindowControlsReachable={windowControlsOk} (launch={launchWidth:F0}x{launchHeight:F0}:{buttonsReachableAtLaunch}, minWidth={mainWindow.MinWidth:F0}:{buttonsReachableAtMinWidth})",
-            $"JpegCapture1280x720Valid={jpegValid} ({frame1.JpegBytes.Length} bytes, consecutiveDiff={frame2.DiffFromPrevious:P3})",
-            $"CoordinateMappingOk={coordRoundTripOk} ((640,360)->({mappedPhysX},{mappedPhysY}) on {bounds.Width}x{bounds.Height})",
+            $"JpegCapture{frame1.ScaleMap.TargetWidth}x{frame1.ScaleMap.TargetHeight}Valid={jpegValid} ({frame1.JpegBytes.Length} bytes, consecutiveDiff={frame2.DiffFromPrevious:P3})",
+            $"CoordinateMappingOk={coordRoundTripOk} (({midModelX},{midModelY})->({mappedPhysX},{mappedPhysY}) on {bounds.Width}x{bounds.Height})",
             $"UiAutomationExtractOk={uiaCapOk} (window='{uiContext.WindowTitle}', proc='{uiContext.ProcessName}', elements={uiContext.Elements.Count})",
             $"SendInputStructSizeOk={inputStructSizeOk} ({InputService.NativeInputStructByteSize} bytes)",
             $"DryRunAgentLoopAndPromptCacheOk={dryRunLoopOk} (turns={capturedRequests}, cachedRead={testController.SessionUsage.CacheReadInputTokens}, cost=${testController.SessionUsage.EstimatedCostUsd:F5})"
