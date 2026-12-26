@@ -100,13 +100,15 @@ public sealed class AgentController : IAgentController
     public TokenUsageSnapshot SessionUsage => _sessionUsage;
 
     public event Action<string>? LogMessage;
+    public event Action<string>? ActivityMessage;
     public event Action<AgentRunState, TokenUsageSnapshot, bool>? StateChanged;
 
     public Task RunAsync(
         string instruction,
         bool dryRun,
         IntPtr preferredTargetWindow,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        SelectedScreenRegion? selectedRegion = null)
     {
         ClearResumableState();
         _activeZoom = null;
@@ -120,7 +122,8 @@ public sealed class AgentController : IAgentController
             startTurnOffset: 0,
             lastImageTurn: 0,
             initialScaleMap: null,
-            cancellationToken);
+            selectedRegion: selectedRegion,
+            cancellationToken: cancellationToken);
     }
 
     public Task ContinueAsync(CancellationToken cancellationToken)
@@ -151,7 +154,8 @@ public sealed class AgentController : IAgentController
             startTurnOffset: offset,
             lastImageTurn: lastImgTurn,
             initialScaleMap: scaleMap,
-            cancellationToken);
+            selectedRegion: null,
+            cancellationToken: cancellationToken);
     }
 
     private void ClearResumableState()
@@ -172,6 +176,7 @@ public sealed class AgentController : IAgentController
         int startTurnOffset,
         int lastImageTurn,
         ScreenScaleMap? initialScaleMap,
+        SelectedScreenRegion? selectedRegion,
         CancellationToken cancellationToken)
     {
         if (Interlocked.Exchange(ref _runningFlag, 1) == 1)
@@ -182,19 +187,21 @@ public sealed class AgentController : IAgentController
         try
         {
             // Tier-0 local exact-match fast-path (0 tokens, <50ms) for fresh runs
-            if (startTurnOffset == 0)
+            if (startTurnOffset == 0 && selectedRegion is null)
             {
                 var fastMatch = LocalFastPathService.TryMatch(instruction);
                 if (fastMatch is not null)
                 {
                     EmitState(AgentRunState.Typing, dryRun);
                     string summary = await _fastPath.ExecuteAsync(fastMatch, _inputService, dryRun, cancellationToken);
+                    _sessionUsage = _sessionUsage.AddFastPath();
                     Log(summary);
+                    EmitActivity(dryRun ? $"Preview: {fastMatch.Description}" : fastMatch.Description);
                     _overlay.ShowToast(
-                        dryRun ? "Fast Path (Dry Run)" : "Fast Path · 0 tokens",
+                        dryRun ? "Preview Only" : "Done",
                         fastMatch.Description,
                         dryRun ? OverlayAccent.DryRun : OverlayAccent.TypeOrKey,
-                        durationMs: 3000);
+                        durationMs: 2800);
                     EmitState(AgentRunState.Idle, dryRun);
                     return;
                 }
@@ -213,14 +220,25 @@ public sealed class AgentController : IAgentController
                 Log(dryRun
                     ? $"Starting DRY RUN (Overlay Only): \"{instruction}\""
                     : $"Starting task: \"{instruction}\"");
+                EmitActivity(selectedRegion is not null
+                    ? (dryRun ? "Previewing request for selected area..." : "Looking at your selected area...")
+                    : (dryRun ? "Previewing request..." : "Working on your request..."));
+            }
+            else
+            {
+                EmitActivity("Continuing...");
             }
 
             double runStartCost = _sessionUsage.EstimatedCostUsd;
             int totalTurnBudget = startTurnOffset + _settings.MaxTurns;
             int consecutiveTruncations = 0;
-            IntPtr activeTargetWindow = preferredTargetWindow;
+            IntPtr activeTargetWindow = selectedRegion is { AnchorWindowHandle: var ah } && ah != IntPtr.Zero
+                ? ah
+                : preferredTargetWindow;
             ScreenScaleMap activeScaleMap = initialScaleMap ?? _screenCapture.GetCurrentScaleMap();
             bool forceNextScreenshot = false;
+            SelectedScreenRegion? pendingSelectedRegion = selectedRegion;
+            IntPtr regionAnchorHwnd = selectedRegion?.AnchorWindowHandle ?? IntPtr.Zero;
 
             for (int turn = startTurnOffset + 1; turn <= totalTurnBudget; turn++)
             {
@@ -230,6 +248,7 @@ public sealed class AgentController : IAgentController
                 if (runCostSoFar >= _settings.MaxCostUsd)
                 {
                     Log($"Stopped: session run cost (${runCostSoFar:F4}) reached MaxCostUsd (${_settings.MaxCostUsd:F2}).");
+                    EmitActivity("Paused — reached safety budget for this request.");
                     EmitState(AgentRunState.Stopped, dryRun);
                     return;
                 }
@@ -301,15 +320,35 @@ public sealed class AgentController : IAgentController
                 var userContent = new JsonArray();
                 if (pendingToolResults.Count > 0)
                 {
+                    bool deferImageToSiblingBlocks = false;
                     for (int i = 0; i < pendingToolResults.Count; i++)
                     {
                         var tr = pendingToolResults[i];
                         if (i == pendingToolResults.Count - 1)
                         {
-                            AttachObservationToToolResult(tr, statePrompt, includeImage ? frame.Base64Jpeg : null);
+                            // Anthropic Messages API forbids non-text blocks (e.g. image) inside a tool_result with is_error=true.
+                            bool isErrorResult = tr["is_error"]?.GetValue<bool>() == true;
+                            if (isErrorResult && includeImage)
+                            {
+                                deferImageToSiblingBlocks = true;
+                            }
+                            else
+                            {
+                                AttachObservationToToolResult(tr, statePrompt, includeImage ? frame.Base64Jpeg : null);
+                            }
                         }
 
                         userContent.Add(tr);
+                    }
+
+                    if (deferImageToSiblingBlocks)
+                    {
+                        userContent.Add(BuildImageBlock(frame.Base64Jpeg));
+                        userContent.Add(new JsonObject
+                        {
+                            ["type"] = "text",
+                            ["text"] = statePrompt
+                        });
                     }
 
                     pendingToolResults.Clear();
@@ -319,6 +358,41 @@ public sealed class AgentController : IAgentController
                     if (includeImage)
                     {
                         userContent.Add(BuildImageBlock(frame.Base64Jpeg));
+                    }
+
+                    if (pendingSelectedRegion is not null)
+                    {
+                        ScreenCaptureFrame? cropFrame = pendingSelectedRegion.CropFrame;
+                        if (cropFrame is null)
+                        {
+                            var (cropW, cropH) = ScreenCaptureService.ComputeOptimalModelDimensions(
+                                pendingSelectedRegion.PhysicalWidth,
+                                pendingSelectedRegion.PhysicalHeight);
+                            var cropScaleMap = new ScreenScaleMap(
+                                pendingSelectedRegion.PhysicalLeft,
+                                pendingSelectedRegion.PhysicalTop,
+                                pendingSelectedRegion.PhysicalWidth,
+                                pendingSelectedRegion.PhysicalHeight,
+                                cropW,
+                                cropH);
+                            cropFrame = await Task.Run(
+                                () => _screenCapture.CaptureRegion(cropScaleMap, updateBaseline: false, encodeJpeg: true),
+                                cancellationToken);
+                        }
+
+                        if (!string.IsNullOrEmpty(cropFrame.Base64Jpeg))
+                        {
+                            var (rx, ry, rw, rh) = frame.ScaleMap.PhysicalRectToModel(
+                                pendingSelectedRegion.PhysicalLeft,
+                                pendingSelectedRegion.PhysicalTop,
+                                pendingSelectedRegion.PhysicalWidth,
+                                pendingSelectedRegion.PhysicalHeight);
+
+                            userContent.Add(BuildImageBlock(cropFrame.Base64Jpeg));
+                            statePrompt += $"\n\nUser-selected focus area (crisp native crop attached above): full-screen coordinates x={rx}, y={ry}, width={rw}, height={rh} (right={rx + rw}, bottom={ry + rh}). Focus your answer and any pinned highlights on this selected area.";
+                        }
+
+                        pendingSelectedRegion = null;
                     }
 
                     userContent.Add(new JsonObject
@@ -339,6 +413,7 @@ public sealed class AgentController : IAgentController
                 NativeMethods.GetCursorPos(out var preInferenceCursor);
 
                 // 3. Call Anthropic Messages API (append-only + server-side context editing + configured effort)
+                var turnSw = Stopwatch.StartNew();
                 var response = await _claudeClient.SendTurnAsync(
                     apiKey,
                     _settings.Model,
@@ -347,8 +422,9 @@ public sealed class AgentController : IAgentController
                     activeScaleMap.TargetHeight,
                     _settings.Effort,
                     cancellationToken);
+                turnSw.Stop();
 
-                // 4. Update token & dollar cost telemetry
+                // 4. Update token, speed & dollar cost telemetry
                 double turnCost = _settings.EstimateCostUsd(
                     response.InputTokens,
                     response.OutputTokens,
@@ -360,7 +436,8 @@ public sealed class AgentController : IAgentController
                     response.OutputTokens,
                     response.CacheCreationInputTokens,
                     response.CacheReadInputTokens,
-                    turnCost);
+                    turnCost,
+                    Math.Max(1, turnSw.ElapsedMilliseconds));
 
                 EmitState(AgentRunState.Thinking, dryRun);
 
@@ -388,9 +465,10 @@ public sealed class AgentController : IAgentController
                     {
                         string reason = response.TextBlocks.Count > 0
                             ? string.Join(" ", response.TextBlocks)
-                            : "Model declined the request.";
+                            : "Unable to complete that request.";
                         Log($"Refused by model (stop_reason=refusal): {Truncate(reason, 220)}");
-                        _overlay.ShowToast("Declined by Model", Truncate(reason, 200), OverlayAccent.DryRun, durationMs: 5000);
+                        EmitActivity(Truncate(reason, 220));
+                        _overlay.ShowToast("Unable to proceed", Truncate(reason, 200), OverlayAccent.DryRun, durationMs: 5000);
                         EmitState(AgentRunState.Stopped, dryRun);
                         return;
                     }
@@ -418,11 +496,16 @@ public sealed class AgentController : IAgentController
                         }
 
                         Log("Stopped: model response repeatedly truncated at max_tokens before emitting an action.");
+                        EmitActivity("Stopped — could not finish the response. Please try a simpler request.");
                         EmitState(AgentRunState.Stopped, dryRun);
                         return;
                     }
 
+                    string finalNote = response.TextBlocks.Count > 0
+                        ? string.Join(" ", response.TextBlocks)
+                        : "Done.";
                     Log("Completed (no further tool actions requested).");
+                    EmitActivity(Truncate(finalNote, 240));
                     EmitState(AgentRunState.Idle, dryRun);
                     return;
                 }
@@ -437,7 +520,7 @@ public sealed class AgentController : IAgentController
                 {
                     cancellationToken.ThrowIfCancellationRequested();
 
-                    if (skipRemainingInTurn)
+                    if (skipRemainingInTurn && (taskDone || toolCall.Name != "screenshot"))
                     {
                         pendingToolResults.Add(new JsonObject
                         {
@@ -455,6 +538,7 @@ public sealed class AgentController : IAgentController
                         frame,
                         uiContext,
                         decisionRootHwnd,
+                        regionAnchorHwnd,
                         zOrderAtDecision,
                         preInferenceInputTick,
                         preInferenceCursor,
@@ -514,11 +598,13 @@ public sealed class AgentController : IAgentController
             _completedTurnsSoFar = totalTurnBudget;
 
             Log($"Reached turn limit ({totalTurnBudget}). Click Continue to resume for {_settings.MaxTurns} more turns.");
+            EmitActivity("Paused — click Continue to keep going.");
             EmitState(AgentRunState.Idle, dryRun);
         }
         finally
         {
             _overlay.HideActionHud();
+            _overlay.ClearSelectedRegionFrame();
             Interlocked.Exchange(ref _runningFlag, 0);
         }
     }
@@ -529,6 +615,7 @@ public sealed class AgentController : IAgentController
         ScreenCaptureFrame decisionFrame,
         ForegroundUiContext uiContext,
         IntPtr decisionRootHwnd,
+        IntPtr regionAnchorHwnd,
         IReadOnlyList<WindowZOrderEntry> zOrderAtDecision,
         uint preInferenceInputTick,
         NativeMethods.POINT preInferenceCursor,
@@ -649,6 +736,7 @@ public sealed class AgentController : IAgentController
 
                     _inputService.ReleaseCommonModifiers();
                     Log($"{modPrefix}{button}-click element #{elementId} \"{resolved.ElementLabel}\" at live physical ({postPreview.PhysicalClickX}, {postPreview.PhysicalClickY})");
+                    EmitActivity($"Clicking \"{Truncate(resolved.ElementLabel, 40)}\"");
                     if (glideMs > 0)
                     {
                         var (curX, curY) = InputService.GetCurrentCursorPhysicalPosition();
@@ -780,7 +868,13 @@ public sealed class AgentController : IAgentController
 
                     // 4. Type in chunks while verifying foreground window stays stable
                     IntPtr expectedRoot = NativeMethods.GetRootWindow(postPreview.TargetWindowHwnd);
-                    Log($"Typing \"{Truncate(text, 42)}\" into verified #{elementId} \"{resolved.ElementLabel}\" (mode={mode}, commit={commit})");
+                    bool sensitiveField = UserFacingFormatter.IsSensitiveInputLabel(resolved.ElementLabel);
+                    Log(sensitiveField
+                        ? $"Typing [masked] into verified #{elementId} \"{resolved.ElementLabel}\" (mode={mode}, commit={commit})"
+                        : $"Typing \"{Truncate(text, 42)}\" into verified #{elementId} \"{resolved.ElementLabel}\" (mode={mode}, commit={commit})");
+                    EmitActivity(sensitiveField
+                        ? "Entering protected text..."
+                        : $"Typing into \"{Truncate(resolved.ElementLabel, 36)}\"");
                     var (typedChars, abortedMidType) = await _inputService.TypeTextChunkedAsync(
                         text,
                         ct,
@@ -847,7 +941,14 @@ public sealed class AgentController : IAgentController
                     string commit = ResolveCommitKey(input);
 
                     EmitState(AgentRunState.Typing, dryRun);
-                    _overlay.ShowActionHud($"Typing \"{Truncate(text, 34)}\"", dryRun ? OverlayAccent.DryRun : OverlayAccent.TypeOrKey);
+                    bool likelySensitive = UserFacingFormatter.IsSensitiveInputLabel(expectedFocus);
+                    _overlay.ShowActionHud(
+                        likelySensitive
+                            ? "Entering protected text..."
+                            : !string.IsNullOrWhiteSpace(expectedFocus)
+                                ? $"Typing into {Truncate(expectedFocus, 32)}"
+                                : "Typing...",
+                        dryRun ? OverlayAccent.DryRun : OverlayAccent.TypeOrKey);
 
                     if (dryRun)
                     {
@@ -913,8 +1014,18 @@ public sealed class AgentController : IAgentController
                     }
 
                     IntPtr startFg = NativeMethods.GetRootWindow(NativeMethods.GetForegroundWindow());
+                    bool focusIsSensitive = likelySensitive
+                        || UserFacingFormatter.IsSensitiveInputLabel(liveFocus?.Name)
+                        || UserFacingFormatter.IsSensitiveInputLabel(liveFocus?.Role);
                     string focusLogLabel = liveFocus is not null ? $"verified {liveFocus.FormatShort()}" : "console window";
-                    Log($"Typing \"{Truncate(text, 45)}\" into {focusLogLabel} (commit={commit})");
+                    Log(focusIsSensitive
+                        ? $"Typing [masked] into {focusLogLabel} (commit={commit})"
+                        : $"Typing \"{Truncate(text, 45)}\" into {focusLogLabel} (commit={commit})");
+                    EmitActivity(focusIsSensitive
+                        ? "Entering protected text..."
+                        : !string.IsNullOrWhiteSpace(liveFocus?.Name)
+                            ? $"Typing into \"{Truncate(liveFocus.Name, 36)}\""
+                            : "Typing...");
 
                     var (typedChars, abortedMidType) = await _inputService.TypeTextChunkedAsync(
                         text,
@@ -964,13 +1075,13 @@ public sealed class AgentController : IAgentController
                     _activeZoom = new ActiveZoomRegion(turn, crop.ModelLeft, crop.ModelTop, crop.ModelRight, crop.ModelBottom, decisionFrame);
 
                     EmitState(AgentRunState.Annotating, dryRun);
-                    _overlay.ShowActionHud($"1:1 Zoom ({mx}, {my})", OverlayAccent.Annotation);
+                    _overlay.ShowActionHud("Inspecting closely...", OverlayAccent.Annotation);
                     _overlay.ShowBoundingBox(
                         crop.PhysicalLeft,
                         crop.PhysicalTop,
                         crop.PhysicalWidth,
                         crop.PhysicalHeight,
-                        $"1:1 Zoom [{crop.ModelLeft}..{crop.ModelRight}, {crop.ModelTop}..{crop.ModelBottom}]",
+                        "Inspecting area",
                         OverlayAccent.Annotation,
                         durationMs: 1100);
 
@@ -1005,8 +1116,8 @@ public sealed class AgentController : IAgentController
                     if (dryRun)
                     {
                         EmitState(AgentRunState.Clicking, dryRun: true);
-                        _overlay.ShowActionHud($"[DRY] {modPrefix}{button}-click: {label}", OverlayAccent.DryRun);
-                        _overlay.ShowTargetHighlight(px, py, $"[DRY] {modPrefix}{label}", OverlayAccent.DryRun, durationMs: 1300);
+                        _overlay.ShowActionHud($"Preview: {label}", OverlayAccent.DryRun);
+                        _overlay.ShowTargetHighlight(px, py, $"Preview: {label}", OverlayAccent.DryRun, durationMs: 1300);
                         await Task.Delay(previewMs, ct);
                         Log($"[DRY RUN] Would {modPrefix}{button}-click \"{label}\" at model ({mx}, {my}) -> physical ({px}, {py})");
                         await Task.Delay(220, ct);
@@ -1054,13 +1165,13 @@ public sealed class AgentController : IAgentController
                             _activeZoom = new ActiveZoomRegion(turn, crop.ModelLeft, crop.ModelTop, crop.ModelRight, crop.ModelBottom, decisionFrame);
 
                             EmitState(AgentRunState.Annotating, dryRun: false);
-                            _overlay.ShowActionHud($"Smart Zoom: {Truncate(label, 30)}", OverlayAccent.Annotation);
+                            _overlay.ShowActionHud($"Checking target: {Truncate(label, 30)}", OverlayAccent.Annotation);
                             _overlay.ShowBoundingBox(
                                 crop.PhysicalLeft,
                                 crop.PhysicalTop,
                                 crop.PhysicalWidth,
                                 crop.PhysicalHeight,
-                                $"Smart Zoom: {Truncate(label, 24)}",
+                                $"Checking: {Truncate(label, 24)}",
                                 OverlayAccent.Annotation,
                                 durationMs: 1100);
 
@@ -1133,6 +1244,7 @@ public sealed class AgentController : IAgentController
                     _motionAbortTracker = default;
                     _inputService.ReleaseCommonModifiers();
                     Log($"{modPrefix}{button}-click \"{label}\" at ({mx}, {my}) -> physical ({px}, {py})");
+                    EmitActivity($"Clicking \"{Truncate(label, 40)}\"");
                     if (glideMs > 0)
                     {
                         var (curX, curY) = InputService.GetCurrentCursorPhysicalPosition();
@@ -1275,42 +1387,110 @@ public sealed class AgentController : IAgentController
                     int my = GetRequiredInt(input, "y");
                     int? mw = GetOptionalInt(input, "width");
                     int? mh = GetOptionalInt(input, "height");
+                    int? fromMx = GetOptionalInt(input, "from_x");
+                    int? fromMy = GetOptionalInt(input, "from_y");
+                    string? rawStyle = GetOptionalString(input, "style");
+                    string? rawColor = GetOptionalString(input, "color");
                     string label = GetOptionalString(input, "label") ?? "Highlight";
+                    string? body = GetOptionalString(input, "body");
+                    bool persist = GetOptionalBool(input, "persist") ?? false;
+                    bool anchorToWindow = GetOptionalBool(input, "anchor_to_window") ?? true;
                     int durationMs = Math.Clamp(GetOptionalInt(input, "duration_ms") ?? 1800, 400, 8000);
 
+                    bool hasSize = mw.HasValue && mh.HasValue && mw.Value > 4 && mh.Value > 4;
+                    AnnotationStyle style = ParseAnnotationStyle(rawStyle, hasSize, !string.IsNullOrWhiteSpace(body));
+                    OverlayAccent accent = ParseAnnotationAccent(rawColor);
+
                     var (px, py) = scaleMap.ModelToPhysical(mx, my);
+                    int pw = 0;
+                    int ph = 0;
+                    if (hasSize)
+                    {
+                        (pw, ph) = scaleMap.ModelSizeToPhysical(mw!.Value, mh!.Value);
+                    }
+                    else if (style is AnnotationStyle.Highlight or AnnotationStyle.Box or AnnotationStyle.Spotlight)
+                    {
+                        (pw, ph) = scaleMap.ModelSizeToPhysical(160, 48);
+                    }
+
+                    int? fromPx = null;
+                    int? fromPy = null;
+                    if (fromMx.HasValue && fromMy.HasValue)
+                    {
+                        (fromPx, fromPy) = scaleMap.ModelToPhysical(fromMx.Value, fromMy.Value);
+                    }
+
+                    IntPtr anchorHwnd = IntPtr.Zero;
+                    if (persist && anchorToWindow)
+                    {
+                        int centerPx = px + Math.Max(0, pw) / 2;
+                        int centerPy = py + Math.Max(0, ph) / 2;
+                        anchorHwnd = ResolveAnnotationAnchorWindow(centerPx, centerPy, regionAnchorHwnd, decisionRootHwnd);
+                    }
+                    var spec = new AnnotationSpec(
+                        Id: Guid.NewGuid().ToString("N"),
+                        Style: style,
+                        PhysicalX: px,
+                        PhysicalY: py,
+                        PhysicalWidth: pw,
+                        PhysicalHeight: ph,
+                        FromPhysicalX: fromPx,
+                        FromPhysicalY: fromPy,
+                        Label: label,
+                        Body: body,
+                        Accent: accent,
+                        Persist: persist,
+                        DurationMs: durationMs,
+                        AnchorWindowHandle: anchorHwnd);
+
                     EmitState(AgentRunState.Annotating, dryRun);
+                    _overlay.ShowAnnotation(spec);
 
-                    if (mw.HasValue && mh.HasValue && mw.Value > 4 && mh.Value > 4)
+                    Log(persist
+                        ? $"Pinned {style} annotation \"{label}\" at ({mx}, {my}, {mw ?? 0}×{mh ?? 0})"
+                        : $"Annotated {style} \"{label}\" at ({mx}, {my})");
+                    EmitActivity(persist
+                        ? $"Pinned highlight: \"{Truncate(label, 44)}\""
+                        : $"Highlighted \"{Truncate(label, 44)}\"");
+
+                    if (!persist)
                     {
-                        var (pw, ph) = scaleMap.ModelSizeToPhysical(mw.Value, mh.Value);
-                        _overlay.ShowBoundingBox(px, py, pw, ph, label, OverlayAccent.Annotation, durationMs);
-                        Log($"Annotated box \"{label}\" at ({mx}, {my}, {mw}×{mh})");
-                    }
-                    else
-                    {
-                        _overlay.ShowTargetHighlight(px, py, label, OverlayAccent.Annotation, durationMs);
-                        Log($"Annotated target \"{label}\" at ({mx}, {my})");
+                        await Task.Delay(Math.Min(durationMs, 450), ct);
                     }
 
-                    await Task.Delay(Math.Min(durationMs, 450), ct);
-                    return TextOutcome($"Drew overlay annotation '{label}' at ({mx}, {my}) for {durationMs}ms.", isError: false, isDone: false, mutated: false);
+                    string persistNote = persist
+                        ? " (pinned on screen until cleared)"
+                        : $" for {durationMs}ms";
+                    return TextOutcome($"Drew {style.ToString().ToLowerInvariant()} annotation '{label}' at ({mx}, {my}){persistNote}.", isError: false, isDone: false, mutated: false);
+                }
+
+                case "clear_annotations":
+                {
+                    _overlay.ClearPersistentAnnotations();
+                    Log("Cleared all pinned overlay annotations.");
+                    EmitActivity("Cleared pinned highlights.");
+                    return TextOutcome("Cleared all pinned annotations from the screen.", isError: false, isDone: false, mutated: false);
                 }
 
                 case "focus_window":
                 {
                     string query = GetOptionalString(input, "query") ?? string.Empty;
                     EmitState(AgentRunState.Clicking, dryRun);
-                    _overlay.ShowActionHud($"Focusing \"{query}\"...", OverlayAccent.Click);
+                    _overlay.ShowActionHud($"Switching to {Truncate(query, 32)}...", OverlayAccent.Click);
 
                     if (dryRun)
                     {
                         Log($"[DRY RUN] Would focus window matching \"{query}\"");
+                        EmitActivity($"Preview: switch to {Truncate(query, 32)}");
                         return TextOutcome($"Dry Run (Overlay Only) active: skipped focusing window '{query}'.", isError: false, isDone: false, mutated: false);
                     }
 
                     var focusRes = await _windowFocus.FocusWindowAsync(query, ct);
                     Log($"focus_window(\"{query}\"): {focusRes.Message}");
+                    if (focusRes.Success)
+                    {
+                        EmitActivity($"Switched to {Truncate(query, 36)}.");
+                    }
                     _activeZoom = null;
                     return TextOutcome(
                         focusRes.Message,
@@ -1332,11 +1512,12 @@ public sealed class AgentController : IAgentController
                 case "query_powershell":
                 {
                     string command = GetOptionalString(input, "command") ?? string.Empty;
-                    string reason = GetOptionalString(input, "reason") ?? "Read-only PowerShell query";
+                    string reason = GetOptionalString(input, "reason") ?? "Inspecting files";
                     int timeoutSec = Math.Clamp(GetOptionalInt(input, "timeout_seconds") ?? 15, 5, 45);
 
                     EmitState(AgentRunState.RunningCommand, dryRun);
-                    _overlay.ShowActionHud($"Query: {reason}", OverlayAccent.Annotation);
+                    _overlay.ShowActionHud(Truncate(reason, 48), OverlayAccent.Annotation);
+                    EmitActivity($"{Truncate(reason, 60)}...");
                     Log($"PowerShell query ({reason}): {Truncate(command.Replace('\r', ' ').Replace('\n', ' '), 120)}");
 
                     var exec = await PowerShellSafety.ExecuteValidatedQueryAsync(
@@ -1378,6 +1559,10 @@ public sealed class AgentController : IAgentController
                     Log($"Recycling {paths.Count} item(s) ({reason})...");
                     var res = await Task.Run(() => PowerShellSafety.RecyclePaths(paths), ct);
                     Log($"Recycled {res.Recycled.Count}, rejected {res.Rejected.Count}, failed {res.Failed.Count}.");
+                    if (res.Recycled.Count > 0)
+                    {
+                        EmitActivity($"Moved {res.Recycled.Count} {(res.Recycled.Count == 1 ? "item" : "items")} to the Recycle Bin.");
+                    }
 
                     var lines = new List<string>
                     {
@@ -1429,9 +1614,10 @@ public sealed class AgentController : IAgentController
                     }
 
                     Log($"Awaiting user approval for mutating PowerShell ({reason})...");
+                    EmitActivity($"Waiting for your approval: {Truncate(reason, 56)}");
                     var decision = await _approvalService.RequestApprovalAsync(
                         new ApprovalRequest(
-                            Title: "Approve PowerShell Mutation",
+                            Title: "Review command before running",
                             RawCommand: command,
                             Reason: reason,
                             TargetPaths: targetPaths,
@@ -1442,10 +1628,12 @@ public sealed class AgentController : IAgentController
                     if (!decision.Approved)
                     {
                         Log($"Mutating PowerShell DENIED ({decision.Source}).");
+                        EmitActivity("Action cancelled.");
                         return TextOutcome($"User denied the mutating PowerShell command ({decision.Source}). Do not retry without changing approach or asking.", isError: true, isDone: false, mutated: false);
                     }
 
-                    _overlay.ShowActionHud($"Running script: {reason}", OverlayAccent.Annotation);
+                    _overlay.ShowActionHud(Truncate(reason, 48), OverlayAccent.Annotation);
+                    EmitActivity($"Running approved action: {Truncate(reason, 56)}");
                     Log($"Mutating PowerShell APPROVED ({decision.Source}). Executing...");
                     var exec = await PowerShellSafety.ExecuteApprovedMutateAsync(
                         command,
@@ -1475,9 +1663,10 @@ public sealed class AgentController : IAgentController
                 {
                     string summary = GetOptionalString(input, "summary") ?? "Task complete.";
                     Log($"Done: {summary}");
+                    EmitActivity(summary);
                     _overlay.HideActionHud();
                     _overlay.ShowToast(
-                        dryRun ? "Dry Run Complete" : "Done",
+                        dryRun ? "Preview Complete" : "Done",
                         summary,
                         dryRun ? OverlayAccent.DryRun : OverlayAccent.TypeOrKey,
                         durationMs: 5000);
@@ -1530,27 +1719,58 @@ public sealed class AgentController : IAgentController
             return (false, $"Send guard blocked '{keyCombo}' in {matchedContext} because interactive approval is unavailable.");
         }
 
-        _overlay.ShowActionHud($"Approve send in {Truncate(matchedContext, 40)}?", OverlayAccent.DryRun);
+        _overlay.ShowActionHud($"Confirm send in {Truncate(matchedContext, 36)}", OverlayAccent.DryRun);
+        EmitActivity($"Waiting for your confirmation to send in {Truncate(matchedContext, 40)}...");
         Log($"Send guard triggered for '{keyCombo}' in {matchedContext}; awaiting user approval...");
 
         var decision = await _approvalService.RequestApprovalAsync(
             new ApprovalRequest(
-                Title: "Approve Message / Email Send",
-                RawCommand: $"{actionDescription}\nTarget app: {matchedContext}",
-                Reason: $"Sending via '{keyCombo}' inside a mail or chat application.",
+                Title: "Confirm before sending",
+                RawCommand: $"{actionDescription}\nApp: {matchedContext}",
+                Reason: $"This will send a message or email in {matchedContext}.",
                 TargetPaths: [matchedContext],
                 IsReversible: false,
-                TimeoutSeconds: _settings.ApprovalTimeoutSeconds),
+                TimeoutSeconds: _settings.SendGuardTimeoutSeconds),
             ct);
 
         if (!decision.Approved)
         {
             Log($"Send guard DENIED '{keyCombo}' in {matchedContext} ({decision.Source}).");
+            EmitActivity("Send cancelled — left as a draft.");
             return (false, $"User denied '{keyCombo}' to send inside {matchedContext} ({decision.Source}). Leave it as a draft or ask the user.");
         }
 
         Log($"Send guard APPROVED '{keyCombo}' in {matchedContext} ({decision.Source}).");
         return (true, string.Empty);
+    }
+
+    private static IntPtr ResolveAnnotationAnchorWindow(
+        int physicalCenterX,
+        int physicalCenterY,
+        IntPtr regionAnchorHwnd,
+        IntPtr decisionRootHwnd)
+    {
+        uint selfPid = (uint)Environment.ProcessId;
+        IntPtr hit = NativeMethods.WindowFromPoint(new NativeMethods.POINT { X = physicalCenterX, Y = physicalCenterY });
+        if (hit != IntPtr.Zero)
+        {
+            IntPtr root = NativeMethods.GetRootWindow(hit);
+            if (root != IntPtr.Zero && NativeMethods.IsWindowVisible(root) && !NativeMethods.IsIconic(root))
+            {
+                NativeMethods.GetWindowThreadProcessId(root, out uint pid);
+                if (pid != 0 && pid != selfPid)
+                {
+                    return root;
+                }
+            }
+        }
+
+        if (regionAnchorHwnd != IntPtr.Zero && NativeMethods.IsWindow(regionAnchorHwnd) && !NativeMethods.IsIconic(regionAnchorHwnd))
+        {
+            return regionAnchorHwnd;
+        }
+
+        return decisionRootHwnd;
     }
 
     private static (string ProcessName, string WindowTitle) QueryLiveForegroundProcessAndTitle()
@@ -1902,6 +2122,49 @@ public sealed class AgentController : IAgentController
         $"Dry Run (Overlay Only) active: drew target highlight for {toolName} at ({mx}, {my}) on the transparent overlay without injecting OS input, so the screen state did not change. Call done if your visual preview is complete, or preview the next target.";
 
     private void Log(string message) => LogMessage?.Invoke(message);
+
+    private void EmitActivity(string message)
+    {
+        if (!string.IsNullOrWhiteSpace(message))
+        {
+            ActivityMessage?.Invoke(message);
+        }
+    }
+
+    public static AnnotationStyle ParseAnnotationStyle(string? rawStyle, bool hasSize, bool hasBody)
+    {
+        if (!string.IsNullOrWhiteSpace(rawStyle))
+        {
+            return rawStyle.Trim().ToLowerInvariant() switch
+            {
+                "highlight" => AnnotationStyle.Highlight,
+                "box" => AnnotationStyle.Box,
+                "arrow" => AnnotationStyle.Arrow,
+                "callout" => AnnotationStyle.Callout,
+                "spotlight" => AnnotationStyle.Spotlight,
+                "target" => AnnotationStyle.Target,
+                _ => hasBody ? AnnotationStyle.Callout : hasSize ? AnnotationStyle.Box : AnnotationStyle.Target
+            };
+        }
+
+        if (hasBody)
+        {
+            return AnnotationStyle.Callout;
+        }
+
+        return hasSize ? AnnotationStyle.Box : AnnotationStyle.Target;
+    }
+
+    public static OverlayAccent ParseAnnotationAccent(string? rawColor) =>
+        (rawColor ?? string.Empty).Trim().ToLowerInvariant() switch
+        {
+            "amber" or "yellow" => OverlayAccent.DoubleClick,
+            "emerald" or "green" => OverlayAccent.TypeOrKey,
+            "violet" or "purple" => OverlayAccent.RightClick,
+            "orange" or "rose" or "red" => OverlayAccent.DryRun,
+            "blue" or "sky" => OverlayAccent.Click,
+            _ => OverlayAccent.Annotation
+        };
 
     private void EmitState(AgentRunState state, bool dryRun) =>
         StateChanged?.Invoke(state, _sessionUsage, dryRun);

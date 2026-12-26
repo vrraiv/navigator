@@ -16,28 +16,35 @@ public sealed class TrayIconService : IDisposable
 {
     private const uint TrayIconId = 1;
     private const int ToggleHotKeyId = 0x51D1;
+    private const int RegionHotKeyId = 0x51D2;
     private const uint CallbackMessage = NativeMethods.WM_APP + 0x42;
 
     private const nuint MenuToggleWindowId = 1001;
-    private const nuint MenuToggleDryRunId = 1002;
-    private const nuint MenuExitId = 1003;
+    private const nuint MenuSelectAreaId = 1002;
+    private const nuint MenuToggleDryRunId = 1003;
+    private const nuint MenuClearPinsId = 1004;
+    private const nuint MenuExitId = 1005;
 
     private HwndSource? _hwndSource;
     private IntPtr _hwnd;
     private IntPtr _iconHandle;
     private uint _taskbarCreatedMsg;
-    private string _lastTooltip = "Navigator Desktop Agent";
+    private string _lastTooltip = "Navigator";
     private bool _ownsIconHandle;
     private bool _installed;
     private bool _hotKeyRegistered;
+    private bool _regionHotKeyRegistered;
     private bool _disposed;
 
     public event Action? ToggleWindowRequested;
+    public event Action? RegionSelectRequested;
     public event Action? ToggleDryRunRequested;
+    public event Action? ClearPinsRequested;
     public event Action? ExitRequested;
 
     public Func<bool>? IsWindowVisibleProvider { get; set; }
     public Func<bool>? IsDryRunEnabledProvider { get; set; }
+    public Func<int>? PinnedCountProvider { get; set; }
 
     public void Attach(IntPtr hwnd, string tooltip = "Navigator Desktop Agent")
     {
@@ -86,6 +93,32 @@ public sealed class TrayIconService : IDisposable
         return _hotKeyRegistered;
     }
 
+    public bool RegisterRegionSelectHotkey(string? hotkeySpec)
+    {
+        if (_disposed || _hwnd == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        if (_regionHotKeyRegistered)
+        {
+            NativeMethods.UnregisterHotKey(_hwnd, RegionHotKeyId);
+            _regionHotKeyRegistered = false;
+        }
+
+        if (!TryParseHotKey(hotkeySpec, out uint modifiers, out uint vk))
+        {
+            return false;
+        }
+
+        _regionHotKeyRegistered = NativeMethods.RegisterHotKey(
+            _hwnd,
+            RegionHotKeyId,
+            modifiers | NativeMethods.MOD_NOREPEAT,
+            vk);
+        return _regionHotKeyRegistered;
+    }
+
     public void UpdateTooltip(string tooltip)
     {
         if (!_installed || _disposed || _hwnd == IntPtr.Zero)
@@ -124,11 +157,22 @@ public sealed class TrayIconService : IDisposable
 
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
-        if (msg == NativeMethods.WM_HOTKEY && wParam.ToInt32() == ToggleHotKeyId)
+        if (msg == NativeMethods.WM_HOTKEY)
         {
-            ToggleWindowRequested?.Invoke();
-            handled = true;
-            return IntPtr.Zero;
+            int id = wParam.ToInt32();
+            if (id == ToggleHotKeyId)
+            {
+                ToggleWindowRequested?.Invoke();
+                handled = true;
+                return IntPtr.Zero;
+            }
+
+            if (id == RegionHotKeyId)
+            {
+                RegionSelectRequested?.Invoke();
+                handled = true;
+                return IntPtr.Zero;
+            }
         }
 
         if (_taskbarCreatedMsg != 0 && (uint)msg == _taskbarCreatedMsg)
@@ -168,14 +212,22 @@ public sealed class TrayIconService : IDisposable
         {
             bool visible = IsWindowVisibleProvider?.Invoke() ?? true;
             bool dryRun = IsDryRunEnabledProvider?.Invoke() ?? false;
+            int pinCount = PinnedCountProvider?.Invoke() ?? 0;
 
             NativeMethods.AppendMenu(menu, NativeMethods.MF_STRING, MenuToggleWindowId,
-                visible ? "Hide Navigator (Ambient)" : "Show Navigator");
+                visible ? "Hide Navigator" : "Show Navigator");
+            NativeMethods.AppendMenu(menu, NativeMethods.MF_STRING, MenuSelectAreaId,
+                "Select Screen Area");
+            if (pinCount > 0)
+            {
+                NativeMethods.AppendMenu(menu, NativeMethods.MF_STRING, MenuClearPinsId,
+                    $"Clear Pinned Highlights ({pinCount})");
+            }
             NativeMethods.AppendMenu(
                 menu,
                 NativeMethods.MF_STRING | (dryRun ? NativeMethods.MF_CHECKED : 0),
                 MenuToggleDryRunId,
-                "Dry Run (Overlay Only)");
+                "Preview Only");
             NativeMethods.AppendMenu(menu, NativeMethods.MF_SEPARATOR, 0, null);
             NativeMethods.AppendMenu(menu, NativeMethods.MF_STRING, MenuExitId, "Exit Navigator");
 
@@ -196,6 +248,14 @@ public sealed class TrayIconService : IDisposable
             if (selected == (uint)MenuToggleWindowId)
             {
                 ToggleWindowRequested?.Invoke();
+            }
+            else if (selected == (uint)MenuSelectAreaId)
+            {
+                RegionSelectRequested?.Invoke();
+            }
+            else if (selected == (uint)MenuClearPinsId)
+            {
+                ClearPinsRequested?.Invoke();
             }
             else if (selected == (uint)MenuToggleDryRunId)
             {
@@ -303,6 +363,12 @@ public sealed class TrayIconService : IDisposable
         {
             NativeMethods.UnregisterHotKey(_hwnd, ToggleHotKeyId);
             _hotKeyRegistered = false;
+        }
+
+        if (_regionHotKeyRegistered && _hwnd != IntPtr.Zero)
+        {
+            NativeMethods.UnregisterHotKey(_hwnd, RegionHotKeyId);
+            _regionHotKeyRegistered = false;
         }
 
         _hwndSource?.RemoveHook(WndProc);

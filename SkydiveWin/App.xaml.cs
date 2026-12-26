@@ -29,7 +29,7 @@ public partial class App : Application
         _claudeClient = new ClaudeAgentClient();
         _voiceService = new VoiceService(settings.WhisperModel);
 
-        var mainWindow = new MainWindow(settings, agentController: null, voiceService: _voiceService);
+        var mainWindow = new MainWindow(settings, agentController: null, voiceService: _voiceService, screenCapture: screenCapture);
         var approvalService = new OverlayApprovalService(mainWindow.KillSwitch);
         var agentController = new AgentController(
             settings,
@@ -225,7 +225,7 @@ public partial class App : Application
             var toolsArr = ClaudeAgentClient.BuildCachedToolsArray(sm.TargetWidth, sm.TargetHeight);
             var sysArr = ClaudeAgentClient.BuildCachedSystemBlocks(sm.TargetWidth, sm.TargetHeight);
             promptCacheVerified = sysArr[0]?["cache_control"]?["type"]?.GetValue<string>() == "ephemeral"
-                               && toolsArr.Count == 16
+                               && toolsArr.Count == 17
                                && toolsArr[^1]?["cache_control"]?["type"]?.GetValue<string>() == "ephemeral";
             contextMgmtVerified = ClaudeAgentClient.BuildContextManagementConfig()["edits"]?[0]?["type"]?.GetValue<string>() == "clear_tool_uses_20250919";
             thinkingPreservedInHistory = true;
@@ -241,7 +241,7 @@ public partial class App : Application
                 bool hasSysCache = json["system"]?[0]?["cache_control"]?["type"]?.GetValue<string>() == "ephemeral";
                 var toolsArr = json["tools"]?.AsArray();
                 bool hasToolCache = toolsArr is not null
-                                 && toolsArr.Count == 16
+                                 && toolsArr.Count == 17
                                  && toolsArr[^1]?["cache_control"]?["type"]?.GetValue<string>() == "ephemeral";
                 promptCacheVerified = hasSysCache && hasToolCache;
                 contextMgmtVerified = json["context_management"]?["edits"]?[0]?["type"]?.GetValue<string>() == "clear_tool_uses_20250919";

@@ -1,0 +1,222 @@
+using SkydiveWin.Interop;
+
+namespace SkydiveWin.Services;
+
+/// <summary>
+/// Tracks top-level anchored windows via Win32 SetWinEventHook (WINEVENT_OUTOFCONTEXT)
+/// so persistent overlay annotations translate cleanly when the user moves an app window,
+/// hide when minimized, and auto-dismiss if the window closes.
+/// </summary>
+public sealed class WindowAnchorTracker : IDisposable
+{
+    private readonly record struct TrackedWindow(
+        IntPtr Hwnd,
+        NativeMethods.RECT InitialRect);
+
+    private readonly NativeMethods.WinEventDelegate _eventCallback;
+    private readonly Dictionary<IntPtr, TrackedWindow> _tracked = new();
+    private IntPtr _locationHook;
+    private IntPtr _minimizeHook;
+    private IntPtr _lifecycleHook;
+    private bool _disposed;
+
+    public event Action<IntPtr, int, int, bool>? WindowPositionChanged;
+    public event Action<IntPtr>? WindowClosed;
+
+    public WindowAnchorTracker()
+    {
+        // Keep rooted delegate reference for the lifetime of the WinEvent hooks.
+        _eventCallback = OnWinEvent;
+    }
+
+    public bool HasTrackedWindows => _tracked.Count > 0;
+
+    public bool TrackWindow(IntPtr hwnd, out int currentDeltaX, out int currentDeltaY)
+    {
+        currentDeltaX = 0;
+        currentDeltaY = 0;
+
+        if (_disposed || hwnd == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        IntPtr root = NativeMethods.GetRootWindow(hwnd);
+        if (root == IntPtr.Zero || !NativeMethods.IsWindow(root) || NativeMethods.IsIconic(root))
+        {
+            return false;
+        }
+
+        if (!NativeMethods.GetWindowRect(root, out var nowRect))
+        {
+            return false;
+        }
+
+        if (_tracked.TryGetValue(root, out var existing))
+        {
+            (currentDeltaX, currentDeltaY) = ComputeAnchorDelta(
+                existing.InitialRect.Left,
+                existing.InitialRect.Top,
+                nowRect.Left,
+                nowRect.Top);
+        }
+        else
+        {
+            _tracked[root] = new TrackedWindow(root, nowRect);
+        }
+
+        EnsureHooksInstalled();
+        return true;
+    }
+
+    public void Clear()
+    {
+        _tracked.Clear();
+        UninstallHooks();
+    }
+
+    public static (int DeltaX, int DeltaY) ComputeAnchorDelta(
+        int initialLeft,
+        int initialTop,
+        int currentLeft,
+        int currentTop) =>
+        (currentLeft - initialLeft, currentTop - initialTop);
+
+    /// <summary>
+    /// Computes an individual pinned item's translation relative to the window's position when that
+    /// item was pinned, so items added after an earlier window move never jump on subsequent nudges.
+    /// </summary>
+    public static (int ItemDeltaX, int ItemDeltaY) ComputeItemTranslation(
+        int currentWindowDeltaX,
+        int currentWindowDeltaY,
+        int itemBaselineDeltaX,
+        int itemBaselineDeltaY) =>
+        (currentWindowDeltaX - itemBaselineDeltaX, currentWindowDeltaY - itemBaselineDeltaY);
+
+    private void EnsureHooksInstalled()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        if (_locationHook == IntPtr.Zero)
+        {
+            _locationHook = NativeMethods.SetWinEventHook(
+                NativeMethods.EVENT_OBJECT_LOCATIONCHANGE,
+                NativeMethods.EVENT_OBJECT_LOCATIONCHANGE,
+                IntPtr.Zero,
+                _eventCallback,
+                0,
+                0,
+                NativeMethods.WINEVENT_OUTOFCONTEXT);
+        }
+
+        if (_minimizeHook == IntPtr.Zero)
+        {
+            _minimizeHook = NativeMethods.SetWinEventHook(
+                NativeMethods.EVENT_SYSTEM_MINIMIZESTART,
+                NativeMethods.EVENT_SYSTEM_MINIMIZEEND,
+                IntPtr.Zero,
+                _eventCallback,
+                0,
+                0,
+                NativeMethods.WINEVENT_OUTOFCONTEXT);
+        }
+
+        if (_lifecycleHook == IntPtr.Zero)
+        {
+            _lifecycleHook = NativeMethods.SetWinEventHook(
+                NativeMethods.EVENT_OBJECT_DESTROY,
+                NativeMethods.EVENT_OBJECT_HIDE,
+                IntPtr.Zero,
+                _eventCallback,
+                0,
+                0,
+                NativeMethods.WINEVENT_OUTOFCONTEXT);
+        }
+    }
+
+    private void UninstallHooks()
+    {
+        if (_locationHook != IntPtr.Zero)
+        {
+            NativeMethods.UnhookWinEvent(_locationHook);
+            _locationHook = IntPtr.Zero;
+        }
+
+        if (_minimizeHook != IntPtr.Zero)
+        {
+            NativeMethods.UnhookWinEvent(_minimizeHook);
+            _minimizeHook = IntPtr.Zero;
+        }
+
+        if (_lifecycleHook != IntPtr.Zero)
+        {
+            NativeMethods.UnhookWinEvent(_lifecycleHook);
+            _lifecycleHook = IntPtr.Zero;
+        }
+    }
+
+    private void OnWinEvent(
+        IntPtr hWinEventHook,
+        uint eventType,
+        IntPtr hwnd,
+        int idObject,
+        int idChild,
+        uint dwEventThread,
+        uint dwmsEventTime)
+    {
+        if (_disposed || hwnd == IntPtr.Zero || idObject != NativeMethods.OBJID_WINDOW || idChild != NativeMethods.CHILDID_SELF)
+        {
+            return;
+        }
+
+        if (!_tracked.TryGetValue(hwnd, out var tracked))
+        {
+            return;
+        }
+
+        if (eventType == NativeMethods.EVENT_OBJECT_DESTROY || !NativeMethods.IsWindow(hwnd))
+        {
+            _tracked.Remove(hwnd);
+            WindowClosed?.Invoke(hwnd);
+            if (_tracked.Count == 0)
+            {
+                UninstallHooks();
+            }
+            return;
+        }
+
+        if (eventType == NativeMethods.EVENT_OBJECT_HIDE || eventType == NativeMethods.EVENT_SYSTEM_MINIMIZESTART)
+        {
+            WindowPositionChanged?.Invoke(hwnd, 0, 0, true);
+            return;
+        }
+
+        bool isHidden = !NativeMethods.IsWindowVisible(hwnd) || NativeMethods.IsIconic(hwnd);
+        if (isHidden)
+        {
+            WindowPositionChanged?.Invoke(hwnd, 0, 0, true);
+            return;
+        }
+
+        if (NativeMethods.GetWindowRect(hwnd, out var nowRect))
+        {
+            var (dx, dy) = ComputeAnchorDelta(tracked.InitialRect.Left, tracked.InitialRect.Top, nowRect.Left, nowRect.Top);
+            WindowPositionChanged?.Invoke(hwnd, dx, dy, false);
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        _tracked.Clear();
+        UninstallHooks();
+    }
+}

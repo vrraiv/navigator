@@ -26,18 +26,18 @@ public partial class ApprovalWindow : Window
         InitializeComponent();
 
         TitleText.Text = string.IsNullOrWhiteSpace(request.Title)
-            ? "Approve Action"
+            ? "Review action before continuing"
             : request.Title;
         RawCommandBox.Text = request.RawCommand;
         int lineCount = string.IsNullOrEmpty(request.RawCommand)
             ? 0
             : request.RawCommand.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n').Length;
-        RawCommandHeaderText.Text = $"RAW COMMAND · {lineCount} {(lineCount == 1 ? "line" : "lines")}";
-        ReasonText.Text = $"Claimed reason: {request.Reason}";
+        RawCommandHeaderText.Text = $"ACTION TO RUN · {lineCount} {(lineCount == 1 ? "line" : "lines")}";
+        ReasonText.Text = request.Reason;
 
         if (request.TargetPaths is { Count: > 0 })
         {
-            PathsText.Text = "Claimed targets: " + string.Join(", ", request.TargetPaths.Take(6))
+            PathsText.Text = "Expected to affect: " + string.Join(", ", request.TargetPaths.Take(6))
                 + (request.TargetPaths.Count > 6 ? $" (+{request.TargetPaths.Count - 6} more)" : string.Empty);
             PathsText.Visibility = Visibility.Visible;
         }
@@ -48,18 +48,24 @@ public partial class ApprovalWindow : Window
 
         if (request.IsReversible)
         {
-            ReversibilityText.Text = "Claimed reversible: Yes";
+            ReversibilityText.Text = "Reported as reversible";
             ReversibilityBadge.Background = new SolidColorBrush(Color.FromRgb(0x06, 0x4E, 0x3B));
             ReversibilityBadge.BorderBrush = new SolidColorBrush(Color.FromRgb(0x34, 0xD3, 0x99));
             ReversibilityText.Foreground = new SolidColorBrush(Color.FromRgb(0xA7, 0xF3, 0xD0));
         }
         else
         {
-            ReversibilityText.Text = "Claimed reversible: No (may be irreversible)";
+            ReversibilityText.Text = "Reported as not reversible";
         }
 
-        _remainingSeconds = Math.Clamp(request.TimeoutSeconds, 5, 120);
-        CountdownText.Text = $"Denies in {_remainingSeconds}s";
+        _remainingSeconds = request.TimeoutSeconds <= 0
+            ? 0
+            : Math.Clamp(request.TimeoutSeconds, 10, 600);
+        CountdownText.Text = FormatCountdown(_remainingSeconds);
+        if (_remainingSeconds <= 0)
+        {
+            CountdownText.Foreground = new SolidColorBrush(Color.FromRgb(0x94, 0xA3, 0xB8));
+        }
 
         _countdownTimer = new DispatcherTimer
         {
@@ -93,7 +99,10 @@ public partial class ApprovalWindow : Window
         UpdateCommandOverflowState();
         PositionAboveOverlayPill();
         BringAboveOverlay();
-        _countdownTimer.Start();
+        if (_remainingSeconds > 0)
+        {
+            _countdownTimer.Start();
+        }
     }
 
     private void RawCommandBox_ScrollChanged(object sender, ScrollChangedEventArgs e)
@@ -184,7 +193,24 @@ public partial class ApprovalWindow : Window
             return;
         }
 
-        CountdownText.Text = $"Denies in {_remainingSeconds}s";
+        CountdownText.Text = FormatCountdown(_remainingSeconds);
+    }
+
+    public static string FormatCountdown(int remainingSeconds)
+    {
+        if (remainingSeconds <= 0)
+        {
+            return "Waiting for you";
+        }
+
+        if (remainingSeconds >= 60)
+        {
+            int mins = remainingSeconds / 60;
+            int secs = remainingSeconds % 60;
+            return $"Cancels in {mins}:{secs:D2}";
+        }
+
+        return $"Cancels in {remainingSeconds}s";
     }
 
     public void Resolve(bool approved, string source)

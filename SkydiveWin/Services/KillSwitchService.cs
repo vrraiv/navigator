@@ -25,12 +25,14 @@ public sealed class KillSwitchService : IDisposable
     private long _lastEscapeTickMs;
     private int _pushToTalkHeld;
     private int _approvalListening;
+    private int _pinnedAnnotationsActive;
     private bool _disposed;
 
     public event Action<string>? Triggered;
     public event Action? PushToTalkPressed;
     public event Action? PushToTalkReleased;
     public event Action<bool>? ApprovalDecisionKeyPressed;
+    public event Action? ClearAnnotationsKeyPressed;
 
     public bool IsHookInstalled => _hookId != IntPtr.Zero;
 
@@ -48,6 +50,16 @@ public sealed class KillSwitchService : IDisposable
     public void SetApprovalListening(bool active)
     {
         Interlocked.Exchange(ref _approvalListening, active ? 1 : 0);
+    }
+
+    public void SetPinnedAnnotationsActive(bool active)
+    {
+        Interlocked.Exchange(ref _pinnedAnnotationsActive, active ? 1 : 0);
+    }
+
+    public void ResetEscapeDoubleTap()
+    {
+        Interlocked.Exchange(ref _lastEscapeTickMs, 0);
     }
 
     public KillSwitchService(string? pushToTalkHotkey = null)
@@ -145,6 +157,19 @@ public sealed class KillSwitchService : IDisposable
                             bool approved = info.vkCode == NativeMethods.VK_Y;
                             DispatchApprovalEvent(ApprovalDecisionKeyPressed, approved);
                             // Swallow consumed approval chord so it never leaks to the foreground app.
+                            return new IntPtr(1);
+                        }
+                    }
+                    else if (isKeyDown
+                             && Volatile.Read(ref _pinnedAnnotationsActive) == 1
+                             && info.vkCode == NativeMethods.VK_C)
+                    {
+                        bool ctrlDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_CONTROL) & 0x8000) != 0;
+                        bool shiftDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_SHIFT) & 0x8000) != 0;
+                        if (ctrlDown && shiftDown)
+                        {
+                            DispatchPushToTalkEvent(ClearAnnotationsKeyPressed);
+                            // Swallow Ctrl+Shift+C only while pinned annotations exist so DevTools/IDE shortcuts keep working otherwise.
                             return new IntPtr(1);
                         }
                     }

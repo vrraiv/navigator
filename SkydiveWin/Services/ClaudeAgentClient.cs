@@ -175,8 +175,11 @@ public sealed class ClaudeAgentClient : IDisposable
                  * Use `query_powershell` for read-only inspection (full PowerShell cmdlet names — no aliases, no .NET static/method calls; `$DesktopPath`, `$PublicDesktopPath`, `$DocumentsPath`, `$DownloadsPath` and helpers `Get-DesktopShortcuts` / `Get-ShortcutInfo` are preloaded).
                  * Use `recycle_files` to move unwanted files or shortcuts safely to the Windows Recycle Bin (always prefer this over `run_powershell_mutate` when deleting user files/shortcuts).
                  * Use `run_powershell_mutate` ONLY for mutating scripts that cannot be done via `recycle_files`; it always prompts the user for explicit approval.
-            5. Call `screenshot` if a screenshot was omitted as unchanged and you explicitly need a fresh image. Use `draw_annotation` when asked to point out or highlight UI controls without clicking.
-            6. Call `done` with a concise summary as soon as the user's instruction is satisfied, or stop and explain if an unauthorized sensitive confirmation (passwords, payments, sending external messages unless requested, irreversible deletions) is encountered.
+            5. VISUAL ANNOTATIONS & SELECTED AREAS:
+               - Call `screenshot` if a screenshot was omitted as unchanged and you explicitly need a fresh image.
+               - Use `draw_annotation` when asked to highlight, point out, spotlight, or explain anything on screen (documents, tables, charts, images, UI controls) without clicking. Set `persist: true` so visual highlights, arrows, spotlights, or floating `callout` summary cards stay pinned on screen after you finish until the user clears them. Call `clear_annotations` when asked to remove pinned highlights.
+               - When the user selected a specific screen area, you also receive a crisp high-resolution crop of that region with its full-screen coordinate bounds — use it to read fine details and place annotations accurately in full-screen {dims} coordinates.
+            6. Call `done` with a concise, plain-English summary (no internal tool names, pixel coordinates, or technical IDs) as soon as the user's instruction is satisfied, or stop and explain if an unauthorized sensitive confirmation (passwords, payments, sending external messages unless requested, irreversible deletions) is encountered.
             """;
 
         return new JsonArray
@@ -328,17 +331,40 @@ public sealed class ClaudeAgentClient : IDisposable
 
             CreateTool(
                 "draw_annotation",
-                $"Draw a click-through visual highlight ring or bounding box with a short label on the user's screen in {dims} space without injecting mouse or keyboard input.",
+                $"Draw a click-through visual highlight, box, arrow, spotlight cutout, or floating callout card on the user's screen in {dims} space without injecting mouse or keyboard input. Set persist=true so highlights stay pinned on screen until dismissed.",
                 new JsonObject
                 {
-                    ["x"] = IntProp($"X coordinate (top-left if width/height given, else target point) in {dims} space."),
-                    ["y"] = IntProp($"Y coordinate (top-left if width/height given, else target point) in {dims} space."),
-                    ["width"] = IntProp($"Optional bounding box width in {dims} space."),
-                    ["height"] = IntProp($"Optional bounding box height in {dims} space."),
-                    ["label"] = StringProp("Short label to display beside the annotation."),
-                    ["duration_ms"] = IntProp("Display duration in milliseconds (default 1800).")
+                    ["x"] = IntProp($"X coordinate (top-left for box/highlight/spotlight/callout, or tip point for target/arrow) in {dims} space."),
+                    ["y"] = IntProp($"Y coordinate (top-left for box/highlight/spotlight/callout, or tip point for target/arrow) in {dims} space."),
+                    ["width"] = IntProp($"Optional region width in {dims} space (recommended for box, highlight, spotlight, callout)."),
+                    ["height"] = IntProp($"Optional region height in {dims} space (recommended for box, highlight, spotlight, callout)."),
+                    ["from_x"] = IntProp($"Optional arrow tail X coordinate in {dims} space (used when style='arrow')."),
+                    ["from_y"] = IntProp($"Optional arrow tail Y coordinate in {dims} space (used when style='arrow')."),
+                    ["style"] = new JsonObject
+                    {
+                        ["type"] = "string",
+                        ["enum"] = new JsonArray("target", "box", "highlight", "arrow", "callout", "spotlight"),
+                        ["description"] = "Visual style: 'highlight' (translucent highlighter wash), 'box' (outline), 'arrow' (pointer from from_x/from_y to x/y), 'callout' (floating summary card with body), 'spotlight' (dim outside region), or 'target' (ring)."
+                    },
+                    ["color"] = new JsonObject
+                    {
+                        ["type"] = "string",
+                        ["enum"] = new JsonArray("cyan", "amber", "emerald", "violet", "orange"),
+                        ["description"] = "Optional highlight accent color (default 'cyan')."
+                    },
+                    ["label"] = StringProp("Short title or label displayed with the annotation."),
+                    ["body"] = StringProp("Optional plain-English explanation or summary shown inside a 'callout' card."),
+                    ["persist"] = BoolProp("If true, pins this annotation on screen (tracking window movement) until the user clicks Clear or presses Ctrl+Shift+C."),
+                    ["anchor_to_window"] = BoolProp("When persist=true, anchors the annotation to the active window so it moves/hides with it (default true)."),
+                    ["duration_ms"] = IntProp("Display duration in milliseconds when persist=false (default 1800).")
                 },
                 required: ["x", "y", "label"]),
+
+            CreateTool(
+                "clear_annotations",
+                "Clear all pinned visual highlights, arrows, spotlights, and callout cards currently displayed on screen.",
+                new JsonObject(),
+                required: []),
 
             CreateTool(
                 "focus_window",

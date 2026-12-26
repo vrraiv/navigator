@@ -17,11 +17,14 @@ public sealed class AppSettings
     public int CaptureMaxLongEdge { get; set; } = 1568;
     public double SkipScreenshotDiffThreshold { get; set; } = 0.0015;
     public int PowerShellMaxOutputChars { get; set; } = 12000;
-    public int ApprovalTimeoutSeconds { get; set; } = 30;
+    public int ApprovalTimeoutSeconds { get; set; } = 0;
+    public int SendGuardTimeoutSeconds { get; set; } = 180;
     public bool AutoZoomUngroundedClicks { get; set; } = true;
     public bool EnableDriftGuard { get; set; } = true;
     public string PushToTalkHotkey { get; set; } = "RightAlt";
     public string ToggleWindowHotkey { get; set; } = "Ctrl+Alt+Space";
+    public string RegionSelectHotkey { get; set; } = "Ctrl+Alt+S";
+    public string ClearAnnotationsHotkey { get; set; } = "Ctrl+Shift+C";
     public string WhisperModel { get; set; } = "auto";
     public bool ConfirmVoiceBeforeSend { get; set; } = false;
     public bool SmoothCursorGlide { get; set; } = true;
@@ -83,7 +86,12 @@ public sealed class AppSettings
                     loaded.CaptureMaxLongEdge = Math.Clamp(loaded.CaptureMaxLongEdge, 960, 1568);
                     loaded.SkipScreenshotDiffThreshold = Math.Clamp(loaded.SkipScreenshotDiffThreshold, 0.0, 0.05);
                     loaded.PowerShellMaxOutputChars = Math.Clamp(loaded.PowerShellMaxOutputChars, 2000, 24000);
-                    loaded.ApprovalTimeoutSeconds = Math.Clamp(loaded.ApprovalTimeoutSeconds, 5, 120);
+                    loaded.ApprovalTimeoutSeconds = loaded.ApprovalTimeoutSeconds <= 0
+                        ? 0
+                        : Math.Clamp(loaded.ApprovalTimeoutSeconds, 10, 600);
+                    loaded.SendGuardTimeoutSeconds = loaded.SendGuardTimeoutSeconds <= 0
+                        ? 0
+                        : Math.Clamp(loaded.SendGuardTimeoutSeconds, 10, 600);
                     loaded.CursorGlideMs = Math.Clamp(loaded.CursorGlideMs, 40, 300);
                     loaded.Effort = NormalizeEffort(loaded.Effort);
                     if (string.IsNullOrWhiteSpace(loaded.PushToTalkHotkey))
@@ -94,6 +102,16 @@ public sealed class AppSettings
                     if (string.IsNullOrWhiteSpace(loaded.ToggleWindowHotkey))
                     {
                         loaded.ToggleWindowHotkey = "Ctrl+Alt+Space";
+                    }
+
+                    if (string.IsNullOrWhiteSpace(loaded.RegionSelectHotkey))
+                    {
+                        loaded.RegionSelectHotkey = "Ctrl+Alt+S";
+                    }
+
+                    if (string.IsNullOrWhiteSpace(loaded.ClearAnnotationsHotkey))
+                    {
+                        loaded.ClearAnnotationsHotkey = "Ctrl+Shift+C";
                     }
 
                     if (string.IsNullOrWhiteSpace(loaded.WhisperModel))

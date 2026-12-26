@@ -1,6 +1,7 @@
 using System.IO;
 using System.Text;
 using System.Windows;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -14,68 +15,87 @@ namespace SkydiveWin;
 public partial class MainWindow : Window
 {
     private readonly AppSettings _settings;
+    private readonly IScreenCaptureService? _screenCapture;
     private readonly OverlayWindow _overlayWindow;
+    private readonly AnnotationDismissBar _dismissBar;
     private readonly KillSwitchService _killSwitch;
     private readonly TrayIconService _trayIcon;
     private readonly VoiceService _voiceService;
     private readonly bool _ownsVoiceService;
-    private readonly List<string> _logEntries = new();
+    private readonly List<string> _activityEntries = new();
     private readonly DispatcherTimer _foregroundTracker;
     private readonly string _logFilePath;
 
     private const long MicTapToggleThresholdMs = 300;
-    private const double CompactWindowHeight = 104;
+    private const double CompactWindowHeight = 122;
 
     private IAgentController? _agentController;
     private CancellationTokenSource? _runCts;
     private CancellationTokenSource? _voiceCts;
+    private SelectedScreenRegion? _pendingRegion;
     private string? _activePttSource;
     private bool _isVoiceListening;
     private bool _isVoiceToggleMode;
     private bool _isVoiceTranscribing;
+    private bool _isRegionSelecting;
     private bool _isCompactMode;
-    private double _expandedHeight = 340;
+    private double _expandedHeight = 320;
     private long _micPressTickMs;
     private IntPtr _hwnd;
     private IntPtr _lastExternalForegroundWindow;
 
     public MainWindow()
-        : this(AppSettings.Load(), null, null)
+        : this(AppSettings.Load(), null, null, null)
     {
     }
 
-    public MainWindow(AppSettings settings, IAgentController? agentController, VoiceService? voiceService = null)
+    public MainWindow(
+        AppSettings settings,
+        IAgentController? agentController,
+        VoiceService? voiceService = null,
+        IScreenCaptureService? screenCapture = null)
     {
         InitializeComponent();
 
         _settings = settings;
+        _screenCapture = screenCapture;
         _overlayWindow = new OverlayWindow();
+        _dismissBar = new AnnotationDismissBar();
         _killSwitch = new KillSwitchService(_settings.PushToTalkHotkey);
         _trayIcon = new TrayIconService();
         _ownsVoiceService = voiceService is null;
         _voiceService = voiceService ?? new VoiceService(_settings.WhisperModel);
         _logFilePath = ResolveSessionLogFilePath();
 
-        ModelBadgeText.Text = _settings.Model;
+        string pttDisplay = UserFacingFormatter.FormatHotkeyForDisplay(_settings.PushToTalkHotkey);
         ConfirmVoiceCheckBox.IsChecked = _settings.ConfirmVoiceBeforeSend;
-        MicButton.ToolTip = $"Click to toggle, or hold to talk (hotkey: {_settings.PushToTalkHotkey})";
-        AmbientHideButton.ToolTip = $"Hide to tray (Ambient mode · {_settings.ToggleWindowHotkey} to show)";
-        ShortcutHintText.Text = $"PTT: {_settings.PushToTalkHotkey} · Show/Hide: {_settings.ToggleWindowHotkey} · Stop: Ctrl+Shift+Esc / Esc×2";
+        MicButton.ToolTip = $"Click to toggle, or hold {pttDisplay} to speak";
+        SelectAreaButton.ToolTip = $"Select an area on screen ({_settings.RegionSelectHotkey})";
+        AmbientHideButton.ToolTip = $"Hide to tray ({_settings.ToggleWindowHotkey} to reopen)";
+        ClearPinsButton.ToolTip = $"Remove pinned highlights ({_settings.ClearAnnotationsHotkey})";
+        ShortcutHintText.Text = $"Hold {pttDisplay} to speak · {_settings.RegionSelectHotkey} to select area · Esc×2 to stop";
 
         if (agentController is not null)
         {
             AttachAgentController(agentController);
         }
 
-        _voiceService.LogMessage += AppendLog;
+        _voiceService.LogMessage += OnVoiceServiceLog;
         _voiceService.InputLevelChanged += OnVoiceInputLevelChanged;
         _killSwitch.Triggered += OnKillSwitchTriggered;
         _killSwitch.PushToTalkPressed += OnGlobalPushToTalkPressed;
         _killSwitch.PushToTalkReleased += OnGlobalPushToTalkReleased;
+        _killSwitch.ClearAnnotationsKeyPressed += OnClearAnnotationsRequested;
+
+        _overlayWindow.PersistentAnnotationCountChanged += OnPersistentAnnotationCountChanged;
+        _dismissBar.ClearRequested += OnClearAnnotationsRequested;
 
         _trayIcon.IsWindowVisibleProvider = () => IsVisible && WindowState != WindowState.Minimized;
         _trayIcon.IsDryRunEnabledProvider = () => DryRunCheckBox.IsChecked == true;
+        _trayIcon.PinnedCountProvider = () => _overlayWindow.PersistentAnnotationCount;
         _trayIcon.ToggleWindowRequested += ToggleAmbientVisibility;
+        _trayIcon.RegionSelectRequested += () => _ = BeginRegionSelectionAsync();
+        _trayIcon.ClearPinsRequested += OnClearAnnotationsRequested;
         _trayIcon.ToggleDryRunRequested += () => DryRunCheckBox.IsChecked = !(DryRunCheckBox.IsChecked == true);
         _trayIcon.ExitRequested += Close;
 
@@ -99,12 +119,14 @@ public partial class MainWindow : Window
     {
         if (_agentController is not null)
         {
-            _agentController.LogMessage -= AppendLog;
+            _agentController.LogMessage -= WriteDiagnosticLog;
+            _agentController.ActivityMessage -= AppendActivity;
             _agentController.StateChanged -= OnAgentStateChanged;
         }
 
         _agentController = controller;
-        _agentController.LogMessage += AppendLog;
+        _agentController.LogMessage += WriteDiagnosticLog;
+        _agentController.ActivityMessage += AppendActivity;
         _agentController.StateChanged += OnAgentStateChanged;
     }
 
@@ -114,13 +136,24 @@ public partial class MainWindow : Window
 
         _hwnd = new WindowInteropHelper(this).Handle;
 
-        // Keep MainWindow visible to user screenshot tools (Win+Shift+S) while idle;
+        // Keep maximized mode cleanly above the Windows taskbar for borderless transparent windows.
+        MaxHeight = SystemParameters.MaximizedPrimaryScreenHeight;
+
+        // Keep MainWindow visible to user screenshot tools while idle;
         // exclude from screen captures automatically while an agent run is executing.
         SetCaptureExclusion(exclude: false);
-        _trayIcon.Attach(_hwnd, $"Navigator · Hold {_settings.PushToTalkHotkey} to talk");
+
+        string pttDisplay = UserFacingFormatter.FormatHotkeyForDisplay(_settings.PushToTalkHotkey);
+        _trayIcon.Attach(_hwnd, $"Navigator · Hold {pttDisplay} to speak");
+
         if (!_trayIcon.RegisterToggleHotkey(_settings.ToggleWindowHotkey))
         {
-            AppendLog($"Note: Toggle hotkey '{_settings.ToggleWindowHotkey}' is already in use by another app; use the tray icon to show/hide.");
+            WriteDiagnosticLog($"Toggle hotkey '{_settings.ToggleWindowHotkey}' unavailable; tray icon remains active.");
+        }
+
+        if (!_trayIcon.RegisterRegionSelectHotkey(_settings.RegionSelectHotkey))
+        {
+            WriteDiagnosticLog($"Region select hotkey '{_settings.RegionSelectHotkey}' unavailable.");
         }
 
         PositionFloatingBar();
@@ -150,12 +183,20 @@ public partial class MainWindow : Window
         _foregroundTracker.Start();
 
         bool hasKey = !string.IsNullOrWhiteSpace(AppSettings.ResolveAnthropicApiKey());
-        AppendLog($"Navigator ready · Model: {_settings.Model} · MaxTurns: {_settings.MaxTurns}");
-        AppendLog($"Voice: {_voiceService.HardwareSummary}");
+        WriteDiagnosticLog($"Navigator ready · Model: {_settings.Model} · MaxTurns: {_settings.MaxTurns}");
+        WriteDiagnosticLog($"Voice: {_voiceService.HardwareSummary}");
+
+        string pttDisplay = UserFacingFormatter.FormatHotkeyForDisplay(_settings.PushToTalkHotkey);
         if (!hasKey)
         {
-            AppendLog("Warning: ANTHROPIC_API_KEY is not set in environment variables.");
+            AppendActivity("Assistant key not configured yet — add your key in settings to get started.");
         }
+        else
+        {
+            AppendActivity($"Ready — hold {pttDisplay} to speak, press {_settings.RegionSelectHotkey} to select an area, or type a request.");
+        }
+
+        UpdateInfoPopover(_agentController?.SessionUsage ?? TokenUsageSnapshot.Zero);
 
         InstructionTextBox.Focus();
 
@@ -171,8 +212,8 @@ public partial class MainWindow : Window
     private void PositionFloatingBar()
     {
         var workArea = SystemParameters.WorkArea;
-        double targetWidth = Math.Clamp(Math.Round(workArea.Width * 0.62), MinWidth, Math.Max(MinWidth, Math.Min(920, workArea.Width - 32)));
-        double targetHeight = Math.Clamp(340, MinHeight, Math.Max(MinHeight, workArea.Height - 48));
+        double targetWidth = Math.Clamp(Math.Round(workArea.Width * 0.58), MinWidth, Math.Max(MinWidth, Math.Min(860, workArea.Width - 32)));
+        double targetHeight = Math.Clamp(320, MinHeight, Math.Max(MinHeight, workArea.Height - 48));
 
         Width = targetWidth;
         Height = targetHeight;
@@ -200,6 +241,188 @@ public partial class MainWindow : Window
         }
     }
 
+    private void OnPersistentAnnotationCountChanged(int count)
+    {
+        Dispatcher.InvokeAsync(() =>
+        {
+            _killSwitch.SetPinnedAnnotationsActive(count > 0);
+            _dismissBar.UpdatePinCount(count, _settings.ClearAnnotationsHotkey);
+            ClearPinsButton.Visibility = count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            ClearPinsButton.Content = count == 1 ? "Clear 1 highlight" : $"Clear {count} highlights";
+            UpdateInfoPopover(_agentController?.SessionUsage ?? TokenUsageSnapshot.Zero);
+        });
+    }
+
+    private void OnClearAnnotationsRequested()
+    {
+        Dispatcher.InvokeAsync(() =>
+        {
+            if (_overlayWindow.PersistentAnnotationCount > 0)
+            {
+                _overlayWindow.ClearPersistentAnnotations();
+                AppendActivity("Cleared pinned highlights.");
+            }
+        });
+    }
+
+    private void ClearPinsButton_Click(object sender, RoutedEventArgs e)
+    {
+        OnClearAnnotationsRequested();
+    }
+
+    private void SelectAreaButton_Click(object sender, RoutedEventArgs e)
+    {
+        _ = BeginRegionSelectionAsync();
+    }
+
+    private void ClearRegionButton_Click(object sender, RoutedEventArgs e)
+    {
+        ClearPendingRegion();
+    }
+
+    private void ClearPendingRegion()
+    {
+        _pendingRegion = null;
+        RegionChipBorder.Visibility = Visibility.Collapsed;
+        _overlayWindow.ClearSelectedRegionFrame();
+    }
+
+    private async Task BeginRegionSelectionAsync()
+    {
+        if (_isRegionSelecting || _runCts is not null || _screenCapture is null)
+        {
+            return;
+        }
+
+        _isRegionSelecting = true;
+        bool wasVisible = IsVisible && WindowState != WindowState.Minimized;
+
+        try
+        {
+            ClearPendingRegion();
+
+            if (wasVisible)
+            {
+                Hide();
+                await Task.Delay(60);
+            }
+
+            var selector = new RegionSelectWindow();
+            bool? ok = selector.ShowDialog();
+            _killSwitch.ResetEscapeDoubleTap();
+
+            if (ok == true && selector.SelectedPhysicalRect is { } rect && rect.Width >= 24 && rect.Height >= 24)
+            {
+                // Allow a brief frame for the selection window to close cleanly before hit-testing.
+                await Task.Delay(50);
+
+                int centerX = rect.Left + rect.Width / 2;
+                int centerY = rect.Top + rect.Height / 2;
+                IntPtr hitHwnd = NativeMethods.WindowFromPoint(new NativeMethods.POINT { X = centerX, Y = centerY });
+                IntPtr anchorHwnd = hitHwnd != IntPtr.Zero ? NativeMethods.GetRootWindow(hitHwnd) : _lastExternalForegroundWindow;
+                NativeMethods.GetWindowThreadProcessId(anchorHwnd, out uint hitPid);
+                if (hitPid == (uint)Environment.ProcessId)
+                {
+                    anchorHwnd = _lastExternalForegroundWindow;
+                }
+
+                string winTitle = anchorHwnd != IntPtr.Zero ? NativeMethods.GetWindowTitle(anchorHwnd) : string.Empty;
+
+                // Defer actual pixel capture until Turn 1 so the crop matches the fresh full-screen frame atomically.
+                _pendingRegion = new SelectedScreenRegion(
+                    rect.Left,
+                    rect.Top,
+                    rect.Width,
+                    rect.Height,
+                    CropFrame: null,
+                    AnchorWindowHandle: anchorHwnd,
+                    WindowTitle: winTitle);
+
+                _overlayWindow.ShowSelectedRegionFrame(rect.Left, rect.Top, rect.Width, rect.Height);
+                RegionChipBorder.Visibility = Visibility.Visible;
+                RegionChipText.Text = "Area selected";
+
+                string pttDisplay = UserFacingFormatter.FormatHotkeyForDisplay(_settings.PushToTalkHotkey);
+                AppendActivity($"Area selected — hold {pttDisplay} to ask about it, or type below.");
+                WriteDiagnosticLog($"Selected region ({rect.Left},{rect.Top}) {rect.Width}x{rect.Height} on '{winTitle}' (fresh capture deferred to turn 1)");
+
+                Show();
+                if (WindowState == WindowState.Minimized)
+                {
+                    WindowState = WindowState.Normal;
+                }
+
+                Activate();
+                InstructionTextBox.Focus();
+            }
+            else if (wasVisible)
+            {
+                Show();
+                Activate();
+            }
+        }
+        catch (Exception ex)
+        {
+            WriteDiagnosticLog($"Region selection error: {ex.Message}");
+            AppendActivity(UserFacingFormatter.FormatError(ex));
+            if (wasVisible && !IsVisible)
+            {
+                Show();
+            }
+        }
+        finally
+        {
+            _isRegionSelecting = false;
+        }
+    }
+
+    private void CaptionBar_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ClickCount == 2)
+        {
+            MaximizeRestoreButton_Click(sender, e);
+            return;
+        }
+
+        if (e.ButtonState == MouseButtonState.Pressed)
+        {
+            try
+            {
+                DragMove();
+            }
+            catch
+            {
+                // Ignore if mouse button released before DragMove started.
+            }
+        }
+    }
+
+    private void ResizeRight_DragDelta(object sender, DragDeltaEventArgs e)
+    {
+        if (WindowState == WindowState.Maximized)
+        {
+            return;
+        }
+
+        Width = Math.Max(MinWidth, Width + e.HorizontalChange);
+    }
+
+    private void ResizeBottom_DragDelta(object sender, DragDeltaEventArgs e)
+    {
+        if (WindowState == WindowState.Maximized || _isCompactMode)
+        {
+            return;
+        }
+
+        Height = Math.Max(MinHeight, Height + e.VerticalChange);
+    }
+
+    private void ResizeBottomRight_DragDelta(object sender, DragDeltaEventArgs e)
+    {
+        ResizeRight_DragDelta(sender, e);
+        ResizeBottom_DragDelta(sender, e);
+    }
+
     private void CompactToggleButton_Click(object sender, RoutedEventArgs e)
     {
         SetCompactMode(!_isCompactMode);
@@ -225,22 +448,22 @@ public partial class MainWindow : Window
                 WindowState = WindowState.Normal;
             }
 
-            _expandedHeight = Math.Max(MinHeight, ActualHeight > CompactWindowHeight + 40 ? ActualHeight : 340);
+            _expandedHeight = Math.Max(MinHeight, ActualHeight > CompactWindowHeight + 40 ? ActualHeight : 320);
             OptionsPanel.Visibility = Visibility.Collapsed;
             ActionLogBorder.Visibility = Visibility.Collapsed;
             MinHeight = CompactWindowHeight;
             Height = CompactWindowHeight;
             CompactToggleButton.Content = "▾";
-            CompactToggleButton.ToolTip = "Expand full console";
+            CompactToggleButton.ToolTip = "Expand";
         }
         else
         {
             OptionsPanel.Visibility = Visibility.Visible;
             ActionLogBorder.Visibility = Visibility.Visible;
-            MinHeight = 240;
-            Height = Math.Max(240, _expandedHeight);
+            MinHeight = 230;
+            Height = Math.Max(230, _expandedHeight);
             CompactToggleButton.Content = "▴";
-            CompactToggleButton.ToolTip = "Toggle compact Spotlight bar";
+            CompactToggleButton.ToolTip = "Compact mode";
         }
     }
 
@@ -249,9 +472,10 @@ public partial class MainWindow : Window
         Hide();
         if (showToast)
         {
+            string pttDisplay = UserFacingFormatter.FormatHotkeyForDisplay(_settings.PushToTalkHotkey);
             _overlayWindow.ShowToast(
-                "Ambient Mode",
-                $"Hold {_settings.PushToTalkHotkey} to speak · {_settings.ToggleWindowHotkey} to show bar",
+                "Running in background",
+                $"Hold {pttDisplay} to speak · {_settings.ToggleWindowHotkey} to reopen",
                 OverlayAccent.Annotation,
                 durationMs: 3200);
         }
@@ -317,7 +541,7 @@ public partial class MainWindow : Window
     {
         if (_runCts is not null)
         {
-            _killSwitch.TriggerManual("Stopped by user");
+            _killSwitch.TriggerManual("Stopped");
         }
         else if (!_isVoiceListening && !_isVoiceTranscribing)
         {
@@ -334,7 +558,6 @@ public partial class MainWindow : Window
 
         e.Handled = true;
 
-        // Second click while in hands-free toggle mode stops recording and transcribes.
         if (_isVoiceListening && _isVoiceToggleMode)
         {
             _isVoiceToggleMode = false;
@@ -360,9 +583,8 @@ public partial class MainWindow : Window
             long heldMs = Environment.TickCount64 - _micPressTickMs;
             if (heldMs < MicTapToggleThresholdMs)
             {
-                // Quick click switches seamlessly to hands-free toggle mode so short taps never fail.
                 _isVoiceToggleMode = true;
-                AppendLog("Hands-free listening active — click Mic again to finish.");
+                AppendActivity("Listening — click the mic again when you're finished.");
                 return;
             }
 
@@ -379,6 +601,16 @@ public partial class MainWindow : Window
             {
                 _ = EndPushToTalkAsync("button");
             }
+        }
+    }
+
+    private void OnVoiceServiceLog(string rawMessage)
+    {
+        WriteDiagnosticLog($"Voice: {rawMessage}");
+        string friendly = UserFacingFormatter.FormatFriendlyVoiceSetupNote(rawMessage);
+        if (!string.IsNullOrEmpty(friendly))
+        {
+            AppendActivity(friendly);
         }
     }
 
@@ -419,7 +651,7 @@ public partial class MainWindow : Window
 
     private void BeginPushToTalk(string source)
     {
-        if (_runCts is not null || _isVoiceListening || _isVoiceTranscribing)
+        if (_runCts is not null || _isVoiceListening || _isVoiceTranscribing || _isRegionSelecting)
         {
             return;
         }
@@ -433,7 +665,8 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            AppendLog($"Microphone error: {ex.Message}");
+            WriteDiagnosticLog($"Microphone error: {ex.Message}");
+            AppendActivity("Could not access your microphone. Check your audio input device and try again.");
             return;
         }
 
@@ -443,11 +676,9 @@ public partial class MainWindow : Window
         var usage = _agentController?.SessionUsage ?? TokenUsageSnapshot.Zero;
         bool dryRun = DryRunCheckBox.IsChecked == true;
         _overlayWindow.UpdateStatus(AgentRunState.Listening, usage.EstimatedCostUsd, dryRun);
-        UpdateHeaderState(AgentRunState.Listening, usage, dryRun);
+        UpdateHeaderState(AgentRunState.Listening, dryRun);
         UpdateMicButtonVisual();
-        AppendLog(source == "hotkey"
-            ? $"Listening ({_settings.PushToTalkHotkey} held)..."
-            : "Listening (Mic button held)...");
+        WriteDiagnosticLog($"Listening started ({source}).");
     }
 
     private async Task EndPushToTalkAsync(string source)
@@ -467,7 +698,7 @@ public partial class MainWindow : Window
         var usage = _agentController?.SessionUsage ?? TokenUsageSnapshot.Zero;
         bool dryRun = DryRunCheckBox.IsChecked == true;
         _overlayWindow.UpdateStatus(AgentRunState.Transcribing, usage.EstimatedCostUsd, dryRun);
-        UpdateHeaderState(AgentRunState.Transcribing, usage, dryRun);
+        UpdateHeaderState(AgentRunState.Transcribing, dryRun);
         UpdateMicButtonVisual();
 
         var localCts = new CancellationTokenSource();
@@ -509,82 +740,43 @@ public partial class MainWindow : Window
         if (cancelled)
         {
             _overlayWindow.UpdateStatus(AgentRunState.Stopped, usage.EstimatedCostUsd, dryRun);
-            UpdateHeaderState(AgentRunState.Stopped, usage, dryRun);
-            AppendLog("Voice transcription cancelled.");
+            UpdateHeaderState(AgentRunState.Stopped, dryRun);
+            AppendActivity("Listening cancelled.");
             return;
         }
 
         if (failure is not null)
         {
             _overlayWindow.UpdateStatus(AgentRunState.Idle, usage.EstimatedCostUsd, dryRun);
-            UpdateHeaderState(AgentRunState.Idle, usage, dryRun);
-            AppendLog($"Voice transcription failed: {failure.Message}");
+            UpdateHeaderState(AgentRunState.Idle, dryRun);
+            WriteDiagnosticLog($"Voice transcription failed: {failure.Message}");
+            AppendActivity("Couldn't transcribe that recording — please try again.");
             return;
         }
 
         if (string.IsNullOrWhiteSpace(transcript))
         {
             _overlayWindow.UpdateStatus(AgentRunState.Idle, usage.EstimatedCostUsd, dryRun);
-            UpdateHeaderState(AgentRunState.Idle, usage, dryRun);
-            AppendLog("No speech detected.");
+            UpdateHeaderState(AgentRunState.Idle, dryRun);
+            AppendActivity("Didn't hear any speech — try speaking a little closer to the mic.");
             return;
         }
 
         InstructionTextBox.Text = transcript;
-        AppendLog($"Voice transcript: \"{transcript}\"");
+        WriteDiagnosticLog($"Voice transcript: \"{transcript}\"");
+        AppendActivity($"Heard: \"{transcript}\"");
 
         if (ConfirmVoiceCheckBox.IsChecked == true)
         {
             _overlayWindow.UpdateStatus(AgentRunState.Idle, usage.EstimatedCostUsd, dryRun);
-            UpdateHeaderState(AgentRunState.Idle, usage, dryRun);
+            UpdateHeaderState(AgentRunState.Idle, dryRun);
             InstructionTextBox.Focus();
             InstructionTextBox.CaretIndex = InstructionTextBox.Text.Length;
-            AppendLog("Review Voice enabled — edit if needed, then press Enter or Start.");
+            AppendActivity("Edit if needed, then press Enter or click Go.");
             return;
         }
 
         await StartAgentRunAsync();
-    }
-
-    private void TestOverlayButton_Click(object sender, RoutedEventArgs e)
-    {
-        var bounds = OverlayWindow.GetPrimaryMonitorPhysicalBounds();
-        int cx = bounds.Left + bounds.Width / 2;
-        int cy = bounds.Top + bounds.Height / 2;
-        bool dryRun = DryRunCheckBox.IsChecked == true;
-
-        _overlayWindow.ShowTargetHighlight(
-            cx,
-            cy,
-            dryRun ? "Dry Run Target Preview" : "Click-Through Preview",
-            dryRun ? OverlayAccent.DryRun : OverlayAccent.Click,
-            durationMs: 1400);
-
-        _overlayWindow.ShowBoundingBox(
-            cx - 120,
-            cy - 70,
-            240,
-            140,
-            "Sample Overlay Region",
-            OverlayAccent.Annotation,
-            durationMs: 1500);
-
-        AppendLog($"Rendered click-through preview at physical ({cx}, {cy}).");
-    }
-
-    private async void CopyLogButton_Click(object sender, RoutedEventArgs e)
-    {
-        try
-        {
-            Clipboard.SetText(ActionLogTextBox.Text ?? string.Empty);
-            CopyLogButton.Content = "Copied!";
-            await Task.Delay(1200);
-            CopyLogButton.Content = "Copy Log";
-        }
-        catch (Exception ex)
-        {
-            AppendLog($"Clipboard copy failed: {ex.Message}");
-        }
     }
 
     private async Task StartAgentRunAsync()
@@ -592,59 +784,63 @@ public partial class MainWindow : Window
         string instruction = InstructionTextBox.Text.Trim();
         if (string.IsNullOrWhiteSpace(instruction))
         {
-            AppendLog("Enter an instruction first.");
+            AppendActivity("Type a request or hold the mic to speak.");
             InstructionTextBox.Focus();
             return;
         }
 
         if (_agentController is null)
         {
-            AppendLog("Agent controller is not wired up yet.");
+            WriteDiagnosticLog("Agent controller is not wired up yet.");
             return;
         }
 
         bool dryRun = DryRunCheckBox.IsChecked == true;
         IntPtr targetHwnd = _lastExternalForegroundWindow;
+        SelectedScreenRegion? region = _pendingRegion;
+        ClearPendingRegion();
 
         _runCts = new CancellationTokenSource();
         _killSwitch.AttachCancellationSource(_runCts);
         SetRunningUiState(true);
 
-        // Hide MainWindow from DWM screen capture for the duration of the run so Claude never sees our UI,
-        // and wait two DWM frames (~35ms) before the first screenshot.
+        // Hide MainWindow from DWM screen capture for the duration of the run,
+        // and wait two DWM frames before the first screenshot.
         SetCaptureExclusion(exclude: true);
 
-        // Return focus to the last active external application so keyboard actions target it cleanly.
-        if (!dryRun && targetHwnd != IntPtr.Zero && NativeMethods.IsWindowVisible(targetHwnd))
+        IntPtr focusTarget = region is { AnchorWindowHandle: var ah } && ah != IntPtr.Zero ? ah : targetHwnd;
+        if (!dryRun && focusTarget != IntPtr.Zero && NativeMethods.IsWindowVisible(focusTarget))
         {
-            NativeMethods.SetForegroundWindow(targetHwnd);
+            NativeMethods.SetForegroundWindow(focusTarget);
         }
 
         await Task.Delay(40);
 
         try
         {
-            await _agentController.RunAsync(instruction, dryRun, targetHwnd, _runCts.Token);
+            await _agentController.RunAsync(instruction, dryRun, targetHwnd, _runCts.Token, region);
         }
         catch (OperationCanceledException)
         {
             _overlayWindow.ClearAnnotations();
             double cost = _agentController.SessionUsage.EstimatedCostUsd;
             _overlayWindow.UpdateStatus(AgentRunState.Stopped, cost, dryRun);
-            UpdateHeaderState(AgentRunState.Stopped, _agentController.SessionUsage, dryRun);
-            AppendLog("Run halted.");
+            UpdateHeaderState(AgentRunState.Stopped, dryRun);
+            AppendActivity("Stopped.");
         }
         catch (Exception ex)
         {
             _overlayWindow.ClearAnnotations();
             double cost = _agentController.SessionUsage.EstimatedCostUsd;
             _overlayWindow.UpdateStatus(AgentRunState.Stopped, cost, dryRun);
-            UpdateHeaderState(AgentRunState.Stopped, _agentController.SessionUsage, dryRun);
-            AppendLog($"Error: {ex.Message}");
+            UpdateHeaderState(AgentRunState.Stopped, dryRun);
+            WriteDiagnosticLog($"Run error: {ex}");
+            string friendly = UserFacingFormatter.FormatError(ex);
+            AppendActivity(friendly);
+            _overlayWindow.ShowToast("Something went wrong", friendly, OverlayAccent.DryRun, durationMs: 5000);
         }
         finally
         {
-            // Restore normal display affinity when idle/stopped so Snipping Tool can capture MainWindow.
             SetCaptureExclusion(exclude: false);
             _killSwitch.AttachCancellationSource(null);
             _runCts?.Dispose();
@@ -684,16 +880,19 @@ public partial class MainWindow : Window
             _overlayWindow.ClearAnnotations();
             double cost = _agentController.SessionUsage.EstimatedCostUsd;
             _overlayWindow.UpdateStatus(AgentRunState.Stopped, cost, dryRun);
-            UpdateHeaderState(AgentRunState.Stopped, _agentController.SessionUsage, dryRun);
-            AppendLog("Run halted.");
+            UpdateHeaderState(AgentRunState.Stopped, dryRun);
+            AppendActivity("Stopped.");
         }
         catch (Exception ex)
         {
             _overlayWindow.ClearAnnotations();
             double cost = _agentController.SessionUsage.EstimatedCostUsd;
             _overlayWindow.UpdateStatus(AgentRunState.Stopped, cost, dryRun);
-            UpdateHeaderState(AgentRunState.Stopped, _agentController.SessionUsage, dryRun);
-            AppendLog($"Error: {ex.Message}");
+            UpdateHeaderState(AgentRunState.Stopped, dryRun);
+            WriteDiagnosticLog($"Continue error: {ex}");
+            string friendly = UserFacingFormatter.FormatError(ex);
+            AppendActivity(friendly);
+            _overlayWindow.ShowToast("Something went wrong", friendly, OverlayAccent.DryRun, durationMs: 5000);
         }
         finally
         {
@@ -709,6 +908,7 @@ public partial class MainWindow : Window
     {
         Dispatcher.InvokeAsync(() =>
         {
+            bool wasActive = _runCts is not null || _voiceCts is not null || _isVoiceListening || _isVoiceTranscribing;
             if (_isVoiceListening)
             {
                 _voiceService.CancelRecording();
@@ -720,11 +920,17 @@ public partial class MainWindow : Window
             }
 
             _overlayWindow.ClearAnnotations();
+            if (!wasActive)
+            {
+                return;
+            }
+
             double cost = _agentController?.SessionUsage.EstimatedCostUsd ?? 0.0;
             bool dryRun = DryRunCheckBox.IsChecked == true;
             _overlayWindow.UpdateStatus(AgentRunState.Stopped, cost, dryRun);
-            UpdateHeaderState(AgentRunState.Stopped, _agentController?.SessionUsage ?? TokenUsageSnapshot.Zero, dryRun);
-            AppendLog($"[KILL SWITCH] {reason} — halted input and cleared overlay.");
+            UpdateHeaderState(AgentRunState.Stopped, dryRun);
+            WriteDiagnosticLog($"[KILL SWITCH] {reason}");
+            AppendActivity("Stopped.");
         });
     }
 
@@ -737,14 +943,61 @@ public partial class MainWindow : Window
         }
 
         _overlayWindow.UpdateStatus(state, usage.EstimatedCostUsd, dryRun);
-        UpdateHeaderState(state, usage, dryRun);
+        UpdateHeaderState(state, dryRun);
+        UpdateInfoPopover(usage);
     }
 
-    private void UpdateHeaderState(AgentRunState state, TokenUsageSnapshot usage, bool dryRun)
+    private void UpdateInfoPopover(TokenUsageSnapshot usage)
     {
-        HeaderStateLabel.Text = dryRun && state is not (AgentRunState.Idle or AgentRunState.Stopped or AgentRunState.Listening or AgentRunState.Transcribing)
-            ? $"{state} (Dry)"
-            : state.ToString();
+        InfoSpendText.Text = usage.LastTurnCostUsd > 0 && usage.TurnCount > 1
+            ? $"${usage.EstimatedCostUsd:F4} (+${usage.LastTurnCostUsd:F4})"
+            : $"${usage.EstimatedCostUsd:F4}";
+
+        if (usage.LastTurnTokensPerSecond > 0)
+        {
+            double secs = usage.LastTurnDurationMs / 1000.0;
+            InfoSpeedText.Text = $"{usage.LastTurnTokensPerSecond:F1} tok/s · {secs:F1}s";
+        }
+        else
+        {
+            InfoSpeedText.Text = "—";
+        }
+
+        long totalIn = usage.InputTokens + usage.CacheCreationInputTokens + usage.CacheReadInputTokens;
+        InfoCacheText.Text = totalIn > 0
+            ? $"{usage.CacheHitRatio * 100.0:F0}% cached"
+            : "—";
+
+        string stepsText = usage.TurnCount == 1 ? "1 step" : $"{usage.TurnCount} steps";
+        InfoActivityText.Text = usage.FastPathCount > 0
+            ? $"{stepsText} · {usage.FastPathCount} instant"
+            : stepsText;
+
+        int pins = _overlayWindow.PersistentAnnotationCount;
+        InfoPinsText.Text = pins == 0 ? "None" : pins == 1 ? "1 active" : $"{pins} active";
+
+        bool usesGpu = _voiceService.HardwareSummary.Contains("CUDA", StringComparison.OrdinalIgnoreCase)
+                    && !_voiceService.HardwareSummary.Contains("CPU", StringComparison.OrdinalIgnoreCase);
+        InfoVoiceText.Text = usesGpu ? "Local · GPU" : "Local · CPU";
+    }
+
+    private void UpdateHeaderState(AgentRunState state, bool dryRun)
+    {
+        HeaderStateLabel.Text = state switch
+        {
+            AgentRunState.Idle => "Ready",
+            AgentRunState.Listening => "Listening",
+            AgentRunState.Transcribing => "Understanding...",
+            AgentRunState.Thinking => dryRun ? "Previewing..." : "Working...",
+            AgentRunState.Clicking => dryRun ? "Previewing click" : "Clicking",
+            AgentRunState.Typing => dryRun ? "Previewing input" : "Typing",
+            AgentRunState.Scrolling => dryRun ? "Previewing scroll" : "Scrolling",
+            AgentRunState.Annotating => "Highlighting",
+            AgentRunState.RunningCommand => dryRun ? "Previewing action" : "Working...",
+            AgentRunState.Waiting => "Waiting...",
+            AgentRunState.Stopped => "Stopped",
+            _ => "Ready"
+        };
 
         Color dot = state switch
         {
@@ -757,22 +1010,15 @@ public partial class MainWindow : Window
             AgentRunState.Annotating => Color.FromRgb(0xFB, 0xBF, 0x24),
             AgentRunState.RunningCommand => Color.FromRgb(0x81, 0x8C, 0xF8),
             AgentRunState.Stopped => Color.FromRgb(0xF8, 0x71, 0x71),
-            _ => Color.FromRgb(0x64, 0x74, 0x8B)
+            _ => Color.FromRgb(0x38, 0xBD, 0xF8)
         };
         HeaderStatusDot.Fill = new SolidColorBrush(dot);
-
-        long cached = usage.CacheReadInputTokens;
-        long totalIn = usage.InputTokens + usage.CacheCreationInputTokens + usage.CacheReadInputTokens;
-        TokenCostText.Text =
-            $"In {FormatTokens(totalIn)} ({FormatTokens(cached)} cached) · Out {FormatTokens(usage.OutputTokens)} · ${usage.EstimatedCostUsd:F4}";
     }
-
-    private static string FormatTokens(long count) =>
-        count >= 10_000 ? $"{count / 1000.0:F1}k" : count.ToString();
 
     private void SetRunningUiState(bool running)
     {
         InstructionTextBox.IsEnabled = !running;
+        SelectAreaButton.IsEnabled = !running;
         DryRunCheckBox.IsEnabled = !running;
         ConfirmVoiceCheckBox.IsEnabled = !running;
         ContinueButton.Visibility = !running && _agentController?.CanContinue == true
@@ -788,8 +1034,8 @@ public partial class MainWindow : Window
         }
         else
         {
-            StartStopButton.Content = "Start";
-            StartStopButton.Background = new SolidColorBrush(Color.FromRgb(0x02, 0x84, 0xC7));
+            StartStopButton.Content = "Go";
+            StartStopButton.Background = new SolidColorBrush(Color.FromRgb(0x0E, 0xA5, 0xE9));
             StartStopButton.BorderBrush = new SolidColorBrush(Color.FromRgb(0x38, 0xBD, 0xF8));
         }
     }
@@ -813,35 +1059,48 @@ public partial class MainWindow : Window
         }
         else
         {
-            MicButton.Background = new SolidColorBrush(Color.FromRgb(0x1E, 0x29, 0x3B));
-            MicButton.BorderBrush = new SolidColorBrush(Color.FromRgb(0x47, 0x55, 0x69));
+            MicButton.Background = new SolidColorBrush(Color.FromArgb(0xB8, 0x17, 0x20, 0x33));
+            MicButton.BorderBrush = new SolidColorBrush(Color.FromRgb(0x25, 0x33, 0x4A));
             MicIconPath.Fill = new SolidColorBrush(Color.FromRgb(0xE2, 0xE8, 0xF0));
         }
     }
 
-    public void AppendLog(string message)
+    /// <summary>
+    /// Appends a clean, human-readable activity item to the UI feed (no technical telemetry).
+    /// </summary>
+    public void AppendActivity(string message)
     {
-        if (!Dispatcher.CheckAccess())
+        if (string.IsNullOrWhiteSpace(message))
         {
-            Dispatcher.InvokeAsync(() => AppendLog(message));
             return;
         }
 
-        string line = $"[{DateTime.Now:HH:mm:ss}] {message}";
-        _logEntries.Add(line);
-
-        while (_logEntries.Count > 300)
+        if (!Dispatcher.CheckAccess())
         {
-            _logEntries.RemoveAt(0);
+            Dispatcher.InvokeAsync(() => AppendActivity(message));
+            return;
         }
 
-        ActionLogTextBox.Text = string.Join(Environment.NewLine, _logEntries);
+        _activityEntries.Add(message.Trim());
+        while (_activityEntries.Count > 120)
+        {
+            _activityEntries.RemoveAt(0);
+        }
+
+        ActionLogTextBox.Text = string.Join(Environment.NewLine, _activityEntries);
         if (ActionLogTextBox.SelectionLength == 0)
         {
             ActionLogTextBox.CaretIndex = ActionLogTextBox.Text.Length;
             ActionLogTextBox.ScrollToEnd();
         }
+    }
 
+    /// <summary>
+    /// Writes detailed diagnostic telemetry strictly to the disk log file (never cluttering visible UI).
+    /// </summary>
+    public void WriteDiagnosticLog(string message)
+    {
+        string line = $"[{DateTime.Now:HH:mm:ss}] {message}";
         try
         {
             File.AppendAllText(_logFilePath, line + Environment.NewLine, Encoding.UTF8);
@@ -922,16 +1181,28 @@ public partial class MainWindow : Window
             return false;
         }
 
-        FrameworkElement[] buttons = [MinimizeButton, MaximizeRestoreButton, CloseButton];
-        foreach (var btn in buttons)
+        FrameworkElement[] requiredControls =
+        [
+            InfoButton,
+            MinimizeButton,
+            MaximizeRestoreButton,
+            CloseButton,
+            StartStopButton,
+            MicButton,
+            SelectAreaButton,
+            InstructionTextBox
+        ];
+
+        foreach (var ctrl in requiredControls)
         {
-            if (btn.ActualWidth < 20 || btn.ActualHeight < 18)
+            if (ctrl.ActualWidth <= 0 || ctrl.ActualHeight <= 0)
             {
                 return false;
             }
 
-            Rect rect = btn.TransformToAncestor(this).TransformBounds(new Rect(0, 0, btn.ActualWidth, btn.ActualHeight));
-            if (rect.Left < 0 || rect.Top < 0 || rect.Right > ActualWidth + 0.5 || rect.Bottom > ActualHeight + 0.5)
+            Point tl = ctrl.TranslatePoint(new Point(0, 0), this);
+            Point br = ctrl.TranslatePoint(new Point(ctrl.ActualWidth, ctrl.ActualHeight), this);
+            if (tl.X < -1 || tl.Y < -1 || br.X > ActualWidth + 1 || br.Y > ActualHeight + 1)
             {
                 return false;
             }
@@ -943,22 +1214,39 @@ public partial class MainWindow : Window
     private void OnClosed(object? sender, EventArgs e)
     {
         _foregroundTracker.Stop();
-        _voiceService.LogMessage -= AppendLog;
-        _voiceService.InputLevelChanged -= OnVoiceInputLevelChanged;
-        _voiceService.CancelRecording();
+        _runCts?.Cancel();
         _voiceCts?.Cancel();
-        _voiceCts?.Dispose();
-        _voiceCts = null;
+        _voiceService.CancelRecording();
+
+        _voiceService.LogMessage -= OnVoiceServiceLog;
+        _voiceService.InputLevelChanged -= OnVoiceInputLevelChanged;
+        _killSwitch.Triggered -= OnKillSwitchTriggered;
+        _killSwitch.PushToTalkPressed -= OnGlobalPushToTalkPressed;
+        _killSwitch.PushToTalkReleased -= OnGlobalPushToTalkReleased;
+        _killSwitch.ClearAnnotationsKeyPressed -= OnClearAnnotationsRequested;
+        _overlayWindow.PersistentAnnotationCountChanged -= OnPersistentAnnotationCountChanged;
+        _dismissBar.ClearRequested -= OnClearAnnotationsRequested;
+
+        if (_agentController is not null)
+        {
+            _agentController.LogMessage -= WriteDiagnosticLog;
+            _agentController.ActivityMessage -= AppendActivity;
+            _agentController.StateChanged -= OnAgentStateChanged;
+        }
+
         if (_ownsVoiceService)
         {
             _voiceService.Dispose();
         }
 
-        _killSwitch.PushToTalkPressed -= OnGlobalPushToTalkPressed;
-        _killSwitch.PushToTalkReleased -= OnGlobalPushToTalkReleased;
-        _killSwitch.TriggerManual("Window closed");
-        _killSwitch.Dispose();
         _trayIcon.Dispose();
-        _overlayWindow.Close();
+        _killSwitch.Dispose();
+
+        _dismissBar.Close();
+
+        if (_overlayWindow.IsLoaded)
+        {
+            _overlayWindow.Close();
+        }
     }
 }

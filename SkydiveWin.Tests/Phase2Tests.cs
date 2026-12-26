@@ -106,7 +106,7 @@ public sealed class Phase2Tests
 
         Assert.Equal(0, apiCalls);
         Assert.Single(overlay.Toasts);
-        Assert.Contains("Fast Path", overlay.Toasts[0].Title);
+        Assert.Equal("Preview Only", overlay.Toasts[0].Title);
     }
 
     [Fact]
@@ -171,7 +171,7 @@ public sealed class Phase2Tests
         await controller.RunAsync("Send message", dryRun: false, IntPtr.Zero, CancellationToken.None);
 
         Assert.NotNull(seenApproval);
-        Assert.Contains("Send", seenApproval!.Title);
+        Assert.Contains("send", seenApproval!.Title, StringComparison.OrdinalIgnoreCase);
         Assert.False(seenApproval.IsReversible);
         Assert.Contains("discord", seenApproval.RawCommand, StringComparison.OrdinalIgnoreCase);
 
@@ -440,13 +440,19 @@ public sealed class Phase2Tests
         public List<string> HudMessages { get; } = new();
         public List<(string Title, string Message)> Toasts { get; } = new();
         public int HideHudCount { get; private set; }
+        public int PersistentAnnotationCount => 0;
+        public event Action<int>? PersistentAnnotationCountChanged { add { } remove { } }
 
         public void UpdateStatus(AgentRunState state, double sessionCostUsd, bool isDryRun = false) { }
         public void UpdateListeningLevel(double level) { }
         public void ClearAnnotations() { }
+        public void ClearPersistentAnnotations() { }
         public void ShowActionHud(string actionText, OverlayAccent accent = OverlayAccent.Annotation) => HudMessages.Add(actionText);
         public void HideActionHud() => HideHudCount++;
         public void ShowToast(string title, string message, OverlayAccent accent = OverlayAccent.Annotation, int durationMs = 4500) => Toasts.Add((title, message));
+        public void ShowAnnotation(AnnotationSpec spec) { }
+        public void ShowSelectedRegionFrame(int physicalLeft, int physicalTop, int physicalWidth, int physicalHeight) { }
+        public void ClearSelectedRegionFrame() { }
         public void ShowCursorTrail(int startPhysicalX, int startPhysicalY, int endPhysicalX, int endPhysicalY, int durationMs = 350) { }
         public void ShowTargetHighlight(int physicalX, int physicalY, string? label, OverlayAccent accent, int durationMs = 900) { }
         public void ShowBoundingBox(int physicalX, int physicalY, int physicalWidth, int physicalHeight, string? label, OverlayAccent accent, int durationMs = 1500) { }

@@ -7,13 +7,21 @@ namespace SkydiveWin.Services;
 /// </summary>
 public interface IOverlayPresenter
 {
+    int PersistentAnnotationCount { get; }
+    event Action<int>? PersistentAnnotationCountChanged;
+
     void UpdateStatus(AgentRunState state, double sessionCostUsd, bool isDryRun = false);
     void UpdateListeningLevel(double level);
     void ClearAnnotations();
+    void ClearPersistentAnnotations();
 
     void ShowActionHud(string actionText, OverlayAccent accent = OverlayAccent.Annotation);
     void HideActionHud();
     void ShowToast(string title, string message, OverlayAccent accent = OverlayAccent.Annotation, int durationMs = 4500);
+
+    void ShowAnnotation(AnnotationSpec spec);
+    void ShowSelectedRegionFrame(int physicalLeft, int physicalTop, int physicalWidth, int physicalHeight);
+    void ClearSelectedRegionFrame();
 
     void ShowCursorTrail(
         int startPhysicalX,

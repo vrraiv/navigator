@@ -8,13 +8,15 @@ public interface IAgentController
     bool CanContinue { get; }
     TokenUsageSnapshot SessionUsage { get; }
     event Action<string>? LogMessage;
+    event Action<string>? ActivityMessage;
     event Action<AgentRunState, TokenUsageSnapshot, bool>? StateChanged;
 
     Task RunAsync(
         string instruction,
         bool dryRun,
         IntPtr preferredTargetWindow,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken,
+        SelectedScreenRegion? selectedRegion = null);
 
     Task ContinueAsync(CancellationToken cancellationToken);
 }
