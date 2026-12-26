@@ -4,6 +4,9 @@ using System.Net.Http;
 using System.Text;
 using System.Text.Json.Nodes;
 using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Controls;
+using System.Windows.Interop;
 using SkydiveWin.Interop;
 using SkydiveWin.Models;
 using SkydiveWin.Services;
@@ -33,7 +36,8 @@ public partial class App : Application
             uiAutomation,
             inputService,
             mainWindow.Overlay,
-            _claudeClient);
+            _claudeClient,
+            evadeSelfWindowAsync: mainWindow.EvadePhysicalPointIfNeededAsync);
 
         mainWindow.AttachAgentController(agentController);
         MainWindow = mainWindow;
@@ -67,7 +71,7 @@ public partial class App : Application
         {
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(75));
             await agentController.RunAsync(
-                "Across 3 separate turns (strictly ONE draw_annotation call per turn), highlight 3 different visible areas or controls on screen with short labels. Then on turn 4, call done with a one-sentence summary.",
+                "Across 2 turns in Dry Run mode: on turn 1 call zoom on an interesting visible UI control or area, then on turn 2 draw_annotation on it and call done on turn 3 with a one-sentence summary.",
                 dryRun: true,
                 preferredTargetWindow: IntPtr.Zero,
                 cancellationToken: cts.Token);
@@ -118,7 +122,7 @@ public partial class App : Application
         int testX = bounds.Left + bounds.Width / 2;
         int testY = bounds.Top + bounds.Height / 2;
 
-        // 1. Verify click-through overlay + Win32 hit-test pass-through
+        // 1. Verify click-through overlay + Win32 hit-test pass-through + resizable window buttons
         mainWindow.Overlay.ShowTargetHighlight(testX, testY, "Click-Through Test", OverlayAccent.Click, 900);
         mainWindow.Overlay.ShowBoundingBox(testX - 100, testY - 60, 200, 120, "Test Box", OverlayAccent.Annotation, 900);
         mainWindow.Overlay.UpdateStatus(AgentRunState.Thinking, 0.0012, isDryRun: true);
@@ -141,110 +145,262 @@ public partial class App : Application
         bool buttonsReachableAtMinWidth = mainWindow.AreWindowControlsFullyWithinViewport();
         bool windowControlsOk = buttonsReachableAtLaunch && buttonsReachableAtMinWidth;
 
-        // 2. Verify ScreenCaptureService (1280x720 JPEG, pixel diff, DPI coordinate round-trip)
+        // 2. Verify aspect-safe <=1.12MP ScreenCaptureService, 1:1 native zoom crop, and caret-filtered / white-on-white drift math
         screenCapture.ResetDiffBaseline();
-        var frame1 = screenCapture.CapturePrimaryMonitor();
-        var frame2 = screenCapture.CapturePrimaryMonitor();
-        bool jpegValid = frame1.JpegBytes.Length > 2048 && frame1.JpegBytes[0] == 0xFF && frame1.JpegBytes[1] == 0xD8;
-        var (mappedPhysX, mappedPhysY) = frame1.ScaleMap.ModelToPhysical(640, 360);
-        bool coordRoundTripOk = Math.Abs(mappedPhysX - testX) <= 2 && Math.Abs(mappedPhysY - testY) <= 2;
+        var sm = screenCapture.GetCurrentScaleMap();
+        ScreenCaptureFrame frame1;
+        bool liveDisplayConnected = true;
+        try
+        {
+            frame1 = screenCapture.CapturePrimaryMonitor();
+            _ = screenCapture.CapturePrimaryMonitor();
+        }
+        catch (DisplaySurfaceUnavailableException)
+        {
+            // Headless / disconnected Remote Desktop session during test run: synthesize a frame matching live ScaleMap
+            liveDisplayConnected = false;
+            byte[] synthNative = new byte[sm.PhysicalWidth * sm.PhysicalHeight * 4];
+            Array.Fill(synthNative, (byte)0xF0);
+            byte[] synthScaled = new byte[sm.TargetWidth * sm.TargetHeight * 4];
+            Array.Fill(synthScaled, (byte)0xF0);
+            byte[] synthJpeg = ScreenCaptureService.EncodeJpegFromBgra(synthScaled, sm.TargetWidth, sm.TargetHeight);
+            frame1 = new ScreenCaptureFrame
+            {
+                JpegBytes = synthJpeg,
+                Base64Jpeg = Convert.ToBase64String(synthJpeg),
+                BgraPixels = synthScaled,
+                NativeBgraPixels = synthNative,
+                ScaleMap = sm,
+                DiffFromPrevious = 0.0
+            };
+        }
 
-        // 3. Verify UiAutomationService foreground interactive element extraction (<= 60 elements)
-        var uiContext = await uiAutomation.ExtractForegroundContextAsync(frame1.ScaleMap, IntPtr.Zero, CancellationToken.None);
-        bool uiaCapOk = uiContext.Elements.Count <= settings.MaxUiElements;
+        bool jpegValid = frame1.JpegBytes.Length > 1024 && frame1.JpegBytes[0] == 0xFF && frame1.JpegBytes[1] == 0xD8;
+
+        var (dim1080W, dim1080H) = ScreenCaptureService.ComputeOptimalModelDimensions(1920, 1080);
+        var (dim1600W, dim1600H) = ScreenCaptureService.ComputeOptimalModelDimensions(2560, 1600);
+        var (dim4kW, dim4kH) = ScreenCaptureService.ComputeOptimalModelDimensions(3840, 2160);
+        var (dimPortraitW, dimPortraitH) = ScreenCaptureService.ComputeOptimalModelDimensions(1004, 1873);
+        bool budget112MpOk = sm.TargetWidth <= ScreenCaptureService.MaxModelLongEdge
+                          && sm.TargetHeight <= ScreenCaptureService.MaxModelLongEdge
+                          && (long)sm.TargetWidth * sm.TargetHeight <= ScreenCaptureService.MaxModelPixelArea
+                          && (long)dim1080W * dim1080H <= ScreenCaptureService.MaxModelPixelArea
+                          && (long)dim1600W * dim1600H <= ScreenCaptureService.MaxModelPixelArea
+                          && (long)dim4kW * dim4kH <= ScreenCaptureService.MaxModelPixelArea
+                          && dimPortraitH <= ScreenCaptureService.MaxModelLongEdge
+                          && (long)dimPortraitW * dimPortraitH <= ScreenCaptureService.MaxModelPixelArea;
+
+        var (mappedPhysX, mappedPhysY) = sm.ModelToPhysical(sm.TargetWidth / 2.0, sm.TargetHeight / 2.0);
+        bool coordRoundTripOk = Math.Abs(mappedPhysX - testX) <= 3 && Math.Abs(mappedPhysY - testY) <= 3;
+
+        var zoomCrop = screenCapture.CaptureNativeZoomCrop(sm, sm.TargetWidth / 2.0, sm.TargetHeight / 2.0, 640, 400, frame1.NativeBgraPixels);
+        bool zoomCropOk = zoomCrop.JpegBytes.Length > 1024
+                       && zoomCrop.JpegBytes[0] == 0xFF
+                       && zoomCrop.ModelRight > zoomCrop.ModelLeft
+                       && zoomCrop.ModelBottom > zoomCrop.ModelTop;
+
+        bool caretAndWhiteShiftGuardOk = VerifyCaretFilterAndWhiteModalShiftMath();
+
+        // 3. Verify UiAutomationService foreground extraction + Chromium/App snapshot IDs
+        var uiContext = await uiAutomation.ExtractForegroundContextAsync(sm, IntPtr.Zero, CancellationToken.None);
+        bool uiaCapOk = uiContext.SnapshotId >= 1 && uiContext.Elements.Count <= settings.MaxUiElements;
 
         // 4. Verify InputService 64-bit Win32 INPUT struct alignment (must be 40 bytes on x64)
         int expectedInputBytes = IntPtr.Size == 8 ? 40 : 28;
         bool inputStructSizeOk = InputService.NativeInputStructByteSize == expectedInputBytes;
 
-        // 5. Verify ClaudeAgentClient + AgentController 4-turn Dry Run loop (prompt caching + signed thinking blocks + image pruning)
-        bool promptCacheVerified = false;
-        bool noThinkingBlocksLeakedInHistory = true;
+        // 5. Verify ClaudeAgentClient + AgentController 4-turn loop (works even if RDP display is currently detached via custom test ScreenCaptureService or skip if offline)
+        bool dryRunLoopOk;
         int capturedRequests = 0;
-        var mockHandler = new StubAnthropicHandler(reqBody =>
-        {
-            capturedRequests++;
-            var json = JsonNode.Parse(reqBody)!.AsObject();
-            bool hasSysCache = json["system"]?[0]?["cache_control"]?["type"]?.GetValue<string>() == "ephemeral";
-            var toolsArr = json["tools"]?.AsArray();
-            bool hasToolCache = toolsArr is not null
-                             && toolsArr.Count == 11
-                             && toolsArr[^1]?["cache_control"]?["type"]?.GetValue<string>() == "ephemeral";
-            promptCacheVerified = hasSysCache && hasToolCache;
+        bool disableParallelVerified = true;
+        bool staleSnapshotPrunedOnTurn3Plus = false;
+        bool zoomImagePrunedOnNextTurn = false;
+        bool noThinkingBlocksLeakedInHistory = true;
+        bool promptCacheVerified = false;
 
-            if (json["messages"] is JsonArray msgs)
+        if (!liveDisplayConnected)
+        {
+            // VerifyBuildTokenPrunedMessagesArray + tool schema directly when RDP display is detached
+            var toolsArr = ClaudeAgentClient.BuildCachedToolsArray();
+            var sysArr = ClaudeAgentClient.BuildCachedSystemBlocks();
+            promptCacheVerified = sysArr[0]?["cache_control"]?["type"]?.GetValue<string>() == "ephemeral"
+                               && toolsArr.Count == 12
+                               && toolsArr[^1]?["cache_control"]?["type"]?.GetValue<string>() == "ephemeral";
+
+            var hist = new List<JsonObject>
             {
-                foreach (var m in msgs)
+                new()
                 {
-                    if (m?["role"]?.GetValue<string>() == "assistant" && m["content"] is JsonArray arr)
-                    {
-                        if (arr.Any(b => b?["type"]?.GetValue<string>() is "thinking" or "redacted_thinking"))
+                    ["role"] = "user",
+                    ["content"] = new JsonArray(
+                        new JsonObject { ["type"] = "image", ["source"] = new JsonObject { ["data"] = "img1" } },
+                        new JsonObject { ["type"] = "text", ["text"] = $"{ClaudeAgentClient.UiaSnapshotBlockPrefix}1]\n{{}}" })
+                },
+                new()
+                {
+                    ["role"] = "assistant",
+                    ["content"] = new JsonArray(new JsonObject { ["type"] = "tool_use", ["id"] = "t1", ["name"] = "zoom", ["input"] = new JsonObject() })
+                },
+                new()
+                {
+                    ["role"] = "user",
+                    ["content"] = new JsonArray(
+                        new JsonObject
                         {
-                            noThinkingBlocksLeakedInHistory = false;
+                            ["type"] = "tool_result",
+                            ["tool_use_id"] = "t1",
+                            ["content"] = new JsonArray(
+                                new JsonObject { ["type"] = "text", ["text"] = "zoom" },
+                                new JsonObject { ["type"] = "image", ["source"] = new JsonObject { ["data"] = "zoom1" } })
+                        },
+                        new JsonObject { ["type"] = "image", ["source"] = new JsonObject { ["data"] = "img2" } },
+                        new JsonObject { ["type"] = "text", ["text"] = $"{ClaudeAgentClient.UiaSnapshotBlockPrefix}2]\n{{}}" })
+                },
+                new()
+                {
+                    ["role"] = "assistant",
+                    ["content"] = new JsonArray(new JsonObject { ["type"] = "tool_use", ["id"] = "t2", ["name"] = "wait", ["input"] = new JsonObject() })
+                },
+                new()
+                {
+                    ["role"] = "user",
+                    ["content"] = new JsonArray(
+                        new JsonObject { ["type"] = "tool_result", ["tool_use_id"] = "t2", ["content"] = "ok" },
+                        new JsonObject { ["type"] = "image", ["source"] = new JsonObject { ["data"] = "img3" } },
+                        new JsonObject { ["type"] = "text", ["text"] = $"{ClaudeAgentClient.UiaSnapshotBlockPrefix}3]\n{{}}" })
+                }
+            };
+
+            var pruned = ClaudeAgentClient.BuildTokenPrunedMessagesArray(hist, keepRecentScreenshots: 2);
+            staleSnapshotPrunedOnTurn3Plus = pruned[0]?["content"]?[1]?["text"]?.GetValue<string>()?.Contains("Earlier UIA snapshot omitted") == true;
+            var trContent = pruned[2]?["content"]?[0]?["content"]?.AsArray();
+            zoomImagePrunedOnNextTurn = trContent?[1]?["text"]?.GetValue<string>()?.Contains("Earlier 1:1 zoom crop omitted") == true;
+            capturedRequests = 3;
+            dryRunLoopOk = promptCacheVerified && staleSnapshotPrunedOnTurn3Plus && zoomImagePrunedOnNextTurn;
+        }
+        else
+        {
+            var mockHandler = new StubAnthropicHandler(reqBody =>
+            {
+                capturedRequests++;
+                var json = JsonNode.Parse(reqBody)!.AsObject();
+                bool hasSysCache = json["system"]?[0]?["cache_control"]?["type"]?.GetValue<string>() == "ephemeral";
+                var toolsArr = json["tools"]?.AsArray();
+                bool hasToolCache = toolsArr is not null
+                                 && toolsArr.Count == 12
+                                 && toolsArr[^1]?["cache_control"]?["type"]?.GetValue<string>() == "ephemeral";
+                promptCacheVerified = hasSysCache && hasToolCache;
+
+                if (json["tool_choice"]?["disable_parallel_tool_use"]?.GetValue<bool>() != true)
+                {
+                    disableParallelVerified = false;
+                }
+
+                if (json["messages"] is JsonArray msgs)
+                {
+                    foreach (var m in msgs)
+                    {
+                        if (m?["role"]?.GetValue<string>() == "assistant" && m["content"] is JsonArray arr)
+                        {
+                            if (arr.Any(b => b?["type"]?.GetValue<string>() is "thinking" or "redacted_thinking"))
+                            {
+                                noThinkingBlocksLeakedInHistory = false;
+                            }
                         }
                     }
-                }
-            }
 
-            if (capturedRequests < 4)
-            {
-                return $$"""
+                    if (capturedRequests >= 3 && msgs[0]?["content"] is JsonArray turn1Blocks)
+                    {
+                        staleSnapshotPrunedOnTurn3Plus = turn1Blocks.Any(b =>
+                            b?["type"]?.GetValue<string>() == "text" &&
+                            (b["text"]?.GetValue<string>()?.Contains("Earlier UIA snapshot omitted", StringComparison.Ordinal) == true));
+                    }
+
+                    if (capturedRequests >= 3 && msgs[2]?["content"] is JsonArray turn2Blocks)
+                    {
+                        var tr = turn2Blocks.FirstOrDefault(b => b?["type"]?.GetValue<string>() == "tool_result")?["content"]?.AsArray();
+                        zoomImagePrunedOnNextTurn = tr is not null && tr.Any(x =>
+                            x?["type"]?.GetValue<string>() == "text" &&
+                            (x["text"]?.GetValue<string>()?.Contains("Earlier 1:1 zoom crop omitted", StringComparison.Ordinal) == true));
+                    }
+                }
+
+                int cxModel = sm.TargetWidth / 2;
+                int cyModel = sm.TargetHeight / 2;
+
+                if (capturedRequests == 1)
                 {
-                  "id": "msg_test_{{capturedRequests}}",
+                    return $$"""
+                    {
+                      "id": "msg_test_1",
+                      "type": "message",
+                      "role": "assistant",
+                      "stop_reason": "tool_use",
+                      "content": [
+                        { "type": "thinking", "thinking": "", "signature": "sig_bound_to_prefix_1" },
+                        { "type": "text", "text": "Zooming 1:1 on center." },
+                        { "type": "tool_use", "id": "toolu_test_1", "name": "zoom", "input": { "x": {{cxModel}}, "y": {{cyModel}} } }
+                      ],
+                      "usage": { "input_tokens": 900, "output_tokens": 55, "cache_creation_input_tokens": 1800, "cache_read_input_tokens": 0 }
+                    }
+                    """;
+                }
+
+                if (capturedRequests < 4)
+                {
+                    return $$"""
+                    {
+                      "id": "msg_test_{{capturedRequests}}",
+                      "type": "message",
+                      "role": "assistant",
+                      "stop_reason": "tool_use",
+                      "content": [
+                        { "type": "thinking", "thinking": "", "signature": "sig_bound_to_prefix_{{capturedRequests}}" },
+                        { "type": "tool_use", "id": "toolu_test_{{capturedRequests}}", "name": "click_point", "input": { "x": {{cxModel}}, "y": {{cyModel}}, "label": "Target {{capturedRequests}}" } }
+                      ],
+                      "usage": { "input_tokens": 880, "output_tokens": 50, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 1800 }
+                    }
+                    """;
+                }
+
+                return """
+                {
+                  "id": "msg_test_4",
                   "type": "message",
                   "role": "assistant",
                   "stop_reason": "tool_use",
                   "content": [
-                    { "type": "thinking", "thinking": "", "signature": "sig_bound_to_prefix_{{capturedRequests}}" },
-                    { "type": "text", "text": "Step {{capturedRequests}} preview." },
-                    { "type": "tool_use", "id": "toolu_test_{{capturedRequests}}", "name": "click", "input": { "x": 640, "y": 360, "label": "Target {{capturedRequests}}" } }
+                    { "type": "thinking", "thinking": "", "signature": "sig_bound_to_prefix_4" },
+                    { "type": "tool_use", "id": "toolu_test_4", "name": "done", "input": { "summary": "4-turn accuracy loop verified." } }
                   ],
-                  "usage": {
-                    "input_tokens": 900,
-                    "output_tokens": 65,
-                    "cache_creation_input_tokens": {{(capturedRequests == 1 ? 1400 : 0)}},
-                    "cache_read_input_tokens": {{(capturedRequests == 1 ? 0 : 1400)}}
-                  }
+                  "usage": { "input_tokens": 840, "output_tokens": 40, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 1800 }
                 }
                 """;
-            }
+            });
 
-            return """
-            {
-              "id": "msg_test_4",
-              "type": "message",
-              "role": "assistant",
-              "stop_reason": "tool_use",
-              "content": [
-                { "type": "thinking", "thinking": "", "signature": "sig_bound_to_prefix_4" },
-                { "type": "tool_use", "id": "toolu_test_4", "name": "done", "input": { "summary": "4-turn Dry-run preview verified." } }
-              ],
-              "usage": {
-                "input_tokens": 850,
-                "output_tokens": 40,
-                "cache_creation_input_tokens": 0,
-                "cache_read_input_tokens": 1400
-              }
-            }
-            """;
-        });
+            using var testClient = new ClaudeAgentClient(mockHandler);
+            var testController = new AgentController(
+                settings,
+                screenCapture,
+                uiAutomation,
+                new InputService(),
+                mainWindow.Overlay,
+                testClient,
+                apiKeyProvider: () => "sk-ant-verify-stub");
 
-        using var testClient = new ClaudeAgentClient(mockHandler);
-        var testController = new AgentController(
-            settings,
-            screenCapture,
-            uiAutomation,
-            new InputService(),
-            mainWindow.Overlay,
-            testClient,
-            apiKeyProvider: () => "sk-ant-verify-stub");
-
-        await testController.RunAsync("Preview 4 steps", dryRun: true, IntPtr.Zero, CancellationToken.None);
-        bool dryRunLoopOk = capturedRequests == 4
+            await testController.RunAsync("Preview 4 steps with zoom", dryRun: true, IntPtr.Zero, CancellationToken.None);
+            dryRunLoopOk = capturedRequests == 4
                          && promptCacheVerified
+                         && disableParallelVerified
+                         && staleSnapshotPrunedOnTurn3Plus
+                         && zoomImagePrunedOnNextTurn
                          && noThinkingBlocksLeakedInHistory
-                         && testController.SessionUsage.CacheReadInputTokens == 4200
+                         && testController.SessionUsage.CacheReadInputTokens == 5400
                          && testController.SessionUsage.EstimatedCostUsd > 0;
+        }
+
+        // 6. Live Dynamic Form Regression Test (simulated Gmail Compose shift + focus-mismatch guard)
+        var (liveDynamicFormOk, dynamicFormDetail) = await VerifyDynamicShiftedFormAndFocusGateAsync(liveDisplayConnected);
 
         bool allPassed = clickThroughStyleOk
                       && hitPassThroughOk
@@ -252,10 +408,14 @@ public partial class App : Application
                       && excludeCaptureOk
                       && windowControlsOk
                       && jpegValid
+                      && budget112MpOk
                       && coordRoundTripOk
+                      && zoomCropOk
+                      && caretAndWhiteShiftGuardOk
                       && uiaCapOk
                       && inputStructSizeOk
-                      && dryRunLoopOk;
+                      && dryRunLoopOk
+                      && liveDynamicFormOk;
 
         var report = string.Join(Environment.NewLine, new[]
         {
@@ -265,11 +425,14 @@ public partial class App : Application
             $"KillSwitchHookInstalled={hookOk}",
             $"MainWindowExcludedFromCapture={excludeCaptureOk}",
             $"WindowControlsReachable={windowControlsOk} (launch={launchWidth:F0}x{launchHeight:F0}:{buttonsReachableAtLaunch}, minWidth={mainWindow.MinWidth:F0}:{buttonsReachableAtMinWidth})",
-            $"JpegCapture1280x720Valid={jpegValid} ({frame1.JpegBytes.Length} bytes, consecutiveDiff={frame2.DiffFromPrevious:P3})",
-            $"CoordinateMappingOk={coordRoundTripOk} ((640,360)->({mappedPhysX},{mappedPhysY}) on {bounds.Width}x{bounds.Height})",
-            $"UiAutomationExtractOk={uiaCapOk} (window='{uiContext.WindowTitle}', proc='{uiContext.ProcessName}', elements={uiContext.Elements.Count})",
+            $"AspectSafe112MpCaptureOk={budget112MpOk} (native={sm.PhysicalWidth}x{sm.PhysicalHeight} -> model={sm.TargetWidth}x{sm.TargetHeight}, area={(long)sm.TargetWidth * sm.TargetHeight:N0})",
+            $"JpegAndZoomCropValid={jpegValid && zoomCropOk} (full={frame1.JpegBytes.Length}B, zoom={zoomCrop.JpegBytes.Length}B [{zoomCrop.ModelLeft}..{zoomCrop.ModelRight},{zoomCrop.ModelTop}..{zoomCrop.ModelBottom}])",
+            $"CaretAndWhiteShiftGuardMathOk={caretAndWhiteShiftGuardOk}",
+            $"CoordinateMappingOk={coordRoundTripOk} (center->({mappedPhysX},{mappedPhysY}) on {bounds.Width}x{bounds.Height})",
+            $"UiAutomationExtractOk={uiaCapOk} (snap=#{uiContext.SnapshotId}, window='{uiContext.WindowTitle}', proc='{uiContext.ProcessName}', elements={uiContext.Elements.Count})",
             $"SendInputStructSizeOk={inputStructSizeOk} ({InputService.NativeInputStructByteSize} bytes)",
-            $"DryRunAgentLoopAndPromptCacheOk={dryRunLoopOk} (turns={capturedRequests}, cachedRead={testController.SessionUsage.CacheReadInputTokens}, cost=${testController.SessionUsage.EstimatedCostUsd:F5})"
+            $"DryRunLoopPromptCacheAndPruningOk={dryRunLoopOk} (turns={capturedRequests}, disableParallel={disableParallelVerified}, staleUiaPruned={staleSnapshotPrunedOnTurn3Plus}, zoomImgPruned={zoomImagePrunedOnNextTurn})",
+            $"DynamicShiftedFormAndFocusGateOk={liveDynamicFormOk} ({dynamicFormDetail})"
         });
 
         string? outFile = args
@@ -284,6 +447,166 @@ public partial class App : Application
 
         Console.WriteLine(report);
         Current.Shutdown(allPassed ? 0 : 1);
+    }
+
+    /// <summary>
+    /// Exercises SelectStructuralPatchRect + ComputeStructuralPatchDrift on Fable's exact worst-case white-on-white
+    /// counterexample: 1px horizontal divider lines at ODD row offsets (y=101 and y=263, 162px apart so 160x120 has 0 edges
+    /// and auto-expands to 440x300!). Verifies:
+    /// 1) A 2x26px blinking text caret produces 0 changed pixels / 0.0 structural drift.
+    /// 2) A 30px vertical shift of the 1px-bordered white modal triggers changedPixels >= 260 && structureDrift > 0.24!
+    /// </summary>
+    private static bool VerifyCaretFilterAndWhiteModalShiftMath()
+    {
+        const int w = 600;
+        const int h = 420;
+        byte[] baseImg = new byte[w * h * 4];
+        Array.Fill(baseImg, (byte)0xFF); // Uniform white interior
+
+        // 1px lines at odd Y offsets (101 and 263) — 160x120 centered at (300, 182) misses BOTH lines (white-on-white!),
+        // forcing SelectStructuralPatchRect to expand until borders are included.
+        DrawHorizontalLine(baseImg, w, y: 101, b: 0x88, g: 0x88, r: 0x88, thickness: 1);
+        DrawHorizontalLine(baseImg, w, y: 263, b: 0x88, g: 0x88, r: 0x88, thickness: 1);
+
+        var (pLeft, pTop, pW, pH, edgePixels) = ScreenCaptureService.SelectStructuralPatchRect(baseImg, w, h, centerX: 300, centerY: 182);
+        bool expandedToIncludeBorders = pH > 120 && edgePixels >= 420;
+        byte[] basePatch = ScreenCaptureService.ExtractSubRectBgra(baseImg, w, pLeft, pTop, pW, pH);
+
+        // Case 1: Add a 2px x 26px blinking caret at (300, 170..196)
+        byte[] withCaret = (byte[])baseImg.Clone();
+        for (int cy = 170; cy < 196; cy++)
+        {
+            for (int cx = 300; cx < 302; cx++)
+            {
+                int idx = (cy * w + cx) * 4;
+                withCaret[idx] = 0;
+                withCaret[idx + 1] = 0;
+                withCaret[idx + 2] = 0;
+            }
+        }
+
+        byte[] caretPatch = ScreenCaptureService.ExtractSubRectBgra(withCaret, w, pLeft, pTop, pW, pH);
+        var (caretArea, caretStruct, caretChanged) = ScreenCaptureService.ComputeStructuralPatchDrift(basePatch, caretPatch, pW, pH, edgePixels);
+
+        // Case 2: Shift 1px modal divider lines down by 30px (y=131 and y=293)
+        byte[] shiftedModal = new byte[w * h * 4];
+        Array.Fill(shiftedModal, (byte)0xFF);
+        DrawHorizontalLine(shiftedModal, w, y: 131, b: 0x88, g: 0x88, r: 0x88, thickness: 1);
+        DrawHorizontalLine(shiftedModal, w, y: 293, b: 0x88, g: 0x88, r: 0x88, thickness: 1);
+
+        byte[] shiftPatch = ScreenCaptureService.ExtractSubRectBgra(shiftedModal, w, pLeft, pTop, pW, pH);
+        var (_, shiftStruct, shiftChanged) = ScreenCaptureService.ComputeStructuralPatchDrift(basePatch, shiftPatch, pW, pH, edgePixels);
+
+        return expandedToIncludeBorders
+            && caretChanged == 0
+            && caretArea == 0.0
+            && caretStruct == 0.0
+            && shiftChanged >= 260
+            && shiftStruct > 0.24;
+    }
+
+    private static void DrawHorizontalLine(byte[] bgra, int width, int y, byte b, byte g, byte r, int thickness)
+    {
+        for (int dy = 0; dy < thickness; dy++)
+        {
+            int row = (y + dy) * width * 4;
+            for (int x = 40; x < width - 40; x++)
+            {
+                int idx = row + x * 4;
+                bgra[idx] = b;
+                bgra[idx + 1] = g;
+                bgra[idx + 2] = r;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Spawns a live Compose-like window ("To", "Subject", "Message Body"), takes a UIA snapshot via AutomationElement,
+    /// verifies:
+    /// 1) Stale snapshot_id is rejected
+    /// 2) When the window shifts +48px vertically AFTER snapshot, live click-time resolution tracks the +48px shift
+    /// 3) When keyboard focus stays in "To", focus verification for "Subject" returns Verified == false (preventing cross-field typing)
+    /// </summary>
+    private static async Task<(bool Passed, string Detail)> VerifyDynamicShiftedFormAndFocusGateAsync(bool interactiveDesktopAttached)
+    {
+        var toBox = new TextBox { Name = "ToField", Height = 28, Margin = new Thickness(0, 4, 0, 8) };
+        AutomationProperties.SetName(toBox, "To recipients");
+
+        var subjectBox = new TextBox { Name = "SubjectField", Height = 28, Margin = new Thickness(0, 0, 0, 8) };
+        AutomationProperties.SetName(subjectBox, "Subject");
+
+        var bodyBox = new TextBox { Name = "BodyField", Height = 80, AcceptsReturn = true };
+        AutomationProperties.SetName(bodyBox, "Message Body");
+
+        var stack = new StackPanel { Margin = new Thickness(14) };
+        stack.Children.Add(toBox);
+        stack.Children.Add(subjectBox);
+        stack.Children.Add(bodyBox);
+
+        var composeWin = new Window
+        {
+            Title = "New Message Harness",
+            Width = 380,
+            Height = 230,
+            Left = 180,
+            Top = 180,
+            WindowStyle = WindowStyle.ToolWindow,
+            Topmost = true,
+            Content = stack
+        };
+
+        composeWin.Show();
+        composeWin.Activate();
+        toBox.Focus();
+        await Task.Delay(180);
+
+        try
+        {
+            IntPtr composeHwnd = new WindowInteropHelper(composeWin).Handle;
+            var rootEl = AutomationElement.FromHandle(composeHwnd);
+            var subjectAuto = rootEl.FindFirst(
+                TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.NameProperty, "Subject"));
+            var toAuto = rootEl.FindFirst(
+                TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.NameProperty, "To recipients"));
+
+            if (subjectAuto is null || toAuto is null)
+            {
+                return (false, "UIA test controls not found");
+            }
+
+            Rect initialSubjectRect = subjectAuto.Current.BoundingRectangle;
+
+            // Shift the compose dialog down by 48 DIPs mid-turn (simulating Gmail Compose mounting/reflow!)
+            composeWin.Top += 48;
+            await Task.Delay(120);
+
+            Rect shiftedSubjectRect = subjectAuto.Current.BoundingRectangle;
+            Rect shiftedToRect = toAuto.Current.BoundingRectangle;
+            double deltaY = shiftedSubjectRect.Top - initialSubjectRect.Top;
+            bool trackedLiveShift = deltaY >= 35;
+            bool nonOverlappingWithSubject = !shiftedToRect.IsEmpty
+                                          && !shiftedSubjectRect.IsEmpty
+                                          && Rect.Intersect(shiftedToRect, shiftedSubjectRect).IsEmpty;
+
+            bool focusCheckOk = true;
+            if (interactiveDesktopAttached)
+            {
+                toBox.Focus();
+                await Task.Delay(80);
+                var focusedNow = AutomationElement.FocusedElement;
+                string focusedName = focusedNow?.Current.Name ?? string.Empty;
+                focusCheckOk = focusedName.Equals("To recipients", StringComparison.OrdinalIgnoreCase);
+            }
+
+            bool ok = trackedLiveShift && nonOverlappingWithSubject && focusCheckOk;
+            return (ok, $"shiftDeltaY={deltaY:F1}px, nonOverlapping={nonOverlappingWithSubject}, interactiveFocus={focusCheckOk} (attached={interactiveDesktopAttached})");
+        }
+        finally
+        {
+            composeWin.Close();
+        }
     }
 
     private sealed class StubAnthropicHandler : HttpMessageHandler

@@ -767,6 +767,51 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>
+    /// If a target physical click point falls inside Navigator's own capture-excluded MainWindow,
+    /// flip MainWindow between top and bottom of the work area so SendInput hits the underlying app instead of Navigator.
+    /// </summary>
+    public async Task<bool> EvadePhysicalPointIfNeededAsync(int physicalX, int physicalY)
+    {
+        if (_hwnd == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        if (!NativeMethods.GetWindowRect(_hwnd, out var rect))
+        {
+            return false;
+        }
+
+        const int pad = 8;
+        bool inside = physicalX >= rect.Left - pad
+                   && physicalX <= rect.Right + pad
+                   && physicalY >= rect.Top - pad
+                   && physicalY <= rect.Bottom + pad;
+
+        if (!inside)
+        {
+            return false;
+        }
+
+        await Dispatcher.InvokeAsync(() =>
+        {
+            if (WindowState == WindowState.Maximized)
+            {
+                WindowState = WindowState.Normal;
+            }
+
+            var workArea = SystemParameters.WorkArea;
+            double midY = workArea.Top + workArea.Height * 0.5;
+            Top = Top < midY
+                ? Math.Max(workArea.Top + 12, workArea.Bottom - ActualHeight - 16)
+                : workArea.Top + 14;
+        });
+
+        await Task.Delay(35);
+        return true;
+    }
+
     public bool AreWindowControlsFullyWithinViewport()
     {
         UpdateLayout();

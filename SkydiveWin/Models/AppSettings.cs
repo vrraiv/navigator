@@ -10,8 +10,11 @@ public sealed class AppSettings
     public double MaxCostUsd { get; set; } = 1.00;
     public int OverlayPreviewDelayMs { get; set; } = 300;
     public int SettleDelayMs { get; set; } = 350;
-    public int MaxUiElements { get; set; } = 60;
-    public int JpegQuality { get; set; } = 75;
+    public int MaxSettleWaitMs { get; set; } = 2400;
+    public int MaxUiElements { get; set; } = 75;
+    public int JpegQuality { get; set; } = 78;
+    public bool AutoZoomUngroundedClicks { get; set; } = true;
+    public bool EnableDriftGuard { get; set; } = true;
     public string PushToTalkHotkey { get; set; } = "RightAlt";
     public string WhisperModel { get; set; } = "auto";
     public bool ConfirmVoiceBeforeSend { get; set; } = false;

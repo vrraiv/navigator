@@ -169,6 +169,70 @@ public sealed class InputService
         SendInputs(CreateMouseInput(0, 0, delta, flag));
     }
 
+    public async Task ClearFocusedFieldAsync(CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        await PressKeyAsync("Ctrl+A", ct);
+        await Task.Delay(30, ct);
+        await PressKeyAsync("Backspace", ct);
+        await Task.Delay(25, ct);
+    }
+
+    public async Task<(int TypedChars, bool AbortedOnFocusLoss)> TypeTextChunkedAsync(
+        string text,
+        CancellationToken ct,
+        Func<CancellationToken, Task<bool>>? verifyTargetStillActiveAsync = null,
+        int chunkSize = 18)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return (0, false);
+        }
+
+        int step = Math.Max(4, chunkSize);
+        int typed = 0;
+
+        for (int offset = 0; offset < text.Length; offset += step)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (offset > 0 && verifyTargetStillActiveAsync is not null)
+            {
+                bool stillValid = await verifyTargetStillActiveAsync(ct);
+                if (!stillValid)
+                {
+                    return (typed, AbortedOnFocusLoss: true);
+                }
+            }
+
+            int len = Math.Min(step, text.Length - offset);
+            string slice = text.Substring(offset, len);
+            await TypeTextAsync(slice, ct);
+            typed += len;
+        }
+
+        return (typed, AbortedOnFocusLoss: false);
+    }
+
+    public void ReleaseCommonModifiers()
+    {
+        // Best-effort release of Ctrl, Shift, Alt in case an external popup interrupted a chord.
+        ushort[] vks = [0x10, 0x11, 0x12];
+        foreach (ushort vk in vks)
+        {
+            if ((NativeMethods.GetAsyncKeyState(vk) & 0x8000) != 0)
+            {
+                try
+                {
+                    SendVirtualKey(vk, extended: false, keyUp: true);
+                }
+                catch
+                {
+                    // Ignore best-effort cleanup error.
+                }
+            }
+        }
+    }
+
     public async Task TypeTextAsync(string text, CancellationToken ct)
     {
         if (string.IsNullOrEmpty(text))

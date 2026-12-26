@@ -3,7 +3,6 @@ using System.Net.Http;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using SkydiveWin.Models;
 
 namespace SkydiveWin.Services;
 
@@ -24,27 +23,39 @@ public sealed record ClaudeTurnResponse(
 
 /// <summary>
 /// Lightweight client for the Anthropic Messages API (/v1/messages) supporting
-/// native desktop-agent tool definitions and ephemeral prompt caching.
+/// element-grounded + vision-verified desktop tools, single-action-per-frame enforcement,
+/// stale-snapshot/image token pruning, and ephemeral prompt caching.
 /// </summary>
 public sealed class ClaudeAgentClient : IDisposable
 {
+    public const string UiaSnapshotBlockPrefix = "[UIA_SNAPSHOT #";
+
     private const string MessagesEndpoint = "https://api.anthropic.com/v1/messages";
     private const string AnthropicVersion = "2023-06-01";
 
     private static readonly string SystemPromptText = """
-        You are Navigator, a native Windows desktop agent inspired by Skydive.
-        You observe the user's primary display as a 1280x720 screenshot (origin (0,0) at top-left, x in [0..1280], y in [0..720]) alongside a pruned Windows UI Automation (UIA) JSON list of visible interactive elements from the active foreground window.
+        You are Navigator, a high-precision native Windows desktop agent inspired by Skydive.
+        Accuracy and safety strictly trump speed: a misclick on a dynamic web page or desktop app can trigger unintended actions.
 
-        Guidelines:
-        1. All UIA element bounding boxes (x, y, width, height) are already scaled to the exact same 1280x720 coordinate space as the screenshot. When clicking an element, target its visual center (approximately x + width/2, y + height/2) verified against the screenshot.
-        2. Prefer executing one clear action per turn so you can verify the visual outcome on the next screenshot. You may pass x and y directly to type_text to click-and-type into an input field in one step.
-        3. Use standard Windows and browser keyboard shortcuts via press_key when faster and more reliable than pixel clicking (for example: 'Ctrl+L' to focus a browser address bar before type_text with press_enter=true, 'Ctrl+T' for a new tab, or 'Win' to search and launch an app).
-        4. For multi-item GUI selection, use click with modifiers (e.g. modifiers: ["Shift"] for contiguous range selection or ["Ctrl"] to add items) or drag for box-selection instead of clicking and deleting items one by one.
-        5. For bulk file, shortcut, folder, or system inspection/cleanup tasks (for example: finding duplicate or broken desktop shortcuts, checking .lnk/.url targets, organizing many files), prefer run_powershell over opening dozens of GUI dialogs one by one. When deleting user files or shortcuts via PowerShell, ALWAYS move them to the Windows Recycle Bin using `[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($path, 'OnlyErrorDialogs', 'SendToRecycleBin')` (after `Add-Type -AssemblyName Microsoft.VisualBasic`) rather than permanent `Remove-Item`, unless permanent deletion was explicitly requested.
-        6. Always include a short, clear label (2-4 words) on click, double_click, right_click, drag, type_text, and draw_annotation calls so the transparent screen overlay shows the user what you are targeting.
-        7. If a previous click or key press produced 0.0% pixel change and the expected UI did not open, reconsider coordinates, try a keyboard shortcut (press_key), or inspect the UIA elements carefully rather than repeating identical failing clicks.
-        8. Use draw_annotation when asked to point out, highlight, or explain UI controls without clicking them.
-        9. Call done with a concise summary as soon as the user's instruction is satisfied, or if an action requires sensitive user confirmation (passwords, payments, irreversible deletions) not explicitly authorized.
+        Each turn gives you:
+        - A screenshot of the primary display with origin (0, 0) at top-left (exact model dimensions are stated each turn).
+        - A snapshot-versioned Windows UI Automation (UIA) JSON object (`snapshotId`, `windowTitle`, `processName`, `focused`, and `elements`), where every element has an integer `id`, `name`, `controlType`, optional `role` / `container`, and `(x, y, width, height)` in the exact same coordinate space as the screenshot.
+
+        Precision & Safety Rules:
+        1. PREFER ELEMENT-ID TOOLS OVER RAW COORDINATES: Whenever your target button, link, tab, menu item, or text field appears in the current turn's UIA `elements` list, ALWAYS prefer `click_element` or `type_into_element` using that turn's `element_id` and `snapshot_id`. These tools re-query live coordinates at click time (tracking sliding modals automatically), check for popup occlusion, and verify keyboard focus before typing a single character.
+        2. NEVER BLIND-TYPE WITHOUT VERIFIED FOCUS:
+           - To focus an input and type into it, call `type_into_element(element_id, snapshot_id, text, commit)`.
+           - For web forms and email compose dialogs (e.g., Gmail "To" -> "Subject" -> "Message Body"), prefer `commit: "tab"` (or `"enter"` when committing an autocomplete chip, followed by `Tab`). Keyboard `Tab` traversal avoids floating autocomplete dropdowns covering the next field and avoids layout-shift misclicks.
+           - Once a field is already reported as `focused` (for example after `Tab`), use `type_text(text, expected_focus, commit)` — which verifies focus matches `expected_focus` before typing.
+           - If an autocomplete dropdown or popup is occluding the next field, commit or dismiss it (`Enter`, `Tab`, or `Escape` via `press_key`) rather than clicking through it.
+        3. RAW PIXEL CLICKS & 1:1 ZOOM:
+           - Use `click_point(x, y, label)` only when the target control is NOT in the UIA `elements` list.
+           - When targeting tiny, crowded, or unindexed controls in a browser or app, call `zoom(x, y)` first (or respond to Navigator's automatic Smart Zoom 1:1 crop) and read the exact full-screen model `(x, y)` coordinates off the outer border ruler ticks.
+        4. SHORTCUTS & BULK OPS:
+           - Use `press_key` for reliable shortcuts (`Ctrl+L` for browser address bar, `Ctrl+T` for new tab, `Win` to search/launch apps).
+           - For multi-item GUI selection, use `click_element` / `click_point` with `modifiers` (`["Shift"]` or `["Ctrl"]`) or `drag`.
+           - For bulk file, folder, or shortcut inspection/cleanup, prefer `run_powershell` (moving deleted files safely to the Recycle Bin via `[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($path, 'OnlyErrorDialogs', 'SendToRecycleBin')` unless permanent deletion was requested).
+        5. Call `done` with a concise summary once the user's goal is achieved, or stop and explain if an unauthorized sensitive confirmation (passwords, payments, sending external messages unless requested, irreversible deletions) is encountered.
         """;
 
     private readonly HttpClient _httpClient;
@@ -52,22 +63,10 @@ public sealed class ClaudeAgentClient : IDisposable
 
     public ClaudeAgentClient(HttpMessageHandler? customHandler = null)
     {
-        if (customHandler is not null)
-        {
-            _httpClient = new HttpClient(customHandler, disposeHandler: false)
-            {
-                Timeout = TimeSpan.FromSeconds(90)
-            };
-            _disposeClient = true;
-        }
-        else
-        {
-            _httpClient = new HttpClient
-            {
-                Timeout = TimeSpan.FromSeconds(90)
-            };
-            _disposeClient = true;
-        }
+        _httpClient = customHandler is not null
+            ? new HttpClient(customHandler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(90) }
+            : new HttpClient { Timeout = TimeSpan.FromSeconds(90) };
+        _disposeClient = true;
     }
 
     public async Task<ClaudeTurnResponse> SendTurnAsync(
@@ -82,12 +81,17 @@ public sealed class ClaudeAgentClient : IDisposable
                 "ANTHROPIC_API_KEY is missing. Set the ANTHROPIC_API_KEY environment variable before starting.");
         }
 
-        var prunedMessages = BuildTokenPrunedMessagesArray(conversationHistory, keepRecentImages: 2);
+        var prunedMessages = BuildTokenPrunedMessagesArray(conversationHistory, keepRecentScreenshots: 2);
 
         var payload = new JsonObject
         {
             ["model"] = model,
-            ["max_tokens"] = 8192,
+            ["max_tokens"] = 4096,
+            ["tool_choice"] = new JsonObject
+            {
+                ["type"] = "auto",
+                ["disable_parallel_tool_use"] = true
+            },
             ["system"] = BuildCachedSystemBlocks(),
             ["tools"] = BuildCachedToolsArray(),
             ["messages"] = prunedMessages
@@ -141,67 +145,102 @@ public sealed class ClaudeAgentClient : IDisposable
 
     public static JsonArray BuildCachedToolsArray()
     {
-        var tools = new JsonArray
+        var modifierSchema = new JsonObject
+        {
+            ["type"] = "array",
+            ["items"] = new JsonObject
+            {
+                ["type"] = "string",
+                ["enum"] = new JsonArray("Shift", "Ctrl", "Alt")
+            },
+            ["description"] = "Optional modifier keys held during the click."
+        };
+
+        var buttonSchema = new JsonObject
+        {
+            ["type"] = "string",
+            ["enum"] = new JsonArray("left", "double", "right"),
+            ["description"] = "Mouse click type (default 'left')."
+        };
+
+        var commitSchema = new JsonObject
+        {
+            ["type"] = "string",
+            ["enum"] = new JsonArray("none", "enter", "tab"),
+            ["description"] = "Optional key pressed after typing ('tab' advances to next form field; 'enter' submits/commits; default 'none')."
+        };
+
+        return new JsonArray
         {
             CreateTool(
-                "click",
-                "Left-click at (x, y) in 1280x720 screen coordinates. Optionally holds modifier keys like Shift or Ctrl during the click for multi-selection.",
+                "click_element",
+                "Click a UI Automation element from the current turn's snapshot by element_id. Re-queries live bounding box at click time and checks for popup occlusion.",
                 new JsonObject
                 {
-                    ["x"] = IntProp("X coordinate in 1280x720 screenshot space."),
-                    ["y"] = IntProp("Y coordinate in 1280x720 screenshot space."),
-                    ["modifiers"] = new JsonObject
+                    ["element_id"] = IntProp("Element 'id' from the current turn's UIA elements list."),
+                    ["snapshot_id"] = IntProp("The 'snapshotId' of the current turn's UIA snapshot."),
+                    ["button"] = JsonNode.Parse(buttonSchema.ToJsonString())!,
+                    ["modifiers"] = JsonNode.Parse(modifierSchema.ToJsonString())!
+                },
+                required: ["element_id", "snapshot_id"]),
+
+            CreateTool(
+                "type_into_element",
+                "Click an editable UIA element by element_id, verify keyboard focus actually landed on that element (sending zero keystrokes if occluded or mis-focused), type text, and optionally press Tab or Enter.",
+                new JsonObject
+                {
+                    ["element_id"] = IntProp("Editable element 'id' from the current turn's UIA elements list."),
+                    ["snapshot_id"] = IntProp("The 'snapshotId' of the current turn's UIA snapshot."),
+                    ["text"] = StringProp("Exact text to enter."),
+                    ["mode"] = new JsonObject
                     {
-                        ["type"] = "array",
-                        ["items"] = new JsonObject
-                        {
-                            ["type"] = "string",
-                            ["enum"] = new JsonArray("Shift", "Ctrl", "Alt")
-                        },
-                        ["description"] = "Optional modifier keys held during the click (e.g. ['Shift'] for range select, ['Ctrl'] for toggle select)."
+                        ["type"] = "string",
+                        ["enum"] = new JsonArray("append", "replace"),
+                        ["description"] = "'append' types at current cursor; 'replace' selects all and clears after focus is verified (default 'append')."
                     },
-                    ["label"] = StringProp("Short label displayed on the click-through overlay.")
+                    ["commit"] = JsonNode.Parse(commitSchema.ToJsonString())!
                 },
-                required: ["x", "y"]),
-
-            CreateTool(
-                "double_click",
-                "Double left-click at (x, y) in 1280x720 screen coordinates.",
-                new JsonObject
-                {
-                    ["x"] = IntProp("X coordinate in 1280x720 screenshot space."),
-                    ["y"] = IntProp("Y coordinate in 1280x720 screenshot space."),
-                    ["label"] = StringProp("Short label displayed on the click-through overlay.")
-                },
-                required: ["x", "y"]),
-
-            CreateTool(
-                "right_click",
-                "Right-click (context menu) at (x, y) in 1280x720 screen coordinates.",
-                new JsonObject
-                {
-                    ["x"] = IntProp("X coordinate in 1280x720 screenshot space."),
-                    ["y"] = IntProp("Y coordinate in 1280x720 screenshot space."),
-                    ["label"] = StringProp("Short label displayed on the click-through overlay.")
-                },
-                required: ["x", "y"]),
+                required: ["element_id", "snapshot_id", "text"]),
 
             CreateTool(
                 "type_text",
-                "Type Unicode text via keyboard input. Optionally clicks (x, y) first to focus the input control.",
+                "Type text into the ALREADY-focused editable control without moving or clicking the mouse. Refuses safely if current focus is not editable or does not match expected_focus.",
                 new JsonObject
                 {
-                    ["text"] = StringProp("Exact text string to type."),
-                    ["x"] = IntProp("Optional X coordinate in 1280x720 space to click before typing."),
-                    ["y"] = IntProp("Optional Y coordinate in 1280x720 space to click before typing."),
-                    ["press_enter"] = BoolProp("If true, presses Enter after typing."),
-                    ["label"] = StringProp("Optional short label for the overlay highlight.")
+                    ["text"] = StringProp("Exact text to type."),
+                    ["expected_focus"] = StringProp("Expected name or role substring of the currently focused input (e.g., 'Subject', 'Message Body', 'Address')."),
+                    ["commit"] = JsonNode.Parse(commitSchema.ToJsonString())!
                 },
                 required: ["text"]),
 
             CreateTool(
+                "click_point",
+                "Fallback coordinate click at (x, y) in the current screenshot's coordinate space when the target is not in the UIA elements list. Protected by drift guard and Smart Zoom 1:1 crop verification on small/unindexed targets.",
+                new JsonObject
+                {
+                    ["x"] = IntProp("X coordinate in current screenshot model space."),
+                    ["y"] = IntProp("Y coordinate in current screenshot model space."),
+                    ["label"] = StringProp("Short description of the target control (2-5 words)."),
+                    ["button"] = JsonNode.Parse(buttonSchema.ToJsonString())!,
+                    ["modifiers"] = JsonNode.Parse(modifierSchema.ToJsonString())!
+                },
+                required: ["x", "y", "label"]),
+
+            CreateTool(
+                "zoom",
+                "Inspect a 1:1 native physical-pixel crop centered around model (x, y) with outer margin coordinate rulers (no input injected). Use to pinpoint exact coordinates on dense or unindexed web/app UIs.",
+                new JsonObject
+                {
+                    ["x"] = IntProp("Center X coordinate in current screenshot model space."),
+                    ["y"] = IntProp("Center Y coordinate in current screenshot model space."),
+                    ["width"] = IntProp("Optional native physical crop width in pixels (240-1000, default 640)."),
+                    ["height"] = IntProp("Optional native physical crop height in pixels (160-700, default 400).")
+                },
+                required: ["x", "y"]),
+
+            CreateTool(
                 "press_key",
-                "Press a key or keyboard shortcut chord such as 'Enter', 'Tab', 'Escape', 'Ctrl+C', 'Ctrl+L', 'Ctrl+Shift+T', or 'Alt+F4'.",
+                "Press a key or keyboard shortcut chord such as 'Tab', 'Enter', 'Escape', 'Ctrl+L', 'Ctrl+T', 'Ctrl+C', or 'Win'. Reports the resulting focused element.",
                 new JsonObject
                 {
                     ["key"] = StringProp("Key name or '+'-separated key combo.")
@@ -210,7 +249,7 @@ public sealed class ClaudeAgentClient : IDisposable
 
             CreateTool(
                 "scroll",
-                "Scroll the mouse wheel at (x, y) in 1280x720 screen coordinates.",
+                "Scroll the mouse wheel at (x, y) in current screenshot coordinates.",
                 new JsonObject
                 {
                     ["x"] = IntProp("X coordinate to hover while scrolling."),
@@ -226,35 +265,35 @@ public sealed class ClaudeAgentClient : IDisposable
                 required: ["x", "y", "direction"]),
 
             CreateTool(
-                "draw_annotation",
-                "Draw a click-through visual highlight ring or bounding box with a short label on the user's screen without injecting mouse or keyboard input.",
-                new JsonObject
-                {
-                    ["x"] = IntProp("X coordinate (top-left if width/height given, else target point) in 1280x720 space."),
-                    ["y"] = IntProp("Y coordinate (top-left if width/height given, else target point) in 1280x720 space."),
-                    ["width"] = IntProp("Optional bounding box width in 1280x720 space."),
-                    ["height"] = IntProp("Optional bounding box height in 1280x720 space."),
-                    ["label"] = StringProp("Short label to display beside the annotation."),
-                    ["duration_ms"] = IntProp("Display duration in milliseconds (default 1800).")
-                },
-                required: ["x", "y", "label"]),
-
-            CreateTool(
                 "drag",
-                "Click and drag with the left mouse button from (start_x, start_y) to (end_x, end_y) in 1280x720 screen coordinates (useful for box-selecting icons, moving windows, or dragging sliders).",
+                "Click and drag with the left mouse button from (start_x, start_y) to (end_x, end_y) in current screenshot coordinates.",
                 new JsonObject
                 {
-                    ["start_x"] = IntProp("Start X coordinate in 1280x720 space."),
-                    ["start_y"] = IntProp("Start Y coordinate in 1280x720 space."),
-                    ["end_x"] = IntProp("End X coordinate in 1280x720 space."),
-                    ["end_y"] = IntProp("End Y coordinate in 1280x720 space."),
+                    ["start_x"] = IntProp("Start X coordinate in screenshot space."),
+                    ["start_y"] = IntProp("Start Y coordinate in screenshot space."),
+                    ["end_x"] = IntProp("End X coordinate in screenshot space."),
+                    ["end_y"] = IntProp("End Y coordinate in screenshot space."),
                     ["label"] = StringProp("Short label displayed on the click-through overlay.")
                 },
                 required: ["start_x", "start_y", "end_x", "end_y"]),
 
             CreateTool(
+                "draw_annotation",
+                "Draw a click-through visual highlight ring or bounding box with a short label on the user's screen without injecting input.",
+                new JsonObject
+                {
+                    ["x"] = IntProp("X coordinate (top-left if width/height given, else target point)."),
+                    ["y"] = IntProp("Y coordinate (top-left if width/height given, else target point)."),
+                    ["width"] = IntProp("Optional bounding box width in screenshot space."),
+                    ["height"] = IntProp("Optional bounding box height in screenshot space."),
+                    ["label"] = StringProp("Short label displayed beside the annotation."),
+                    ["duration_ms"] = IntProp("Display duration in milliseconds (default 1800).")
+                },
+                required: ["x", "y", "label"]),
+
+            CreateTool(
                 "run_powershell",
-                "Run a local Windows PowerShell command for fast bulk file, desktop shortcut, or system inspection and operations (e.g., auditing .lnk/.url shortcuts for duplicates or broken targets and moving them safely to the Recycle Bin). Returns exit code, stdout, and stderr.",
+                "Run a local Windows PowerShell command for fast bulk file, shortcut, or system inspection/cleanup.",
                 new JsonObject
                 {
                     ["command"] = StringProp("PowerShell script/command to execute."),
@@ -281,26 +320,29 @@ public sealed class ClaudeAgentClient : IDisposable
                     ["summary"] = StringProp("Concise summary of what was completed or found.")
                 },
                 required: ["summary"],
-                cacheEphemeral: true) // Ephemeral cache breakpoint covering all tool definitions
+                cacheEphemeral: true)
         };
-
-        return tools;
     }
 
     /// <summary>
-    /// Clones conversation history while replacing older base64 screenshot blocks beyond the last
-    /// keepRecentImages user turns so multi-turn sessions do not pay quadratic vision token costs.
+    /// Clones conversation history while pruning:
+    /// 1) Full-screen base64 screenshots older than keepRecentScreenshots user turns
+    /// 2) Zoom-crop images inside tool_result blocks on all turns except the latest user turn
+    /// 3) Stale [UIA_SNAPSHOT #...] JSON dumps on all turns except the latest user turn (saving ~1,200 tokens/turn!)
     /// </summary>
-    private static JsonArray BuildTokenPrunedMessagesArray(
+    public static JsonArray BuildTokenPrunedMessagesArray(
         IReadOnlyList<JsonObject> history,
-        int keepRecentImages)
+        int keepRecentScreenshots)
     {
+        var userIndices = new List<int>();
         var userIndicesWithImages = new List<int>();
+
         for (int i = 0; i < history.Count; i++)
         {
             var msg = history[i];
             if (msg["role"]?.GetValue<string>() == "user" && msg["content"] is JsonArray contentArr)
             {
+                userIndices.Add(i);
                 bool hasImage = contentArr.Any(n => n is JsonObject obj && obj["type"]?.GetValue<string>() == "image");
                 if (hasImage)
                 {
@@ -309,27 +351,63 @@ public sealed class ClaudeAgentClient : IDisposable
             }
         }
 
-        var keepSet = userIndicesWithImages
-            .Skip(Math.Max(0, userIndicesWithImages.Count - keepRecentImages))
+        int latestUserIndex = userIndices.Count > 0 ? userIndices[^1] : -1;
+        var keepImageSet = userIndicesWithImages
+            .Skip(Math.Max(0, userIndicesWithImages.Count - keepRecentScreenshots))
             .ToHashSet();
 
         var output = new JsonArray();
         for (int i = 0; i < history.Count; i++)
         {
             var clone = JsonNode.Parse(history[i].ToJsonString())!.AsObject();
-            if (clone["role"]?.GetValue<string>() == "user"
-                && !keepSet.Contains(i)
-                && clone["content"] is JsonArray contentArr)
+            if (clone["role"]?.GetValue<string>() == "user" && clone["content"] is JsonArray contentArr)
             {
+                bool isLatestUserTurn = i == latestUserIndex;
+                bool keepScreenshot = keepImageSet.Contains(i);
+
                 for (int c = 0; c < contentArr.Count; c++)
                 {
-                    if (contentArr[c] is JsonObject block && block["type"]?.GetValue<string>() == "image")
+                    if (contentArr[c] is not JsonObject block)
+                    {
+                        continue;
+                    }
+
+                    string? bType = block["type"]?.GetValue<string>();
+
+                    if (bType == "image" && !keepScreenshot)
                     {
                         contentArr[c] = new JsonObject
                         {
                             ["type"] = "text",
                             ["text"] = "[Earlier screenshot omitted to conserve tokens]"
                         };
+                    }
+                    else if (bType == "text" && !isLatestUserTurn)
+                    {
+                        string? txt = block["text"]?.GetValue<string>();
+                        if (txt is not null && txt.StartsWith(UiaSnapshotBlockPrefix, StringComparison.Ordinal))
+                        {
+                            contentArr[c] = new JsonObject
+                            {
+                                ["type"] = "text",
+                                ["text"] = "[Earlier UIA snapshot omitted — use current turn snapshotId]"
+                            };
+                        }
+                    }
+                    else if (bType == "tool_result" && !isLatestUserTurn && block["content"] is JsonArray trArr)
+                    {
+                        // Prune 1:1 zoom crop images embedded in older tool_results once consumed
+                        for (int tc = 0; tc < trArr.Count; tc++)
+                        {
+                            if (trArr[tc] is JsonObject trItem && trItem["type"]?.GetValue<string>() == "image")
+                            {
+                                trArr[tc] = new JsonObject
+                                {
+                                    ["type"] = "text",
+                                    ["text"] = "[Earlier 1:1 zoom crop omitted]"
+                                };
+                            }
+                        }
                     }
                 }
             }
@@ -375,9 +453,8 @@ public sealed class ClaudeAgentClient : IDisposable
 
                 string? type = block["type"]?.GetValue<string>();
 
-                // Omit prefix-bound 'thinking' / 'redacted_thinking' blocks from stored history:
-                // pruning older screenshots on later turns changes the conversation prefix, which would
-                // otherwise invalidate signed thinking blocks with HTTP 400.
+                // Omit prefix-bound 'thinking' / 'redacted_thinking' blocks from stored history so image/snapshot
+                // pruning on earlier turns never invalidates cryptographic prefix signatures.
                 if (type == "text")
                 {
                     string? text = block["text"]?.GetValue<string>();
@@ -489,9 +566,6 @@ public sealed class ClaudeAgentClient : IDisposable
 
     private static JsonObject StringProp(string description) =>
         new() { ["type"] = "string", ["description"] = description };
-
-    private static JsonObject BoolProp(string description) =>
-        new() { ["type"] = "boolean", ["description"] = description };
 
     public void Dispose()
     {
