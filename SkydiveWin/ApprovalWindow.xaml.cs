@@ -51,14 +51,14 @@ public partial class ApprovalWindow : Window
 
         if (request.IsReversible)
         {
-            ReversibilityText.Text = "Reported as reversible";
+            ReversibilityText.Text = "Navigator says this can be undone";
             ReversibilityBadge.Background = new SolidColorBrush(Color.FromRgb(0x06, 0x4E, 0x3B));
             ReversibilityBadge.BorderBrush = new SolidColorBrush(Color.FromRgb(0x34, 0xD3, 0x99));
             ReversibilityText.Foreground = new SolidColorBrush(Color.FromRgb(0xA7, 0xF3, 0xD0));
         }
         else
         {
-            ReversibilityText.Text = "Reported as not reversible";
+            ReversibilityText.Text = "Navigator says this can't be undone";
         }
 
         if (!string.IsNullOrWhiteSpace(request.UndoNote))

@@ -1,5 +1,8 @@
 namespace SkydiveWin.Services;
 
+/// <summary>Where a message would be sent, in the user's terms.</summary>
+public sealed record MessagingPlace(string AppName, string? SiteName, string? PageTitle);
+
 /// <summary>
 /// Process- and window-title-aware guard that detects when an Enter / Ctrl+Enter keystroke
 /// would send a message or email inside a mail/chat application or browser mail/chat tab.
@@ -179,6 +182,55 @@ public static class SendGuardPolicy
             || lower.StartsWith("send(", StringComparison.Ordinal)
             || lower.StartsWith("post ", StringComparison.Ordinal)
             || lower.StartsWith("reply ", StringComparison.Ordinal);
+    }
+
+    // What each browser title marker suggests the page is. Used only to explain why Navigator is asking.
+    private static readonly Dictionary<string, string> SiteNamesByMarker = new(StringComparer.Ordinal)
+    {
+        ["gmail"] = "Gmail", ["inbox -"] = "a mail inbox", ["mail -"] = "a mail inbox", ["outlook"] = "Outlook",
+        ["proton mail"] = "Proton Mail", ["yahoo mail"] = "Yahoo Mail", ["slack"] = "Slack", ["discord"] = "Discord",
+        ["microsoft teams"] = "Teams", ["whatsapp"] = "WhatsApp", ["messenger"] = "Messenger",
+        ["telegram web"] = "Telegram", ["linkedin messaging"] = "LinkedIn messages", ["messages for web"] = "Google Messages"
+    };
+
+    /// <summary>
+    /// The same test as <see cref="IsMessagingContext"/>, described for the user. <c>AppName</c> is the program
+    /// ("Slack", "Chrome"). In a browser, <c>SiteName</c> is what the page appears to be, and <c>PageTitle</c> is the
+    /// title the page gives itself; a page controls both, so they are shown as detail and never as fact.
+    /// </summary>
+    public static bool TryDescribeMessagingContext(string? processName, string? windowTitle, out MessagingPlace place)
+    {
+        string proc = (processName ?? string.Empty).Trim();
+        if (proc.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+        {
+            proc = proc[..^4];
+        }
+
+        string title = (windowTitle ?? string.Empty).Trim();
+        if (!string.IsNullOrEmpty(proc) && NativeMessagingProcesses.Contains(proc))
+        {
+            place = new MessagingPlace(UserFacingFormatter.FormatAppName(proc), SiteName: null, PageTitle: null);
+            return true;
+        }
+
+        if (!string.IsNullOrEmpty(proc) && BrowserProcesses.Contains(proc) && !string.IsNullOrEmpty(title))
+        {
+            string lowerTitle = title.ToLowerInvariant();
+            foreach (string marker in BrowserMessagingTitleMarkers)
+            {
+                if (lowerTitle.Contains(marker, StringComparison.Ordinal))
+                {
+                    place = new MessagingPlace(
+                        UserFacingFormatter.FormatAppName(proc),
+                        SiteNamesByMarker.GetValueOrDefault(marker, "a mail or chat page"),
+                        title);
+                    return true;
+                }
+            }
+        }
+
+        place = new MessagingPlace("this app", null, null);
+        return false;
     }
 
     public static bool IsMessagingContext(string? processName, string? windowTitle, out string matchedContext)

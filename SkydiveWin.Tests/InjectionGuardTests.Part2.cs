@@ -457,7 +457,8 @@ public sealed partial class InjectionGuardTests
         InputService Input,
         List<string> Logs,
         List<string> Activities,
-        List<AgentRunState> States)
+        List<AgentRunState> States,
+        List<string> Shown)
     {
         /// <summary>The JSON of the tool result returned for the given step (1-based).</summary>
         public string ToolResult(int step)
@@ -476,7 +477,8 @@ public sealed partial class InjectionGuardTests
         IWindowProbe probe,
         bool? approve,
         FakeUia uia,
-        AppSettings? settings = null)
+        AppSettings? settings = null,
+        string denySource = "Test deny")
     {
         var payloads = new List<JsonObject>();
         var handler = new StubHttpHandler(body =>
@@ -493,9 +495,10 @@ public sealed partial class InjectionGuardTests
             : new StubApproval(request =>
             {
                 approvals.Add(request);
-                return new ApprovalDecision(approve.Value, approve.Value ? "Test approve" : "Test deny");
+                return new ApprovalDecision(approve.Value, approve.Value ? "Test approve" : denySource);
             });
 
+        var overlay = new QuietOverlay();
         InputService input = InputService.CreateSuppressed();
         var logs = new List<string>();
         var activities = new List<string>();
@@ -506,7 +509,7 @@ public sealed partial class InjectionGuardTests
             new FakeCapture(),
             uia,
             input,
-            new QuietOverlay(),
+            overlay,
             client,
             approvalService: approval,
             apiKeyProvider: () => "sk-ant-test",
@@ -520,6 +523,7 @@ public sealed partial class InjectionGuardTests
         // Every scenario doubles as a wording check: cards and status lines stay in the user's terms.
         approvals.ForEach(AssertPlainLanguage);
         activities.ForEach(AssertPlainLanguage);
-        return new ScenarioRun(payloads, approvals, input, logs, activities, states);
+        overlay.Shown.ForEach(AssertPlainLanguage);
+        return new ScenarioRun(payloads, approvals, input, logs, activities, states, overlay.Shown);
     }
 }

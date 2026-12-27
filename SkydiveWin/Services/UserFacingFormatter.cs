@@ -74,6 +74,78 @@ public static class UserFacingFormatter
             : char.ToUpperInvariant(name[0]) + name[1..];
     }
 
+    /// <summary>
+    /// Shows a key or shortcut the way a keyboard labels it: "ctrl+l" becomes "Ctrl+L" and "escape" becomes "Esc".
+    /// The model writes key names in several spellings, so user-facing text never echoes them raw.
+    /// </summary>
+    public static string FormatKeyForDisplay(string? keyCombo)
+    {
+        string trimmed = (keyCombo ?? string.Empty).Trim();
+        if (trimmed.Length == 0)
+        {
+            return "a key";
+        }
+
+        if (trimmed == "+")
+        {
+            return "+";
+        }
+
+        var parts = trimmed
+            .Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(part => part.ToLowerInvariant() switch
+            {
+                "ctrl" or "control" or "lctrl" or "rctrl" => "Ctrl",
+                "alt" or "menu" or "lalt" or "ralt" => "Alt",
+                "shift" or "lshift" or "rshift" => "Shift",
+                "win" or "windows" or "lwin" or "meta" or "super" or "cmd" => "Win",
+                "enter" or "return" => "Enter",
+                "esc" or "escape" => "Esc",
+                "space" or "spacebar" => "Space",
+                "backspace" or "back" => "Backspace",
+                "delete" or "del" => "Delete",
+                "insert" or "ins" => "Insert",
+                "pageup" or "pgup" or "page_up" => "Page Up",
+                "pagedown" or "pgdn" or "page_down" => "Page Down",
+                "up" or "arrowup" => "Up",
+                "down" or "arrowdown" => "Down",
+                "left" or "arrowleft" => "Left",
+                "right" or "arrowright" => "Right",
+                "capslock" => "Caps Lock",
+                "printscreen" or "prtsc" => "Print Screen",
+                "apps" or "contextmenu" => "Menu",
+                var other => char.ToUpperInvariant(other[0]) + other[1..]
+            })
+            .ToList();
+
+        if (trimmed.EndsWith("++", StringComparison.Ordinal))
+        {
+            parts.Add("+");
+        }
+
+        return string.Join('+', parts);
+    }
+
+    /// <summary>
+    /// Describes a click for the on-screen label: "Clicking Save", "Right-clicking Save", "Ctrl+clicking Save".
+    /// </summary>
+    public static string DescribeClick(string? button, IReadOnlyList<string>? modifiers, string? targetLabel)
+    {
+        string verb = (button ?? string.Empty).Trim().ToLowerInvariant() switch
+        {
+            "double" => "double-clicking",
+            "right" => "right-clicking",
+            _ => "clicking"
+        };
+
+        string action = modifiers is { Count: > 0 }
+            ? $"{string.Join('+', modifiers.Select(FormatKeyForDisplay))}+{verb}"
+            : char.ToUpperInvariant(verb[0]) + verb[1..];
+
+        string label = (targetLabel ?? string.Empty).Trim();
+        return label.Length == 0 ? action : $"{action} {label}";
+    }
+
     /// <summary>True when an approval card closed because its countdown ran out, not because the user chose.</summary>
     public static bool IsApprovalTimeout(string? decisionSource) =>
         decisionSource?.StartsWith("Timed out", StringComparison.OrdinalIgnoreCase) == true;

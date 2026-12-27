@@ -986,7 +986,9 @@ public sealed class AgentController : IAgentController
                                     Reason: $"Navigator hit {escalationTracker.ConsecutiveStallTurns} consecutive retries/errors and may complete this task more reliably with {toFriendly}.",
                                     TargetPaths: [toFriendly],
                                     IsReversible: true,
-                                    TimeoutSeconds: _settings.SendGuardTimeoutSeconds),
+                                    TimeoutSeconds: _settings.SendGuardTimeoutSeconds,
+                                    ContentLabel: "CHANGE",
+                                    UndoNote: "Applies to this task only"),
                                 cancellationToken);
                             approveEscalation = escDecision.Approved;
                             Log($"Model escalation ({activeModel} -> {_settings.EscalationModel}): {(approveEscalation ? "APPROVED" : "DENIED")} ({escDecision.Source}).");
@@ -1154,14 +1156,14 @@ public sealed class AgentController : IAgentController
                     }
 
                     OverlayAccent accent = dryRun ? OverlayAccent.DryRun : AccentForButton(button);
-                    string badge = $"#{elementId} {resolved.ElementLabel}";
+                    string badge = resolved.ElementLabel;
 
                     EmitState(AgentRunState.Clicking, dryRun);
-                    _overlay.ShowActionHud($"{modPrefix}{button}-click: {Truncate(resolved.ElementLabel, 34)}", accent);
+                    _overlay.ShowActionHud(UserFacingFormatter.DescribeClick(button, modifiers, Truncate(resolved.ElementLabel, 34)), accent);
                     _overlay.ShowTargetHighlight(
                         resolved.PhysicalClickX,
                         resolved.PhysicalClickY,
-                        dryRun ? $"[DRY] {modPrefix}{badge}" : $"{modPrefix}{badge}",
+                        dryRun ? $"Preview: {modPrefix}{badge}" : $"{modPrefix}{badge}",
                         accent,
                         durationMs: dryRun ? 1300 : previewMs + 550);
 
@@ -1200,7 +1202,7 @@ public sealed class AgentController : IAgentController
                     {
                         var (clickAllowed, sendNote) = await CheckSendGuardAsync(
                             $"click \"{postPreview.ElementLabel}\"",
-                            $"Click element #{elementId} '{postPreview.ElementLabel}' ({postPreview.ControlType})",
+                            new SendCard("BUTTON", postPreview.ElementLabel, string.Empty, NothingTypedYet: false),
                             uiContext,
                             ct);
                         if (!clickAllowed)
@@ -1280,13 +1282,13 @@ public sealed class AgentController : IAgentController
                             isError: true, isDone: false, mutated: false);
                     }
 
-                    string badge = $"Type -> #{elementId} {Truncate(resolved.ElementLabel, 22)}";
+                    string badge = $"Type into {Truncate(resolved.ElementLabel, 22)}";
                     EmitState(AgentRunState.Typing, dryRun);
                     _overlay.ShowActionHud($"Typing into {Truncate(resolved.ElementLabel, 30)}", dryRun ? OverlayAccent.DryRun : OverlayAccent.TypeOrKey);
                     _overlay.ShowTargetHighlight(
                         resolved.PhysicalClickX,
                         resolved.PhysicalClickY,
-                        dryRun ? $"[DRY] {badge}" : badge,
+                        dryRun ? $"Preview: {badge}" : badge,
                         dryRun ? OverlayAccent.DryRun : OverlayAccent.TypeOrKey,
                         durationMs: dryRun ? 1300 : previewMs + 600);
 
@@ -1309,7 +1311,7 @@ public sealed class AgentController : IAgentController
                     {
                         var (newlineAllowed, sendNote) = await CheckSendGuardAsync(
                             "Enter (newline in text)",
-                            $"Type text with newline into #{elementId} '{resolved.ElementLabel}': \"{text.Replace('\r', ' ').Replace('\n', ' ')}\"",
+                            new SendCard("MESSAGE", text, " Line breaks in the text send it in most chat apps.", NothingTypedYet: true),
                             uiContext,
                             ct);
                         if (!newlineAllowed)
@@ -1452,7 +1454,7 @@ public sealed class AgentController : IAgentController
                             ? (true, string.Empty)
                             : await CheckSendGuardAsync(
                                 "Enter",
-                                $"Type \"{Truncate(text, 120)}\" into #{elementId} '{resolved.ElementLabel}' + Enter",
+                                new SendCard("MESSAGE", text, " Navigator will press Enter to send it.", NothingTypedYet: false),
                                 uiContext,
                                 ct);
                         if (!enterAllowed)
@@ -1535,7 +1537,7 @@ public sealed class AgentController : IAgentController
                     {
                         var (newlineAllowed, sendNote) = await CheckSendGuardAsync(
                             "Enter (newline in text)",
-                            $"Type text with newline: \"{text.Replace('\r', ' ').Replace('\n', ' ')}\"",
+                            new SendCard("MESSAGE", text, " Line breaks in the text send it in most chat apps.", NothingTypedYet: true),
                             uiContext,
                             ct);
                         if (!newlineAllowed)
@@ -1620,7 +1622,11 @@ public sealed class AgentController : IAgentController
                     {
                         var (enterAllowed, sendNote) = typeSurface.WasApproved
                             ? (true, string.Empty)
-                            : await CheckSendGuardAsync("Enter", $"Type \"{Truncate(text, 120)}\" + Enter", uiContext, ct);
+                            : await CheckSendGuardAsync(
+                                "Enter",
+                                new SendCard("MESSAGE", text, " Navigator will press Enter to send it.", NothingTypedYet: false),
+                                uiContext,
+                                ct);
                         if (!enterAllowed)
                         {
                             return TextOutcome($"Typed {typedChars} characters into field, but {sendNote}", isError: true, isDone: false, mutated: true, requestFreshScreenshot: true);
@@ -1716,7 +1722,7 @@ public sealed class AgentController : IAgentController
                         sendGuardHandledClick = true;
                         var (clickAllowed, sendNote) = await CheckSendGuardAsync(
                             $"click \"{sendBtnName}\"",
-                            $"Click button '{sendBtnName}' at ({mx}, {my})",
+                            new SendCard("BUTTON", sendBtnName, string.Empty, NothingTypedYet: false),
                             uiContext,
                             ct);
                         if (!clickAllowed)
@@ -1745,7 +1751,7 @@ public sealed class AgentController : IAgentController
                             // A Send button that the snapshot missed still belongs to the send guard in a mail or chat app.
                             var (liveSendAllowed, liveSendNote) = await CheckSendGuardAsync(
                                 $"click \"{underPointer.Name}\"",
-                                $"Click button '{underPointer.Name}'",
+                                new SendCard("BUTTON", underPointer.Name, string.Empty, NothingTypedYet: false),
                                 uiContext,
                                 ct);
                             if (!liveSendAllowed)
@@ -1820,7 +1826,7 @@ public sealed class AgentController : IAgentController
                     // Show click-through preview (OverlayWindow has WDA_EXCLUDEFROMCAPTURE so GDI drift guard never sees it!)
                     OverlayAccent clickAccent = AccentForButton(button);
                     EmitState(AgentRunState.Clicking, dryRun: false);
-                    _overlay.ShowActionHud($"{modPrefix}{button}-click: {label}", clickAccent);
+                    _overlay.ShowActionHud(UserFacingFormatter.DescribeClick(button, modifiers, label), clickAccent);
                     _overlay.ShowTargetHighlight(
                         px,
                         py,
@@ -1892,7 +1898,7 @@ public sealed class AgentController : IAgentController
                 {
                     string key = GetOptionalString(input, "key") ?? string.Empty;
                     EmitState(AgentRunState.Typing, dryRun);
-                    _overlay.ShowActionHud($"Key: {key}", dryRun ? OverlayAccent.DryRun : OverlayAccent.TypeOrKey);
+                    _overlay.ShowActionHud($"Pressing {UserFacingFormatter.FormatKeyForDisplay(key)}", dryRun ? OverlayAccent.DryRun : OverlayAccent.TypeOrKey);
 
                     if (dryRun)
                     {
@@ -1924,7 +1930,15 @@ public sealed class AgentController : IAgentController
                     {
                         if (SendGuardPolicy.IsSendKeyCombo(key))
                         {
-                            var (enterAllowed, sendNote) = await CheckSendGuardAsync(key, $"Press key '{key}'", uiContext, ct);
+                            var (enterAllowed, sendNote) = await CheckSendGuardAsync(
+                                key,
+                                new SendCard(
+                                    "KEY TO PRESS",
+                                    UserFacingFormatter.FormatKeyForDisplay(key),
+                                    " Navigator can't show the message here, so check it in the window first.",
+                                    NothingTypedYet: false),
+                                uiContext,
+                                ct);
                             if (!enterAllowed)
                             {
                                 return TextOutcome(sendNote, isError: true, isDone: false, mutated: true, requestFreshScreenshot: true);
@@ -1956,11 +1970,11 @@ public sealed class AgentController : IAgentController
                     var (px, py) = scaleMap.ModelToPhysical(mx, my);
 
                     EmitState(AgentRunState.Scrolling, dryRun);
-                    _overlay.ShowActionHud($"Scroll {direction} ×{amount}", dryRun ? OverlayAccent.DryRun : OverlayAccent.Scroll);
+                    _overlay.ShowActionHud($"Scrolling {direction}", dryRun ? OverlayAccent.DryRun : OverlayAccent.Scroll);
                     _overlay.ShowTargetHighlight(
                         px,
                         py,
-                        dryRun ? $"[DRY] Scroll {direction} ×{amount}" : $"Scroll {direction} ×{amount}",
+                        dryRun ? $"Preview: Scrolling {direction}" : $"Scrolling {direction}",
                         dryRun ? OverlayAccent.DryRun : OverlayAccent.Scroll,
                         durationMs: dryRun ? 1200 : previewMs + 500);
 
@@ -1998,13 +2012,13 @@ public sealed class AgentController : IAgentController
                     int boxH = Math.Max(12, Math.Abs(pey - psy));
 
                     EmitState(AgentRunState.Clicking, dryRun);
-                    _overlay.ShowActionHud($"Drag: {label}", dryRun ? OverlayAccent.DryRun : OverlayAccent.Click);
+                    _overlay.ShowActionHud($"Dragging {label}", dryRun ? OverlayAccent.DryRun : OverlayAccent.Click);
                     _overlay.ShowBoundingBox(
                         boxX,
                         boxY,
                         boxW,
                         boxH,
-                        dryRun ? $"[DRY] {label}" : label,
+                        dryRun ? $"Preview: {label}" : label,
                         dryRun ? OverlayAccent.DryRun : OverlayAccent.Click,
                         durationMs: dryRun ? 1300 : previewMs + 600);
 
@@ -2577,7 +2591,7 @@ public sealed class AgentController : IAgentController
                     }
 
                     EmitState(AgentRunState.RunningCommand, dryRun);
-                    _overlay.ShowActionHud($"Recycling {paths.Count} item(s): {reason}", OverlayAccent.Annotation);
+                    _overlay.ShowActionHud(paths.Count == 1 ? "Recycling 1 item" : $"Recycling {paths.Count} items", OverlayAccent.Annotation);
 
                     if (dryRun)
                     {
@@ -2670,7 +2684,7 @@ public sealed class AgentController : IAgentController
                     }
 
                     EmitState(AgentRunState.RunningCommand, dryRun);
-                    _overlay.ShowActionHud($"Awaiting approval: {reason}", OverlayAccent.DryRun);
+                    _overlay.ShowActionHud(dryRun ? $"Preview: {Truncate(reason, 40)}" : "Waiting for your OK", OverlayAccent.DryRun);
 
                     if (dryRun)
                     {
@@ -2681,25 +2695,31 @@ public sealed class AgentController : IAgentController
                     if (_approvalService is null)
                     {
                         Log($"Denied mutating PowerShell ({reason}): no interactive approval service configured.");
+                        EmitActivity("Couldn't ask for your OK, so nothing was run.");
+                        _overlay.HideActionHud();
                         return TextOutcome("Action denied: interactive approval service is not available.", isError: true, isDone: false, mutated: false);
                     }
 
                     Log($"Awaiting user approval for mutating PowerShell ({reason})...");
-                    EmitActivity($"Waiting for your approval: {Truncate(reason, 56)}");
+                    EmitActivity($"Needs your OK: {Truncate(reason, 56)}");
                     var decision = await AskUserAsync(
                         new ApprovalRequest(
-                            Title: "Review command before running",
+                            Title: "Run this script?",
                             RawCommand: command,
                             Reason: reason,
                             TargetPaths: targetPaths,
                             IsReversible: reversible,
-                            TimeoutSeconds: _settings.ApprovalTimeoutSeconds),
+                            TimeoutSeconds: _settings.ApprovalTimeoutSeconds,
+                            ContentLabel: "SCRIPT"),
                         ct);
 
                     if (!decision.Approved)
                     {
                         Log($"Mutating PowerShell DENIED ({decision.Source}).");
-                        EmitActivity("Action cancelled.");
+                        EmitActivity(UserFacingFormatter.IsApprovalTimeout(decision.Source)
+                            ? "No answer, so nothing was run."
+                            : "Okay \u2014 nothing was run.");
+                        _overlay.HideActionHud();
                         return TextOutcome($"User denied the mutating PowerShell command ({decision.Source}). Do not retry without changing approach or asking.", isError: true, isDone: false, mutated: false);
                     }
 
@@ -2781,9 +2801,15 @@ public sealed class AgentController : IAgentController
         return SendGuardPolicy.IsMessagingContext(liveProc, liveTitle, out _);
     }
 
+    /// <summary>
+    /// What the send card shows. <paramref name="NothingTypedYet"/> picks the wording if the user says no: either
+    /// nothing was typed, or the text is in the box and was not sent.
+    /// </summary>
+    private sealed record SendCard(string ContentLabel, string Content, string ExtraReason, bool NothingTypedYet);
+
     private async Task<(bool Allowed, string Note)> CheckSendGuardAsync(
         string keyCombo,
-        string actionDescription,
+        SendCard card,
         ForegroundUiContext uiContext,
         CancellationToken ct)
     {
@@ -2794,10 +2820,12 @@ public sealed class AgentController : IAgentController
 
         // Check both the turn's UIA context and the live foreground window (in case a prior tool focused a chat/mail app).
         bool isMessaging = SendGuardPolicy.IsMessagingContext(uiContext.ProcessName, uiContext.WindowTitle, out string matchedContext);
+        SendGuardPolicy.TryDescribeMessagingContext(uiContext.ProcessName, uiContext.WindowTitle, out MessagingPlace place);
         if (!isMessaging)
         {
             var (liveProc, liveTitle) = QueryLiveForegroundProcessAndTitle();
             isMessaging = SendGuardPolicy.IsMessagingContext(liveProc, liveTitle, out matchedContext);
+            SendGuardPolicy.TryDescribeMessagingContext(liveProc, liveTitle, out place);
         }
 
         if (!isMessaging)
@@ -2805,34 +2833,50 @@ public sealed class AgentController : IAgentController
             return (true, string.Empty);
         }
 
+        string notDone = card.NothingTypedYet ? "nothing was typed" : "it wasn't sent";
         if (_approvalService is null)
         {
             Log($"Send guard denied '{keyCombo}' in {matchedContext}: no approval service configured.");
+            EmitActivity($"Couldn't ask for your OK, so {notDone}.");
             return (false, $"Send guard blocked '{keyCombo}' in {matchedContext} because interactive approval is unavailable.");
         }
 
-        _overlay.ShowActionHud($"Confirm send in {Truncate(matchedContext, 36)}", OverlayAccent.DryRun);
-        EmitActivity($"Waiting for your confirmation to send in {Truncate(matchedContext, 40)}...");
+        _overlay.ShowActionHud("Waiting for your OK", OverlayAccent.DryRun);
+        EmitActivity($"Needs your OK to send in {place.AppName}.");
         Log($"Send guard triggered for '{keyCombo}' in {matchedContext}; awaiting user approval...");
+
+        // In a browser the page names itself, so the card says what it looks like and quotes its title as detail.
+        string why = place.SiteName is null
+            ? $"This would send a message or email in {place.AppName}."
+            : $"This page looks like {place.SiteName}, so this would send a message or email.";
+        string where = place.PageTitle is null
+            ? place.AppName
+            : $"{place.AppName}, on the page titled \"{Truncate(place.PageTitle, 60)}\"";
 
         var decision = await AskUserAsync(
             new ApprovalRequest(
-                Title: "Confirm before sending",
-                RawCommand: $"{actionDescription}\nApp: {matchedContext}",
-                Reason: $"This will send a message or email in {matchedContext}.",
-                TargetPaths: [matchedContext],
+                Title: $"Send this in {place.AppName}?",
+                RawCommand: card.Content,
+                Reason: $"{why}{card.ExtraReason}",
+                TargetPaths: [where],
                 IsReversible: false,
-                TimeoutSeconds: _settings.SendGuardTimeoutSeconds),
+                TimeoutSeconds: _settings.SendGuardTimeoutSeconds,
+                ContentLabel: card.ContentLabel,
+                UndoNote: "Can't be unsent"),
             ct);
 
         if (!decision.Approved)
         {
+            bool timedOut = UserFacingFormatter.IsApprovalTimeout(decision.Source);
             Log($"Send guard DENIED '{keyCombo}' in {matchedContext} ({decision.Source}).");
-            EmitActivity("Send cancelled — left as a draft.");
+            EmitActivity(timedOut ? $"No answer, so {notDone}." : $"Okay \u2014 {notDone}.");
+            _overlay.HideActionHud();
             return (false, $"User denied '{keyCombo}' to send inside {matchedContext} ({decision.Source}). Leave it as a draft or ask the user.");
         }
 
         Log($"Send guard APPROVED '{keyCombo}' in {matchedContext} ({decision.Source}).");
+        EmitActivity("Thanks \u2014 continuing.");
+        _overlay.ShowActionHud("Continuing...", OverlayAccent.Annotation);
         return (true, string.Empty);
     }
 
@@ -3001,7 +3045,7 @@ public sealed class AgentController : IAgentController
             focusedName = (await _uiAutomation.QueryLiveFocusSummaryAsync(ct))?.Name;
         }
 
-        string keyName = key.Trim();
+        string keyName = UserFacingFormatter.FormatKeyForDisplay(key);
         return await CheckCommandSurfaceGuardAsync(
             _windowProbe.GetForeground,
             focusedName,
@@ -3153,7 +3197,7 @@ public sealed class AgentController : IAgentController
             return CommandSurfaceDecision.NotNeeded;
         }
 
-        string keyName = key.Trim();
+        string keyName = UserFacingFormatter.FormatKeyForDisplay(key);
         var decision = await RequestWindowApprovalAsync(
             _windowProbe.GetForeground,
             window,
