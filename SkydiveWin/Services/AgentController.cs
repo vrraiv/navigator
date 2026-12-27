@@ -1490,8 +1490,11 @@ public sealed class AgentController : IAgentController
                                 isError: true, isDone: false, mutated: false);
                         }
                     }
-                    else if (!liveFocus.IsEditable)
+                    else if (!liveFocus.IsEditable
+                             && CommandSurfacePolicy.Classify(_windowProbe.GetForeground()).Kind != CommandSurfaceKind.Terminal)
                     {
+                        // A classic Command Prompt window reports its text area as a non-editable document, so a
+                        // terminal is let through here. The approval card below still decides whether to type.
                         Log($"type_text blocked: current focus {liveFocus.FormatShort()} is not editable.");
                         return TextOutcome(
                             $"Refused type_text: currently focused element is {liveFocus.FormatShort()}, which is not an editable text control. Use type_into_element(element_id, snapshot_id, text) or press Tab to focus an input first. Zero characters were typed.",
@@ -2755,6 +2758,7 @@ public sealed class AgentController : IAgentController
         }
 
         Log($"Input guard: approved for {card.TargetName} ({decision.Source}).");
+        _inputService.ReleaseCommonModifiers();
         EmitActivity("Thanks \u2014 continuing.");
         _overlay.ShowActionHud("Continuing...", OverlayAccent.Annotation);
         return new CommandSurfaceDecision(true, true, string.Empty, window.RootHwnd);
