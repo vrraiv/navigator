@@ -200,69 +200,73 @@ public static class SendGuardPolicy
     /// </summary>
     public static bool TryDescribeMessagingContext(string? processName, string? windowTitle, out MessagingPlace place)
     {
-        string proc = (processName ?? string.Empty).Trim();
-        if (proc.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+        if (!TryMatchMessagingContext(processName, windowTitle, out string proc, out string title, out string? marker))
         {
-            proc = proc[..^4];
+            place = new MessagingPlace("this app", null, null);
+            return false;
         }
 
-        string title = (windowTitle ?? string.Empty).Trim();
-        if (!string.IsNullOrEmpty(proc) && NativeMessagingProcesses.Contains(proc))
-        {
-            place = new MessagingPlace(UserFacingFormatter.FormatAppName(proc), SiteName: null, PageTitle: null);
-            return true;
-        }
-
-        if (!string.IsNullOrEmpty(proc) && BrowserProcesses.Contains(proc) && !string.IsNullOrEmpty(title))
-        {
-            string lowerTitle = title.ToLowerInvariant();
-            foreach (string marker in BrowserMessagingTitleMarkers)
-            {
-                if (lowerTitle.Contains(marker, StringComparison.Ordinal))
-                {
-                    place = new MessagingPlace(
-                        UserFacingFormatter.FormatAppName(proc),
-                        SiteNamesByMarker.GetValueOrDefault(marker, "a mail or chat page"),
-                        title);
-                    return true;
-                }
-            }
-        }
-
-        place = new MessagingPlace("this app", null, null);
-        return false;
+        place = marker is null
+            ? new MessagingPlace(UserFacingFormatter.FormatAppName(proc), SiteName: null, PageTitle: null)
+            : new MessagingPlace(
+                UserFacingFormatter.FormatAppName(proc),
+                SiteNamesByMarker.GetValueOrDefault(marker, "a mail or chat page"),
+                title);
+        return true;
     }
 
     public static bool IsMessagingContext(string? processName, string? windowTitle, out string matchedContext)
     {
-        string proc = (processName ?? string.Empty).Trim();
+        if (!TryMatchMessagingContext(processName, windowTitle, out string proc, out string title, out string? marker))
+        {
+            matchedContext = string.Empty;
+            return false;
+        }
+
+        matchedContext = marker is not null
+            ? $"{proc} tab \"{title}\""
+            : string.IsNullOrEmpty(title) ? proc : $"{proc} ({title})";
+        return true;
+    }
+
+    /// <summary>
+    /// The single test for "is this a mail or chat place". A native app matches by program name; a browser matches
+    /// when its title carries a known marker, which is returned so that callers can say what the page looks like.
+    /// </summary>
+    private static bool TryMatchMessagingContext(
+        string? processName,
+        string? windowTitle,
+        out string proc,
+        out string title,
+        out string? marker)
+    {
+        proc = (processName ?? string.Empty).Trim();
         if (proc.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
         {
             proc = proc[..^4];
         }
 
-        string title = (windowTitle ?? string.Empty).Trim();
+        title = (windowTitle ?? string.Empty).Trim();
+        marker = null;
 
         if (!string.IsNullOrEmpty(proc) && NativeMessagingProcesses.Contains(proc))
         {
-            matchedContext = string.IsNullOrEmpty(title) ? proc : $"{proc} ({title})";
             return true;
         }
 
         if (!string.IsNullOrEmpty(proc) && BrowserProcesses.Contains(proc) && !string.IsNullOrEmpty(title))
         {
             string lowerTitle = title.ToLowerInvariant();
-            foreach (string marker in BrowserMessagingTitleMarkers)
+            foreach (string candidate in BrowserMessagingTitleMarkers)
             {
-                if (lowerTitle.Contains(marker, StringComparison.Ordinal))
+                if (lowerTitle.Contains(candidate, StringComparison.Ordinal))
                 {
-                    matchedContext = $"{proc} tab \"{title}\"";
+                    marker = candidate;
                     return true;
                 }
             }
         }
 
-        matchedContext = string.Empty;
         return false;
     }
 }

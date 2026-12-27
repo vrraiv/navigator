@@ -1830,7 +1830,7 @@ public sealed class AgentController : IAgentController
                     _overlay.ShowTargetHighlight(
                         px,
                         py,
-                        $"{modPrefix}{shownLabel}",
+                        shownLabel.Length > 0 ? $"{modPrefix}{shownLabel}" : string.Empty,
                         clickAccent,
                         durationMs: previewMs + 550);
 

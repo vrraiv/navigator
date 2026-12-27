@@ -123,7 +123,7 @@ public static class UserFacingFormatter
             parts.Add("+");
         }
 
-        return string.Join('+', parts);
+        return parts.Count == 0 ? "a key" : string.Join('+', parts);
     }
 
     /// <summary>

@@ -27,6 +27,7 @@ public sealed partial class InjectionGuardTests
     [InlineData("a", "A")]
     [InlineData("Ctrl++", "Ctrl++")]
     [InlineData("", "a key")]
+    [InlineData("+ +", "a key")]
     public void Keys_AreShownAsAKeyboardLabelsThem(string key, string expected)
     {
         Assert.Equal(expected, UserFacingFormatter.FormatKeyForDisplay(key));
@@ -278,6 +279,13 @@ public sealed partial class InjectionGuardTests
             new FakeWindowProbe(Notepad), approve: true, uia: new FakeUia("notepad", "Untitled"));
 
         Assert.DoesNotContain(run.Shown, line => line.Contains("click_point") || line.Contains("400") || line.Contains("->"));
+
+        // A modifier with no label must not leave a half-finished badge such as "Ctrl+".
+        var held = await RunScenarioAsync(
+            [ToolUse("c", "click_point", """{ "x": 400, "y": 300, "modifiers": ["Ctrl"] }""")],
+            new FakeWindowProbe(Notepad), approve: true, uia: new FakeUia("notepad", "Untitled"));
+        Assert.DoesNotContain(held.Shown, line => line.TrimEnd().EndsWith('+'));
+        Assert.Contains("Ctrl+clicking", held.Shown);
         Assert.DoesNotContain(run.Activities, line => line.Contains("click_point") || line.Contains("400"));
         Assert.Contains("Dragging", run.Shown);
     }
