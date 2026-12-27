@@ -351,6 +351,28 @@ public sealed partial class InjectionGuardTests
     }
 
     [Fact]
+    public async Task ClickPoint_OnAnIconInsideAButton_StillSeesTheButton()
+    {
+        // The smallest element at the point is an unlabelled icon. The button around it carries the label.
+        var run = await RunScenarioAsync(
+            [ToolUse("t_cp", "click_point", """{ "x": 400, "y": 300, "label": "Bin" }""")],
+            new FakeWindowProbe(Browser),
+            approve: false,
+            uia: new FakeUia(
+                "chrome",
+                "Account",
+                [
+                    new UiElementInfo { Id = 3, Name = "Delete account", ControlType = "Button", X = 350, Y = 280, Width = 160, Height = 40 },
+                    new UiElementInfo { Id = 4, Name = "", ControlType = "Image", X = 392, Y = 292, Width = 16, Height = 16 }
+                ],
+                nameUnderPointer: "Account") { ControlTypeUnderPointer = "Document" });
+
+        ApprovalRequest request = Assert.Single(run.Approvals);
+        Assert.Equal("Click \"Delete account\" in Chrome?", request.Title);
+        Assert.Equal(0, run.Input.SuppressedEventCount);
+    }
+
+    [Fact]
     public async Task ConsequentialClicks_CanBeTurnedOffInSettings()
     {
         var run = await RunScenarioAsync(
