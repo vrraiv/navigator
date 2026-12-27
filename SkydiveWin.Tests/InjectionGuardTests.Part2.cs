@@ -65,7 +65,12 @@ public sealed partial class InjectionGuardTests
     [InlineData("Payment methods", "Button", ConsequentialClickKind.None)]
     [InlineData("Allow", "Button", ConsequentialClickKind.Permission)]
     [InlineData("Allow access", "Button", ConsequentialClickKind.Permission)]
-    [InlineData("Accept all", "Button", ConsequentialClickKind.Permission)]
+    [InlineData("Accept terms", "Button", ConsequentialClickKind.Permission)]
+    [InlineData("Accept", "Button", ConsequentialClickKind.None)]                 // cookie banners are left out
+    [InlineData("Accept all", "Button", ConsequentialClickKind.None)]
+    [InlineData("Accept all cookies", "Button", ConsequentialClickKind.None)]
+    [InlineData("Allow cookies", "Button", ConsequentialClickKind.None)]
+    [InlineData("Delete cookies", "Button", ConsequentialClickKind.Destructive)]  // only accepting is left out
     [InlineData("Delete", "MenuItem", ConsequentialClickKind.Destructive)]
     [InlineData("Delete 3 items", "Button", ConsequentialClickKind.Destructive)]
     [InlineData("Delete old backups", "ListItem", ConsequentialClickKind.None)]   // a row, not a button
@@ -311,7 +316,7 @@ public sealed partial class InjectionGuardTests
 
     [Theory]
     [InlineData("Pay $20", "payment")]
-    [InlineData("Accept all", "permission")]
+    [InlineData("Allow access", "permission")]
     public async Task ClickPoint_InRealChrome_UsesTheSnapshotWhenTheLiveReadReturnsTheWholePage(string buttonName, string reasonWord)
     {
         // Found on a live desktop: Chrome answered the read under the pointer with the page itself, so the click on

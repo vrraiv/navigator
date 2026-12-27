@@ -66,6 +66,11 @@ public static class ConsequentialClickPolicy
             return ConsequentialClickKind.None;
         }
 
+        if (IsCookieBannerLabel(normalized))
+        {
+            return ConsequentialClickKind.None;
+        }
+
         if (SendGuardPolicy.IsSendLabel(normalized))
         {
             return ConsequentialClickKind.Submit;
@@ -89,6 +94,17 @@ public static class ConsequentialClickPolicy
 
         return ConsequentialClickKind.None;
     }
+
+    /// <summary>
+    /// Cookie banners are left out by the owner's choice: a card on every site was more noise than it was worth.
+    /// That covers a bare "Accept" or "Accept all", and an accept or allow label that mentions cookies. A bare
+    /// "Accept" on a terms dialog is left out with them, since the label alone cannot tell the two apart.
+    /// "Accept terms", "Allow access" and the like still ask.
+    /// </summary>
+    private static bool IsCookieBannerLabel(string normalizedLabel) =>
+        normalizedLabel is "accept" or "accept all"
+        || ((normalizedLabel.StartsWith("accept", StringComparison.Ordinal) || normalizedLabel.StartsWith("allow", StringComparison.Ordinal))
+            && normalizedLabel.Contains("cookie", StringComparison.Ordinal));
 
     /// <summary>A plain statement about undoing the click, shown on the approval card.</summary>
     public static string UndoNote(ConsequentialClickKind kind) => kind switch
