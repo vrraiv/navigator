@@ -89,7 +89,7 @@ Runtime defaults live in `SkydiveWin/appsettings.json`:
 # 1. Build Release (restores NuGet packages automatically on a fresh checkout)
 dotnet build SkydiveWin.sln -c Release
 
-# 2. Run the headless xUnit test suite (433 tests across Phases 1–7, overlays, escalation, and voice)
+# 2. Run the headless xUnit test suite
 dotnet test SkydiveWin.Tests\SkydiveWin.Tests.csproj -c Release
 
 # 3. Publish & install clickable Navigator.exe to %LocalAppData%\Navigator\app\
