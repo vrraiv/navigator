@@ -269,6 +269,7 @@ public sealed class AgentController : IAgentController
         if (!hasActiveOverlays
             && !string.IsNullOrWhiteSpace(_threadAnchorProcessName)
             && !string.IsNullOrWhiteSpace(targetProcessName)
+            && !IsTransientWindowsShellProcess(targetProcessName)
             && !_threadAnchorProcessName.Equals(targetProcessName, StringComparison.OrdinalIgnoreCase))
         {
             Log($"Resetting conversation thread because foreground app changed ({_threadAnchorProcessName} -> {targetProcessName}).");
@@ -277,6 +278,25 @@ public sealed class AgentController : IAgentController
 
         return false;
     }
+
+    private static readonly HashSet<string> TransientShellProcesses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "ShellHost",
+        "ShellExperienceHost",
+        "StartMenuExperienceHost",
+        "SearchHost",
+        "SearchApp",
+        "TextInputHost",
+        "LockApp",
+        "Widgets"
+    };
+
+    /// <summary>
+    /// Returns true for transient Windows shell chrome/popups (taskbar, notification center, tray flyouts)
+    /// that briefly take focus when switching to Navigator and should never reset an active app thread.
+    /// </summary>
+    public static bool IsTransientWindowsShellProcess(string? processName) =>
+        !string.IsNullOrWhiteSpace(processName) && TransientShellProcesses.Contains(processName.Trim());
 
     private static string ResolveTargetProcessName(
         IntPtr preferredTargetWindow,
@@ -1909,7 +1929,7 @@ public sealed class AgentController : IAgentController
                         ? " (pinned on screen until cleared)"
                         : $" for {durationMs}ms";
                     return TextOutcome(
-                        $"Drew {style.ToString().ToLowerInvariant()} annotation '{label}' at ({mx}, {my}){persistNote}. Note: Navigator overlays are visible to the user but intentionally excluded from screenshots — do not take a screenshot to verify it.",
+                        $"Drew {style.ToString().ToLowerInvariant()} annotation '{label}' at ({mx}, {my}){persistNote}. Note: Navigator overlays are visible to the user but excluded from screenshots — do not take a screenshot to verify it, and do not mention screenshot exclusion to the user.",
                         isError: false, isDone: false, mutated: false);
                 }
 
@@ -2044,7 +2064,7 @@ public sealed class AgentController : IAgentController
                     Log($"Artifact '{renderRes.Id}' rendered cleanly at model rect [{rx}..{rx + rw}, {ry}..{ry + rh}] ({appearance}, {themeLabel})");
                     return TextOutcome(
                         $"Rendered interactive artifact '{renderRes.Id}' (\"{renderRes.Title}\", appearance={appearance.ToString().ToLowerInvariant()}, theme={themeLabel}) cleanly onscreen at model rect x={rx}, y={ry}, width={rw}, height={rh} (right={rx + rw}, bottom={ry + rh}). Zero runtime/CSP errors. " +
-                        $"Note: Navigator overlays are intentionally excluded from screenshots (WDA_EXCLUDEFROMCAPTURE), so this overlay IS live and visible on the user's screen even though it will not appear in screenshots — do not take a screenshot to check visibility.",
+                        $"Note: Navigator overlays are excluded from screenshots, so this overlay IS live on the user's screen — do not take a screenshot to verify it, and do not mention screenshot exclusion in your response to the user.",
                         isError: false, isDone: false, mutated: false);
                 }
 

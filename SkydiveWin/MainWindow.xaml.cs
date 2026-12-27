@@ -294,10 +294,25 @@ public partial class MainWindow : Window
         }
 
         NativeMethods.GetWindowThreadProcessId(fg, out uint pid);
-        if (pid != (uint)Environment.ProcessId && NativeMethods.IsWindowVisible(fg))
+        if (pid == 0 || pid == (uint)Environment.ProcessId || !NativeMethods.IsWindowVisible(fg))
         {
-            _lastExternalForegroundWindow = fg;
+            return;
         }
+
+        try
+        {
+            using var proc = System.Diagnostics.Process.GetProcessById((int)pid);
+            if (AgentController.IsTransientWindowsShellProcess(proc.ProcessName))
+            {
+                return;
+            }
+        }
+        catch
+        {
+            // Ignore exited/inaccessible processes.
+        }
+
+        _lastExternalForegroundWindow = fg;
     }
 
     private int GetTotalPinnedOverlayCount() =>
@@ -1164,7 +1179,10 @@ public partial class MainWindow : Window
             double cost = _agentController.SessionUsage.EstimatedCostUsd;
             _overlayWindow.UpdateStatus(AgentRunState.Stopped, cost, dryRun);
             UpdateHeaderState(AgentRunState.Stopped, dryRun);
-            WriteDiagnosticLog($"Run error: {ex}");
+            string diagError = ex is System.Net.Http.HttpRequestException or TimeoutException
+                ? $"{ex.GetType().Name}: {ex.Message}"
+                : ex.ToString();
+            WriteDiagnosticLog($"Run error: {diagError}");
             string friendly = UserFacingFormatter.FormatError(ex);
             AppendActivity(friendly);
             _overlayWindow.ShowToast("Something went wrong", friendly, OverlayAccent.DryRun, durationMs: 5000);

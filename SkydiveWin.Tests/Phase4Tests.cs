@@ -231,6 +231,85 @@ public sealed class Phase4Tests
         Assert.Contains("margin_note", styleEnum);
         Assert.Contains("underline", styleEnum);
         Assert.Contains("bracket", styleEnum);
+        Assert.Contains("do not mention screenshot exclusion", sysText, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData("ShellHost", true)]
+    [InlineData("ShellExperienceHost", true)]
+    [InlineData("SearchHost", true)]
+    [InlineData("TextInputHost", true)]
+    [InlineData("Acrobat", false)]
+    [InlineData("chrome", false)]
+    [InlineData("Code", false)]
+    public void AgentController_IdentifiesTransientWindowsShellProcesses(string processName, bool expectedTransient)
+    {
+        Assert.Equal(expectedTransient, AgentController.IsTransientWindowsShellProcess(processName));
+    }
+
+    [Fact]
+    public void VoiceService_SilenceFloorRejectsRoomNoiseTapAndAcceptsSpeech()
+    {
+        // -52.7 dBFS peak (~0.0023 linear) should be rejected as ambient noise
+        Assert.False(VoiceService.IsAboveSpeechSilenceFloor(0.0023f));
+        Assert.False(VoiceService.IsAboveSpeechSilenceFloor(0.0040f));
+        // Real speech peak (~-28 dBFS = 0.04 linear) passes cleanly
+        Assert.True(VoiceService.IsAboveSpeechSilenceFloor(0.04f));
+    }
+
+    [Fact]
+    public async Task ClaudeAgentClient_RetriesOnceOnTransientHttpRequestException()
+    {
+        int calls = 0;
+        var handler = new TransientFailOnceHandler(() =>
+        {
+            calls++;
+            if (calls == 1)
+            {
+                throw new HttpRequestException("No such host is known. (api.anthropic.com:443)");
+            }
+
+            return """
+            {
+              "id": "msg_retry_ok",
+              "type": "message",
+              "role": "assistant",
+              "stop_reason": "end_turn",
+              "content": [{ "type": "text", "text": "Recovered after DNS blip." }],
+              "usage": { "input_tokens": 100, "output_tokens": 10 }
+            }
+            """;
+        });
+
+        using var client = new ClaudeAgentClient(handler);
+        var history = new List<JsonObject>
+        {
+            new()
+            {
+                ["role"] = "user",
+                ["content"] = new JsonArray { new JsonObject { ["type"] = "text", ["text"] = "ping" } }
+            }
+        };
+
+        var res = await client.SendTurnAsync("sk-ant-test", "claude-haiku-5-5", history, 1408, 792, "low", CancellationToken.None);
+        Assert.Equal(2, calls);
+        Assert.Single(res.TextBlocks);
+        Assert.Equal("Recovered after DNS blip.", res.TextBlocks[0]);
+    }
+
+    private sealed class TransientFailOnceHandler : HttpMessageHandler
+    {
+        private readonly Func<string> _responder;
+        public TransientFailOnceHandler(Func<string> responder) => _responder = responder;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            string body = _responder();
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(body, Encoding.UTF8, "application/json")
+            });
+        }
     }
 
     [Fact]

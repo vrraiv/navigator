@@ -152,6 +152,12 @@ public sealed class ClaudeAgentClient : IDisposable
                 {
                     throw new TimeoutException("Assistant request timed out waiting for response headers.");
                 }
+                catch (HttpRequestException) when (attempt == 1 && !cancellationToken.IsCancellationRequested)
+                {
+                    // Retry once after brief DNS / Wi-Fi / socket blips before surfacing a network error.
+                    await Task.Delay(1500, cancellationToken);
+                    continue;
+                }
             }
 
             using (response)
@@ -796,7 +802,7 @@ public sealed class ClaudeAgentClient : IDisposable
             5. VISUAL ANNOTATIONS, OVERLAY VISIBILITY & SELECTED AREAS:
                - Call `screenshot` if a screenshot was omitted as unchanged and you explicitly need a fresh image.
                - Use `draw_annotation` when asked to highlight, underline, bracket, point out, spotlight, or place click-through `margin_note` explanations on screen (documents, papers, tables, charts, images, UI controls) without clicking. Set `persist: true` so annotations stay pinned on screen (tracking window movement) until the user clears them. For static text/margin notes over a PDF or article, prefer `style: "margin_note"` with optional `(from_x, from_y)` pointing to the equation or sentence — it renders with paper-adaptive ink styling and zero window chrome! Call `clear_annotations` when asked to remove pinned highlights.
-               - IMPORTANT — OVERLAY VISIBILITY IN SCREENSHOTS: All Navigator onscreen artifacts (`render_artifact`) and annotations (`draw_annotation`) are intentionally excluded from screen captures so they never obstruct your view of the user's apps. They ARE live and visible on the user's display! NEVER call `screenshot` to check if an artifact or annotation appeared, NEVER re-render just because it is not visible in a screenshot, and NEVER tell the user it failed to show when the tool reported success.
+               - IMPORTANT — OVERLAY VISIBILITY IN SCREENSHOTS: All Navigator onscreen artifacts (`render_artifact`) and annotations (`draw_annotation`) are intentionally excluded from screen captures so they never obstruct your view of the user's apps. They ARE live and visible on the user's display! NEVER call `screenshot` to check if an artifact or annotation appeared, NEVER re-render just because it is not visible in a screenshot, NEVER tell the user it failed to show when the tool reported success, and do not mention screenshot exclusion in your final summary to the user.
                - When the user selected a specific screen area, you also receive a crisp high-resolution crop of that region with its full-screen coordinate bounds — use it to read fine details and place annotations accurately in full-screen {dims} coordinates.
             {artifactGuidance}6. Call `done` with a concise, plain-English summary (no internal tool names, pixel coordinates, or technical IDs) as soon as the user's instruction is satisfied, or stop and explain if an unauthorized sensitive confirmation (passwords, payments, sending external messages unless requested, irreversible deletions) is encountered.
             """;

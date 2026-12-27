@@ -35,6 +35,10 @@ public sealed class VoiceService : IDisposable
     /// figure is for PyTorch). 3800 MB (~4 GB) leaves generous headroom for 6 GB RTX 3060 laptops.
     /// </summary>
     public const long FullTurboMinVramMb = 3800;
+    public const float MinSpeechPeakThreshold = 0.0055f; // ~ -45.2 dBFS; blocks accidental room-noise taps
+
+    public static bool IsAboveSpeechSilenceFloor(float peakBeforeNorm) =>
+        peakBeforeNorm >= MinSpeechPeakThreshold;
     public const long QuantizedTurboMinVramMb = 2200;
 
     private const int MaxDownloadAttempts = 3;
@@ -322,9 +326,9 @@ public sealed class VoiceService : IDisposable
         }
 
         float[] samples = PreprocessAudioTo16kFloat(pcmBytes, captureSampleRate, out float peakBeforeNorm);
-        if (peakBeforeNorm < 0.002f)
+        if (!IsAboveSpeechSilenceFloor(peakBeforeNorm))
         {
-            Log($"Audio too quiet (peak {LinearToDbfs(peakBeforeNorm):F1} dBFS); check microphone input.");
+            Log($"Audio too quiet (peak {LinearToDbfs(peakBeforeNorm):F1} dBFS); ignoring silence/noise.");
             return string.Empty;
         }
 

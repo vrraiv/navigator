@@ -3,12 +3,14 @@
     Publishes Navigator to %LocalAppData%\Navigator\app\ and creates clickable Desktop & Start Menu shortcuts.
 .EXAMPLE
     .\scripts\install-local.ps1
+    .\scripts\install-local.ps1 -Verify
     .\scripts\install-local.ps1 -SkipDesktopShortcut
     .\scripts\install-local.ps1 -Uninstall
 #>
 [CmdletBinding()]
 param(
     [switch]$SkipDesktopShortcut,
+    [switch]$Verify,
     [switch]$Uninstall
 )
 
@@ -96,4 +98,19 @@ if (-not $SkipDesktopShortcut) {
 Write-Host ''
 Write-Host "Installed Navigator to: $exePath"
 Write-Host "Working directory:      $workingDir"
+
+if ($Verify) {
+    Write-Host 'Running post-install --verify-overlay self-check...'
+    $verifyOut = Join-Path ([System.IO.Path]::GetTempPath()) 'navigator-install-verify.txt'
+    Remove-Item $verifyOut -ErrorAction SilentlyContinue
+    $proc = Start-Process -FilePath $exePath -ArgumentList '--verify-overlay', '--verify-out', $verifyOut -Wait -PassThru
+    if (Test-Path $verifyOut) {
+        Get-Content $verifyOut | Select-String -Pattern 'AllPassed|LiveWebView2'
+        Remove-Item $verifyOut -ErrorAction SilentlyContinue
+    }
+    if ($proc.ExitCode -ne 0) {
+        throw "Installed binary verification failed with exit code $($proc.ExitCode)"
+    }
+}
+
 Write-Host 'You can now launch Navigator from your Desktop or Start Menu.'

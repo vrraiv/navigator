@@ -25,9 +25,9 @@ Navigator is a native Windows 11 desktop assistant built with .NET 8 and WPF, in
 - **Rolling multi-turn threads & opt-in model escalation (`AgentController`):** Follow-ups (*"Add a K slider to that chart"*, *"Try again, I missed the approval"*) preserve append-only conversation history, signed `thinking`/`redacted_thinking` blocks, prompt cache breakpoints, and server-side `clear_tool_uses_20250919` context editing — with safe rollback on mid-stream cancellation and `is_error` recovery on mid-tool cancellation. If the default model hits `EscalationFailureThreshold` consecutive stalled/error turns, Navigator can prompt to escalate to `EscalationModel` (default `claude-sonnet-4-6`) with a clean thinking-free handoff and accurate per-model billing. Start a fresh thread anytime via the `+` button in the header bar.
 
 ### 4. Onscreen Annotations & Sandboxed Interactive Artifacts
-- **Sticky click-through annotations (`OverlayWindow`):** Draws translucent highlights, boxes, arrows, spotlights, and floating callout cards (`draw_annotation`) that follow anchored windows via Win32 `SetWinEventHook` (`WindowAnchorTracker`), hide when minimized, and dismiss via the floating `AnnotationDismissBar` or `Ctrl+Shift+C`. Press `Ctrl+Alt+S` to lasso a specific screen area.
-- **Onscreen interactive WebView2 artifacts (`render_artifact`):** Renders interactive HTML/CSS/SVG/Canvas/JS visualizations directly beside your active window inside an opaque-origin `<iframe sandbox="allow-scripts" srcdoc>` with strict CSP, WebRTC blocking, and zero external internet access.
-- **Bundled offline KaTeX & `NavChart` + Save as HTML:** Ships MIT-licensed KaTeX v0.16.11 (CSS/JS + 20 WOFF2 math fonts) and `nav-chart.js` (responsive dark-mode SVG line/bar/scatter charts) locally over a locked-down `https://navigator.local` virtual host. Click the native **Save (`⬇`)** button in any widget header to export a self-contained, sandboxed standalone `.html` file with all vendor assets and fonts inlined.
+- **Sticky click-through annotations (`OverlayWindow`):** Draws translucent highlights, boxes, arrows, spotlights, floating callouts, and paper-adaptive `margin_note` (left accent bar + optional curved Bezier leader line), `underline`, and `bracket` styles (`draw_annotation`) that follow anchored windows via Win32 `SetWinEventHook` (`WindowAnchorTracker`), hide when minimized, and dismiss via the floating `AnnotationDismissBar` or `Ctrl+Shift+C`. Press `Ctrl+Alt+S` to lasso a specific screen area.
+- **Chromeless, paper-adaptive WebView2 artifacts (`render_artifact`):** Hosts interactive HTML/CSS/SVG/Canvas/JS visualizations via DirectComposition `WebView2CompositionControl` (`AllowsTransparency="True"`) inside an opaque-origin `<iframe sandbox="allow-scripts" srcdoc>` with strict CSP, WebRTC blocking, and zero external internet access. Defaults to `appearance: "margin"` and `theme: "auto"` — sampling the median background color behind the placement rect so overlays blend seamlessly into white PDFs or dark IDEs with hover-only controls (`⠿` drag, `⬇` save, `📌` pin, `✕` close), plus optional `floating` glass card and compact `window` modes.
+- **Bundled offline KaTeX & theme-aware `NavChart` + Save as HTML:** Ships MIT-licensed KaTeX v0.16.11 (CSS/JS + 20 WOFF2 math fonts) and `nav-chart.js` (auto light/dark SVG line/bar/scatter charts) locally over a locked-down `https://navigator.local` virtual host. Click **Save (`⬇`)** to export a self-contained, sandboxed standalone `.html` file with all vendor assets and fonts inlined.
 - **Safe click-triggered widget bridge (`WidgetBridgePolicy`):** Interactive widget buttons can call `NavigatorBridge.copyText(text)` (trailing newlines stripped, 16 KB cap, capture-excluded confirmation dialog for multi-line text, 60-char toast preview) or `NavigatorBridge.pulseHighlight(...)` (strictly clamped to the anchored window and tagged with `[WidgetTitle]`). Direct keystroke injection from widgets is intentionally excluded.
 
 ### 5. Zero-Token Screen Watchers & Reusable Voice Routines
@@ -39,9 +39,9 @@ Navigator is a native Windows 11 desktop assistant built with .NET 8 and WPF, in
 ## Prerequisites & Configuration
 
 - **OS:** Windows 10 (2004+) or Windows 11 (designed for single-display primary monitor setups, including 4K high-DPI displays).
-- **SDK:** .NET 8 Windows Desktop SDK (`net8.0-windows`).
+- **SDK:** .NET 8 Windows Desktop SDK (`net8.0-windows10.0.17763.0`).
 - **WebView2 Runtime:** Microsoft Edge WebView2 Runtime (pre-installed on Windows 11; interactive artifacts gracefully omit themselves if absent).
-- **API Key:** Set `ANTHROPIC_API_KEY` in your environment or a `.env` file in the repository root:
+- **API Key:** Set `ANTHROPIC_API_KEY` in your environment, a `.env` file in the repository root, or `%LocalAppData%\Navigator\.env`:
 
 ```powershell
 $env:ANTHROPIC_API_KEY = "sk-ant-..."
@@ -76,23 +76,24 @@ Runtime defaults live in `SkydiveWin/appsettings.json`:
 
 ---
 
-## Building, Testing, and Verification
+## Building, Testing, and Fresh-Checkout Install
 
 ```powershell
-# Build Release
+# 1. Build Release (restores NuGet packages automatically on a fresh checkout)
 dotnet build SkydiveWin.sln -c Release
 
-# Run the headless xUnit test suite (191 tests across Phases 1–7, escalation, and voice hardware)
+# 2. Run the headless xUnit test suite (204 tests across Phases 1–7, overlays, escalation, and voice)
 dotnet test SkydiveWin.Tests\SkydiveWin.Tests.csproj -c Release
 
-# Run the native Win32/WPF/WebView2 self-verification suite
-SkydiveWin\bin\Release\net8.0-windows\Navigator.exe --verify-overlay
+# 3. Publish & install clickable Navigator.exe to %LocalAppData%\Navigator\app\
+#    with Desktop + Start Menu shortcuts (and optional live --verify-overlay check)
+.\scripts\install-local.ps1 -Verify
 
-# Launch Navigator directly from source
+# Or launch directly from source without installing
 dotnet run --project SkydiveWin -c Release
 
-# Or install a clickable binary to %LocalAppData%\Navigator\app\ + Desktop & Start Menu shortcuts
-.\scripts\install-local.ps1
+# Uninstall local binary & shortcuts cleanly
+.\scripts\install-local.ps1 -Uninstall
 ```
 
 ---
