@@ -27,9 +27,17 @@
     <PackageReference Include="NAudio" Version="2.2.1" />
     <PackageReference Include="Whisper.net" Version="1.9.6" />
     <PackageReference Include="Whisper.net.Runtime" Version="1.9.6" />
-    <PackageReference Include="Whisper.net.Runtime.Cuda" Version="1.9.6" />
-    <PackageReference Include="Whisper.net.Runtime.Cuda12" Version="1.9.6" />
+    <PackageReference Include="Whisper.net.Runtime.Cuda.Windows" Version="1.9.6" />
+    <PackageReference Include="Whisper.net.Runtime.Cuda12.Windows" Version="1.9.6" />
     <PackageReference Include="Whisper.net.Runtime.Vulkan" Version="1.9.6" />
   </ItemGroup>
+
+  <!-- Whisper.net packages copy natives for every platform regardless of RuntimeIdentifier. Publish only win-x64. -->
+  <Target Name="ExcludeForeignWhisperNatives" AfterTargets="ComputeResolvedFilesToPublishList" Condition="'$(RuntimeIdentifier)' == 'win-x64'">
+    <ItemGroup>
+      <_ForeignNative Include="@(ResolvedFileToPublish)" Condition="$([System.String]::Copy('%(ResolvedFileToPublish.RelativePath)').Replace('\','/').StartsWith('runtimes/')) And !$([System.String]::Copy('%(ResolvedFileToPublish.RelativePath)').Replace('\','/').Contains('/win-x64/'))" />
+      <ResolvedFileToPublish Remove="@(_ForeignNative)" />
+    </ItemGroup>
+  </Target>
 
 </Project>

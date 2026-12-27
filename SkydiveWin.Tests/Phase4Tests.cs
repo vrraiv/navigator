@@ -3,6 +3,7 @@ using System.Net.Http;
 using System.Text;
 using System.Text.Json.Nodes;
 using System.Windows;
+using System.Windows.Threading;
 using SkydiveWin.Models;
 using SkydiveWin.Services;
 using Xunit;
@@ -659,6 +660,45 @@ public sealed class Phase4Tests
         public Task<UiSettleResult> WaitForUiSettleDetailedAsync(int initialDelayMs, int maxWaitMs, CancellationToken cancellationToken, double settleThreshold = 0.0020) =>
             Task.FromResult(new UiSettleResult(0.0, true, 150));
         public Task<double> WaitForUiSettleAsync(int initialDelayMs, int maxWaitMs, CancellationToken cancellationToken, double settleThreshold = 0.0020) => Task.FromResult(0.0);
+    }
+
+    [Fact]
+    public async Task ArtifactWidgetManager_WithoutGraphicsDevice_FailsCleanlyWithoutOpeningAWindow()
+    {
+        var ready = new TaskCompletionSource<Dispatcher>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var thread = new Thread(() =>
+        {
+            ready.SetResult(Dispatcher.CurrentDispatcher);
+            Dispatcher.Run();
+        }) { IsBackground = true };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        Dispatcher dispatcher = await ready.Task;
+
+        try
+        {
+            ArtifactWidgetManager manager = await dispatcher.InvokeAsync(
+                () => new ArtifactWidgetManager(dispatcher, canCreateGraphicsDevice: () => false));
+            Assert.False(manager.IsDisplayAvailable);
+
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            ArtifactRenderResult result = await manager.RenderArtifactAsync(
+                new ArtifactRenderRequest("no-display", "No Display", "<div>hi</div>", null, null, 380, 280, IntPtr.Zero),
+                cts.Token);
+
+            Assert.False(result.Success);
+            Assert.Equal(0, manager.ActiveArtifactCount);
+            if (manager.IsRuntimeAvailable)
+            {
+                Assert.Contains("active display", result.ErrorMessage);
+            }
+
+            await dispatcher.InvokeAsync(manager.Dispose);
+        }
+        finally
+        {
+            dispatcher.InvokeShutdown();
+        }
     }
 
     private sealed class Phase4FakeUia : IUiAutomationService

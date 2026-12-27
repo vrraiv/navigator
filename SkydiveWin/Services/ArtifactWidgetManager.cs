@@ -23,6 +23,7 @@ public sealed class ArtifactWidgetManager : IArtifactPresenter, IDisposable
     private readonly Dispatcher _dispatcher;
     private readonly WindowAnchorTracker _anchorTracker;
     private readonly bool _ownsAnchorTracker;
+    private readonly Func<bool> _canCreateGraphicsDevice;
     private readonly List<ArtifactWidgetWindow> _openWidgets = new();
     private readonly ConcurrentDictionary<IntPtr, byte> _openWidgetHandles = new();
     private IOverlayPresenter? _overlayPresenter;
@@ -31,12 +32,23 @@ public sealed class ArtifactWidgetManager : IArtifactPresenter, IDisposable
     private bool _disposed;
 
     public bool IsRuntimeAvailable { get; }
+
+    /// <summary>
+    /// False while no Direct3D 9 device can be created, such as in a disconnected Remote Desktop session.
+    /// Evaluated per call because the display can attach or detach while Navigator runs.
+    /// </summary>
+    public bool IsDisplayAvailable => _canCreateGraphicsDevice();
+
     public int ActiveArtifactCount => _openWidgets.Count;
     public event Action<int>? ActiveArtifactCountChanged;
 
-    public ArtifactWidgetManager(Dispatcher dispatcher, WindowAnchorTracker? sharedAnchorTracker = null)
+    public ArtifactWidgetManager(
+        Dispatcher dispatcher,
+        WindowAnchorTracker? sharedAnchorTracker = null,
+        Func<bool>? canCreateGraphicsDevice = null)
     {
         _dispatcher = dispatcher;
+        _canCreateGraphicsDevice = canCreateGraphicsDevice ?? Direct3D9Probe.CanCreateDevice;
         IsRuntimeAvailable = CheckWebView2RuntimeAvailable();
         _ownsAnchorTracker = sharedAnchorTracker is null;
         _anchorTracker = sharedAnchorTracker ?? new WindowAnchorTracker();
@@ -130,6 +142,15 @@ public sealed class ArtifactWidgetManager : IArtifactPresenter, IDisposable
             if (_disposed)
             {
                 return new ArtifactRenderResult(false, id, title, 0, 0, 0, 0, Array.Empty<string>(), "Navigator is closing.");
+            }
+
+            // Creating a widget window without a Direct3D 9 device crashes the process from inside WebView2's Loaded handler.
+            bool isOpen = _openWidgets.Any(w => w.WidgetId.Equals(id, StringComparison.OrdinalIgnoreCase));
+            if (!isOpen && !IsDisplayAvailable)
+            {
+                return new ArtifactRenderResult(
+                    false, id, title, 0, 0, 0, 0, Array.Empty<string>(),
+                    "Interactive views need an active display. The Windows session appears to be locked or disconnected; sign in and try again.");
             }
 
             CoreWebView2Environment env;

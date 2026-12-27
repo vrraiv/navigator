@@ -391,7 +391,7 @@ public partial class App : Application
                       && inputStructSizeOk
                       && dryRunLoopOk
                       && liveDynamicFormOk
-                      && liveArtifactOk;
+                      && liveArtifactOk != false;
 
         var report = string.Join(Environment.NewLine, new[]
         {
@@ -409,7 +409,7 @@ public partial class App : Application
             $"SendInputStructSizeOk={inputStructSizeOk} ({InputService.NativeInputStructByteSize} bytes)",
             $"DryRunLoopPromptCacheAndContextMgmtOk={dryRunLoopOk} (turns={capturedRequests}, disableParallel={disableParallelVerified}, contextMgmt={contextMgmtVerified}, thinkingPreserved={thinkingPreservedInHistory})",
             $"DynamicShiftedFormAndFocusGateOk={liveDynamicFormOk} ({dynamicFormDetail})",
-            $"LiveWebView2ArtifactSmokeOk={liveArtifactOk} ({artifactDetail})"
+            $"LiveWebView2ArtifactSmokeOk={liveArtifactOk?.ToString() ?? "Skipped"} ({artifactDetail})"
         });
 
         string? outFile = args
@@ -605,11 +605,17 @@ public partial class App : Application
         }
     }
 
-    private static async Task<(bool Passed, string Detail)> VerifyLiveWebView2ArtifactSmokeAsync(ArtifactWidgetManager manager)
+    /// <summary>Passed is null when the check could not run on this machine or session.</summary>
+    private static async Task<(bool? Passed, string Detail)> VerifyLiveWebView2ArtifactSmokeAsync(ArtifactWidgetManager manager)
     {
         if (!manager.IsRuntimeAvailable)
         {
-            return (true, "WebView2 Runtime not installed; skipped");
+            return (null, "WebView2 Runtime not installed");
+        }
+
+        if (!manager.IsDisplayAvailable)
+        {
+            return (null, "no Direct3D 9 device; session locked or disconnected");
         }
 
         try

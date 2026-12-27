@@ -39,7 +39,7 @@ Navigator is a native Windows 11 desktop assistant built with .NET 8 and WPF, in
 ## Prerequisites & Configuration
 
 - **OS:** Windows 10 (2004+) or Windows 11 (designed for single-display primary monitor setups, including 4K high-DPI displays).
-- **SDK:** .NET 8 Windows Desktop SDK (`net8.0-windows10.0.17763.0`).
+- **SDK:** .NET 8 SDK or later, needed only to build (`net8.0-windows10.0.17763.0`). The installed app carries its own .NET runtime.
 - **WebView2 Runtime:** Microsoft Edge WebView2 Runtime (pre-installed on Windows 11; interactive artifacts gracefully omit themselves if absent).
 - **API Key:** Set `ANTHROPIC_API_KEY` in your environment, a `.env` file in the repository root, or `%LocalAppData%\Navigator\.env`:
 
@@ -82,7 +82,7 @@ Runtime defaults live in `SkydiveWin/appsettings.json`:
 # 1. Build Release (restores NuGet packages automatically on a fresh checkout)
 dotnet build SkydiveWin.sln -c Release
 
-# 2. Run the headless xUnit test suite (204 tests across Phases 1–7, overlays, escalation, and voice)
+# 2. Run the headless xUnit test suite (205 tests across Phases 1–7, overlays, escalation, and voice)
 dotnet test SkydiveWin.Tests\SkydiveWin.Tests.csproj -c Release
 
 # 3. Publish & install clickable Navigator.exe to %LocalAppData%\Navigator\app\
@@ -95,6 +95,12 @@ dotnet run --project SkydiveWin -c Release
 # Uninstall local binary & shortcuts cleanly
 .\scripts\install-local.ps1 -Uninstall
 ```
+
+The script publishes a self-contained app, so that the install is the same on every device regardless of which .NET runtimes are present or where they are. Only the build step needs an SDK, for which the script uses the first `dotnet` that has an SDK: the one on `PATH`, then `%LocalAppData%\Microsoft\dotnet`, then `%ProgramFiles%\dotnet`.
+
+Because each install replaces the app folder and carries over only `.env` and `logs\`, changes to runtime defaults belong in `SkydiveWin/appsettings.json`, not in the installed copy.
+
+The interactive widget check in `-Verify` needs an active display, which is why it is reported as `Skipped` rather than passed in a locked or disconnected Remote Desktop session.
 
 ---
 
