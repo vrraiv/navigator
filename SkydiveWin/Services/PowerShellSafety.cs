@@ -49,17 +49,7 @@ public static class PowerShellSafety
         var lines = new List<string>(paths.Count);
         foreach (string path in paths)
         {
-            bool folder;
-            try
-            {
-                folder = isDirectory(path);
-            }
-            catch
-            {
-                folder = false;
-            }
-
-            // Show the resolved path, not the string as the model wrote it.
+            // Show the resolved path, not the string as the model wrote it, and test that same path for being a folder.
             string shown = path;
             try
             {
@@ -68,6 +58,16 @@ public static class PowerShellSafety
             catch
             {
                 // Keep the raw string; validation rejects it later.
+            }
+
+            bool folder;
+            try
+            {
+                folder = isDirectory(shown);
+            }
+            catch
+            {
+                folder = false;
             }
 
             anyFolder |= folder;

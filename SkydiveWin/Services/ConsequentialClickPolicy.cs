@@ -90,6 +90,15 @@ public static class ConsequentialClickPolicy
         return ConsequentialClickKind.None;
     }
 
+    /// <summary>A plain statement about undoing the click, shown on the approval card.</summary>
+    public static string UndoNote(ConsequentialClickKind kind) => kind switch
+    {
+        ConsequentialClickKind.Payment => "Payments may not be reversible",
+        ConsequentialClickKind.Permission => "Permissions can be hard to take back",
+        ConsequentialClickKind.Submit => "Can't be taken back once it's sent",
+        _ => "May not be reversible"
+    };
+
     public static string Describe(ConsequentialClickKind kind) => kind switch
     {
         ConsequentialClickKind.Payment => "This looks like a payment or purchase.",

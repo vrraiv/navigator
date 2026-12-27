@@ -52,12 +52,13 @@ public sealed class AgentController : IAgentController
     private readonly ClaudeAgentClient _claudeClient;
     private readonly IApprovalService? _approvalService;
     private readonly IWindowProbe _windowProbe;
+    private (AgentRunState State, bool DryRun) _lastEmittedState = (AgentRunState.Idle, false);
 
     // Set once query_powershell has returned local data in this conversation; the model still holds it in history.
     private bool _threadReadLocalData;
 
-    // Windows the user has allowed typing into after such a read. Cleared on every new user request.
-    private readonly HashSet<IntPtr> _egressApprovedWindows = new();
+    // Pages (window plus title) the user has allowed typing into after such a read. Cleared on every new user request.
+    private readonly HashSet<(IntPtr Window, string Title)> _egressApprovedPages = new();
 
     // Items passed to recycle_files since the user's last request, so small batches add up to the approval threshold.
     private int _recycleItemsThisRequest;
@@ -168,7 +169,7 @@ public sealed class AgentController : IAgentController
         _threadAnchorProcessName = string.Empty;
         _threadActiveModel = string.Empty;
         _threadReadLocalData = false;
-        _egressApprovedWindows.Clear();
+        _egressApprovedPages.Clear();
         _activeZoom = null;
         _motionAbortTracker = default;
         if (hadThread && !string.IsNullOrWhiteSpace(reason))
@@ -197,7 +198,7 @@ public sealed class AgentController : IAgentController
         }
 
         bool isFollowUp = _threadHistory is { Count: > 0 };
-        _egressApprovedWindows.Clear();
+        _egressApprovedPages.Clear();
         _recycleItemsThisRequest = 0;
         if (!isFollowUp)
         {
@@ -978,7 +979,7 @@ public sealed class AgentController : IAgentController
                         {
                             _overlay.ShowActionHud($"Switch to {toFriendly}?", OverlayAccent.Annotation);
                             EmitActivity($"Hit {escalationTracker.ConsecutiveStallTurns} retries — asking to switch to {toFriendly}...");
-                            var escDecision = await _approvalService.RequestApprovalAsync(
+                            var escDecision = await AskUserAsync(
                                 new ApprovalRequest(
                                     Title: $"Switch to {toFriendly}?",
                                     RawCommand: $"Switch from {fromFriendly} to {toFriendly} for the remainder of this task.\nEstimated cost: {ModelEscalationTracker.FormatCostGuidance(_settings.EscalationModel)}.",
@@ -1217,7 +1218,7 @@ public sealed class AgentController : IAgentController
                                 isError: true, isDone: false, mutated: false);
                         }
 
-                        var clickSurface = await CheckClickCommandSurfaceGuardAsync(button, postPreview.PhysicalClickX, postPreview.PhysicalClickY, ct);
+                        var clickSurface = await CheckClickCommandSurfaceGuardAsync(button, postPreview.PhysicalClickX, postPreview.PhysicalClickY, postPreview.ElementLabel, ct);
                         if (!clickSurface.Allowed)
                         {
                             return TextOutcome(clickSurface.Note, isError: true, isDone: false, mutated: false);
@@ -1273,7 +1274,7 @@ public sealed class AgentController : IAgentController
                     var sensitiveTarget = SensitiveFieldPolicy.Classify(resolved.IsPassword, resolved.ElementLabel);
                     if (sensitiveTarget != SensitiveFieldKind.None)
                     {
-                        Log($"type_into_element #{elementId} refused: {sensitiveTarget} field.");
+                        NoteSensitiveFieldSkipped(sensitiveTarget, $"type_into_element #{elementId}");
                         return TextOutcome(
                             $"{SensitiveFieldPolicy.RefusalMessage(sensitiveTarget)} Zero characters were typed.",
                             isError: true, isDone: false, mutated: false);
@@ -1389,7 +1390,7 @@ public sealed class AgentController : IAgentController
                     var sensitiveFocus = SensitiveFieldPolicy.Classify(focusCheck.ActualFocus?.IsPassword == true, focusCheck.ActualFocus?.Name);
                     if (sensitiveFocus != SensitiveFieldKind.None)
                     {
-                        Log($"type_into_element #{elementId} refused after focus: {sensitiveFocus} field.");
+                        NoteSensitiveFieldSkipped(sensitiveFocus, $"type_into_element #{elementId} (after focus)");
                         return TextOutcome(
                             $"{SensitiveFieldPolicy.RefusalMessage(sensitiveFocus)} Zero characters were typed.",
                             isError: true, isDone: false, mutated: true, requestFreshScreenshot: true);
@@ -1515,6 +1516,17 @@ public sealed class AgentController : IAgentController
                             isError: false, isDone: false, mutated: false);
                     }
 
+                    // Password and card fields are refused before any card could show the text.
+                    var liveFocus = await _uiAutomation.QueryLiveFocusSummaryAsync(ct);
+                    var sensitiveFocus = SensitiveFieldPolicy.Classify(liveFocus?.IsPassword == true, liveFocus?.Name, expectedFocus);
+                    if (sensitiveFocus != SensitiveFieldKind.None)
+                    {
+                        NoteSensitiveFieldSkipped(sensitiveFocus, "type_text");
+                        return TextOutcome(
+                            $"{SensitiveFieldPolicy.RefusalMessage(sensitiveFocus)} Zero characters were typed.",
+                            isError: true, isDone: false, mutated: false);
+                    }
+
                     // When the send guard shows its card for this text, the data-leaving card is not shown as well.
                     bool newlineConfirmedBySendGuard = SendGuardPolicy.TextContainsLineBreak(text) && SendGuardWouldAsk(uiContext);
 
@@ -1532,7 +1544,6 @@ public sealed class AgentController : IAgentController
                         }
                     }
 
-                    var liveFocus = await _uiAutomation.QueryLiveFocusSummaryAsync(ct);
                     if (liveFocus is null)
                     {
                         // Fail closed whenever expected_focus was requested, or unless the active window is a console/terminal without UIA focus nodes
@@ -1570,15 +1581,6 @@ public sealed class AgentController : IAgentController
                                 $"Refused type_text: expected focus matching \"{expectedFocus}\", but actual keyboard focus is {liveFocus.FormatShort()}. Zero characters were typed.",
                                 isError: true, isDone: false, mutated: false);
                         }
-                    }
-
-                    var sensitiveFocus = SensitiveFieldPolicy.Classify(liveFocus?.IsPassword == true, liveFocus?.Name, expectedFocus);
-                    if (sensitiveFocus != SensitiveFieldKind.None)
-                    {
-                        Log($"type_text refused: {sensitiveFocus} field.");
-                        return TextOutcome(
-                            $"{SensitiveFieldPolicy.RefusalMessage(sensitiveFocus)} Zero characters were typed.",
-                            isError: true, isDone: false, mutated: false);
                     }
 
                     var typeSurface = await CheckTypingGuardsAsync(_windowProbe.GetForeground, liveFocus?.Name, text, commit, newlineConfirmedBySendGuard, ct);
@@ -1707,8 +1709,11 @@ public sealed class AgentController : IAgentController
                     }
 
                     // Gate clicking Send / Post / Reply buttons inside mail and chat apps before Smart Zoom / SendInput.
+                    bool sendGuardHandledClick = false;
+                    PointHitTestSummary? pointerHit = null;
                     if (button == "left" && SendGuardPolicy.IsSendButtonClick(uiContext, mx, my, out string sendBtnName))
                     {
+                        sendGuardHandledClick = true;
                         var (clickAllowed, sendNote) = await CheckSendGuardAsync(
                             $"click \"{sendBtnName}\"",
                             $"Click button '{sendBtnName}' at ({mx}, {my})",
@@ -1723,20 +1728,46 @@ public sealed class AgentController : IAgentController
                     // Auto-evade Navigator's own capture-excluded windows (temporarily hiding overlapping widgets without detaching anchors)
                     await using var widgetEvasionScope = await EvadeNavigatorWindowsAsync(px, py);
 
-                    var pointSurface = await CheckClickCommandSurfaceGuardAsync(button, px, py, ct);
+                    var pointSurface = await CheckClickCommandSurfaceGuardAsync(button, px, py, knownLabel: null, ct);
                     if (!pointSurface.Allowed)
                     {
                         return TextOutcome(pointSurface.Note, isError: true, isDone: false, mutated: false);
                     }
 
-                    if (!pointSurface.WasApproved && button != "right" && _settings.GateConsequentialClicks)
+                    if (!pointSurface.WasApproved && button != "right" && (_settings.GateConsequentialClicks || _settings.GateMessagingSend))
                     {
                         // Read the label now, under the pointer, so that buttons missing from the turn's snapshot are covered.
                         var underPointer = await _uiAutomation.HitTestPhysicalPointAsync(px, py, ct);
-                        var labelGuard = await CheckConsequentialClickGuardAsync(button, underPointer.Name, underPointer.ControlType, px, py, uiContext, ct);
-                        if (!labelGuard.Allowed)
+                        pointerHit = underPointer;
+
+                        if (!sendGuardHandledClick && SendGuardPolicy.IsSendLabel(underPointer.Name) && IsMessagingContextNow(uiContext))
                         {
-                            return TextOutcome(labelGuard.Note, isError: true, isDone: false, mutated: false);
+                            // A Send button that the snapshot missed still belongs to the send guard in a mail or chat app.
+                            var (liveSendAllowed, liveSendNote) = await CheckSendGuardAsync(
+                                $"click \"{underPointer.Name}\"",
+                                $"Click button '{underPointer.Name}'",
+                                uiContext,
+                                ct);
+                            if (!liveSendAllowed)
+                            {
+                                return TextOutcome(liveSendNote, isError: true, isDone: false, mutated: true, requestFreshScreenshot: true);
+                            }
+
+                            pointerHit = null;
+                        }
+                        else
+                        {
+                            var labelGuard = await CheckConsequentialClickGuardAsync(button, underPointer.Name, underPointer.ControlType, px, py, uiContext, ct);
+                            if (!labelGuard.Allowed)
+                            {
+                                return TextOutcome(labelGuard.Note, isError: true, isDone: false, mutated: false);
+                            }
+
+                            if (labelGuard.WasApproved)
+                            {
+                                // The screen may have changed while the card was up, so the later check reads it again.
+                                pointerHit = null;
+                            }
                         }
                     }
 
@@ -1754,7 +1785,7 @@ public sealed class AgentController : IAgentController
                     bool hasMagnificationGain = scaleMap.ScaleX > 1.05 || scaleMap.ScaleY > 1.05;
                     if (_settings.AutoZoomUngroundedClicks && hasMagnificationGain && matchedZoom is null)
                     {
-                        var hitInfo = await _uiAutomation.HitTestPhysicalPointAsync(px, py, ct);
+                        var hitInfo = pointerHit ?? await _uiAutomation.HitTestPhysicalPointAsync(px, py, ct);
                         if (hitInfo.IsCrowdedOrTiny)
                         {
                             var crop = _screenCapture.CaptureNativeZoomCrop(scaleMap, mx, my, 640, 400, decisionFrame.NativeBgraPixels);
@@ -1876,30 +1907,35 @@ public sealed class AgentController : IAgentController
                         var sensitiveFocus = SensitiveFieldPolicy.Classify(focusNow?.IsPassword == true, focusNow?.Name);
                         if (sensitiveFocus != SensitiveFieldKind.None)
                         {
-                            Log($"press_key refused: {sensitiveFocus} field.");
+                            NoteSensitiveFieldSkipped(sensitiveFocus, "press_key");
                             return TextOutcome(SensitiveFieldPolicy.RefusalMessage(sensitiveFocus), isError: true, isDone: false, mutated: false);
                         }
                     }
 
-                    var keyEgress = await CheckKeyEgressGuardAsync(key, ct);
-                    if (!keyEgress.Allowed)
-                    {
-                        return TextOutcome(keyEgress.Note, isError: true, isDone: false, mutated: false);
-                    }
-
-                    if (SendGuardPolicy.IsSendKeyCombo(key))
-                    {
-                        var (enterAllowed, sendNote) = await CheckSendGuardAsync(key, $"Press key '{key}'", uiContext, ct);
-                        if (!enterAllowed)
-                        {
-                            return TextOutcome(sendNote, isError: true, isDone: false, mutated: true, requestFreshScreenshot: true);
-                        }
-                    }
-
+                    // One key press shows at most one card, strictest first: the terminal card, then the send guard,
+                    // then the card for text that may carry local file data out.
                     var keySurface = await CheckKeyCommandSurfaceGuardAsync(key, ct);
                     if (!keySurface.Allowed)
                     {
                         return TextOutcome(keySurface.Note, isError: true, isDone: false, mutated: false);
+                    }
+
+                    if (!keySurface.WasApproved)
+                    {
+                        if (SendGuardPolicy.IsSendKeyCombo(key))
+                        {
+                            var (enterAllowed, sendNote) = await CheckSendGuardAsync(key, $"Press key '{key}'", uiContext, ct);
+                            if (!enterAllowed)
+                            {
+                                return TextOutcome(sendNote, isError: true, isDone: false, mutated: true, requestFreshScreenshot: true);
+                            }
+                        }
+
+                        var keyEgress = await CheckKeyEgressGuardAsync(key, ct);
+                        if (!keyEgress.Allowed)
+                        {
+                            return TextOutcome(keyEgress.Note, isError: true, isDone: false, mutated: false);
+                        }
                     }
 
                     Log($"Pressing key \"{key}\"");
@@ -2553,28 +2589,42 @@ public sealed class AgentController : IAgentController
                     _recycleItemsThisRequest += paths.Count;
                     if (recycleNeedsApproval)
                     {
+                        string itemsPhrase = paths.Count == 1 ? "1 item" : $"{paths.Count} items";
                         if (_approvalService is null)
                         {
                             Log($"Denied recycle of {paths.Count} item(s): no interactive approval service configured.");
+                            EmitActivity("Couldn't ask for your OK, so nothing was moved to the Recycle Bin.");
                             return TextOutcome("Action denied: recycling a folder or more than a few items needs the user's approval, and no approval prompt is available.", isError: true, isDone: false, mutated: false);
                         }
 
-                        EmitActivity($"Waiting for your approval to recycle {paths.Count} {(paths.Count == 1 ? "item" : "items")}...");
-                        var recycleDecision = await _approvalService.RequestApprovalAsync(
+                        _overlay.ShowActionHud("Waiting for your OK", OverlayAccent.DryRun);
+                        EmitActivity($"Needs your OK to move {itemsPhrase} to the Recycle Bin.");
+                        var recycleDecision = await AskUserAsync(
                             new ApprovalRequest(
                                 Title: paths.Count == 1 ? "Move this folder to the Recycle Bin?" : $"Move {paths.Count} items to the Recycle Bin?",
                                 RawCommand: recycleListing,
-                                Reason: $"{reason} Items can be restored from the Recycle Bin.",
-                                TargetPaths: paths,
+                                Reason: $"{reason.TrimEnd('.', ' ')}. You can restore them from the Recycle Bin.",
+                                TargetPaths: [],
                                 IsReversible: true,
-                                TimeoutSeconds: _settings.ApprovalTimeoutSeconds),
+                                TimeoutSeconds: _settings.ApprovalTimeoutSeconds,
+                                ContentLabel: paths.Count == 1 ? "FOLDER" : "ITEMS",
+                                UndoNote: "Can be restored from the Recycle Bin"),
                             ct);
                         if (!recycleDecision.Approved)
                         {
-                            Log($"Recycle of {paths.Count} item(s) DENIED ({recycleDecision.Source}).");
-                            EmitActivity("Action cancelled.");
-                            return TextOutcome($"The user declined to recycle these items ({recycleDecision.Source}). Nothing was moved. Do not retry without asking.", isError: true, isDone: false, mutated: false);
+                            bool recycleTimedOut = UserFacingFormatter.IsApprovalTimeout(recycleDecision.Source);
+                            Log($"Recycle of {paths.Count} item(s) not approved ({recycleDecision.Source}).");
+                            EmitActivity(recycleTimedOut ? "No answer, so nothing was moved to the Recycle Bin." : "Okay \u2014 nothing was moved to the Recycle Bin.");
+                            _overlay.HideActionHud();
+                            return TextOutcome(
+                                recycleTimedOut
+                                    ? "The user did not answer in time, so nothing was moved. Do not retry without asking."
+                                    : "The user declined to recycle these items. Nothing was moved. Do not retry without asking.",
+                                isError: true, isDone: false, mutated: false);
                         }
+
+                        EmitActivity("Thanks \u2014 continuing.");
+                        _overlay.ShowActionHud($"Recycling {itemsPhrase}", OverlayAccent.Annotation);
                     }
 
                     Log($"Recycling {paths.Count} item(s) ({reason})...");
@@ -2636,7 +2686,7 @@ public sealed class AgentController : IAgentController
 
                     Log($"Awaiting user approval for mutating PowerShell ({reason})...");
                     EmitActivity($"Waiting for your approval: {Truncate(reason, 56)}");
-                    var decision = await _approvalService.RequestApprovalAsync(
+                    var decision = await AskUserAsync(
                         new ApprovalRequest(
                             Title: "Review command before running",
                             RawCommand: command,
@@ -2731,40 +2781,6 @@ public sealed class AgentController : IAgentController
         return SendGuardPolicy.IsMessagingContext(liveProc, liveTitle, out _);
     }
 
-    /// <summary>
-    /// After a file read, a key that inserts text or pastes into a browser or a mail or chat app asks first, like
-    /// typed text. The card cannot show what a paste would insert.
-    /// </summary>
-    private async Task<CommandSurfaceDecision> CheckKeyEgressGuardAsync(string key, CancellationToken ct)
-    {
-        if (!_threadReadLocalData || !SensitiveFieldPolicy.KeyEntersText(key))
-        {
-            return CommandSurfaceDecision.NotNeeded;
-        }
-
-        WindowProbeInfo window = _windowProbe.GetForeground();
-        if (!EgressPolicy.IsEgressSink(window.ProcessName, out string sink) || _egressApprovedWindows.Contains(window.RootHwnd))
-        {
-            return CommandSurfaceDecision.NotNeeded;
-        }
-
-        var decision = await RequestWindowApprovalAsync(
-            _windowProbe.GetForeground,
-            window,
-            sink,
-            "Review key press before it leaves this PC",
-            $"Press {key}",
-            $"Navigator read local files earlier in this conversation, and now wants to press this key in {sink}. A paste inserts the clipboard, which Navigator cannot show here. Approving also allows further typing into this window for the rest of this request.",
-            _settings.ApprovalTimeoutSeconds,
-            ct);
-        if (decision.WasApproved)
-        {
-            _egressApprovedWindows.Add(window.RootHwnd);
-        }
-
-        return decision;
-    }
-
     private async Task<(bool Allowed, string Note)> CheckSendGuardAsync(
         string keyCombo,
         string actionDescription,
@@ -2799,7 +2815,7 @@ public sealed class AgentController : IAgentController
         EmitActivity($"Waiting for your confirmation to send in {Truncate(matchedContext, 40)}...");
         Log($"Send guard triggered for '{keyCombo}' in {matchedContext}; awaiting user approval...");
 
-        var decision = await _approvalService.RequestApprovalAsync(
+        var decision = await AskUserAsync(
             new ApprovalRequest(
                 Title: "Confirm before sending",
                 RawCommand: $"{actionDescription}\nApp: {matchedContext}",
@@ -2827,7 +2843,27 @@ public sealed class AgentController : IAgentController
     }
 
     /// <summary>
-    /// Asks the user before input reaches a terminal, the Run dialog or a window running as administrator. Text typed
+    /// What an approval card says, in the user's terms: no screen coordinates, program file names or tool names.
+    /// </summary>
+    /// <param name="Title">A question the user can answer at a glance, such as "Type this into Windows Terminal?".</param>
+    /// <param name="ContentLabel">Heading over the boxed content, such as "TEXT TO TYPE".</param>
+    /// <param name="Content">The text, key or button itself.</param>
+    /// <param name="Reason">Why Navigator is asking.</param>
+    /// <param name="UndoNote">A plain statement about undoing it.</param>
+    /// <param name="WaitingStatus">The status line while the card is up.</param>
+    /// <param name="TargetName">Where the input would go, as the user would name it.</param>
+    private sealed record GuardCard(
+        string Title,
+        string ContentLabel,
+        string Content,
+        string Reason,
+        string UndoNote,
+        string WaitingStatus,
+        string TargetName,
+        int TimeoutSeconds);
+
+    /// <summary>
+    /// Asks the user before input reaches a terminal, the Run box or a window running as administrator. Text typed
     /// there can run as a command, which would otherwise skip the approval that run_powershell_mutate always asks for.
     /// There is no setting to turn this off. It refuses when no approval prompt is available, and it asks when
     /// Windows will not identify the window.
@@ -2836,9 +2872,7 @@ public sealed class AgentController : IAgentController
         Func<WindowProbeInfo> probe,
         string? focusedElementName,
         Func<CommandSurface, bool> needsApproval,
-        string cardTitle,
-        string cardText,
-        Func<CommandSurface, string> reason,
+        Func<CommandSurface, GuardCard> card,
         CancellationToken ct)
     {
         WindowProbeInfo window = probe();
@@ -2848,51 +2882,54 @@ public sealed class AgentController : IAgentController
             return CommandSurfaceDecision.NotNeeded;
         }
 
-        return await RequestWindowApprovalAsync(
-            probe, window, surface.DisplayName, cardTitle, cardText, reason(surface), _settings.ApprovalTimeoutSeconds, ct);
+        return await RequestWindowApprovalAsync(probe, window, card(surface), ct);
     }
 
     /// <summary>
-    /// The one place that shows an approval card for input aimed at a window: it refuses when no prompt is available,
-    /// and after approval it confirms that the target window is still the same one. Every input guard goes through it.
+    /// The one place that shows an approval card for input aimed at a window. It keeps the user told at every step:
+    /// what it is waiting for, and what happened once they answered. It refuses when no prompt is available, and
+    /// after approval it confirms that the target window is still the same one.
     /// </summary>
     private async Task<CommandSurfaceDecision> RequestWindowApprovalAsync(
         Func<WindowProbeInfo> probe,
         WindowProbeInfo window,
-        string targetName,
-        string cardTitle,
-        string cardText,
-        string reason,
-        int timeoutSeconds,
+        GuardCard card,
         CancellationToken ct)
     {
         if (_approvalService is null)
         {
-            Log($"Input guard blocked input to {targetName}: no approval service configured.");
+            Log($"Input guard blocked a step for {card.TargetName}: no approval service configured.");
+            EmitActivity("Couldn't ask for your OK, so that step was skipped.");
             return CommandSurfaceDecision.Refused(
-                $"Blocked: input to {targetName} needs the user's approval, and no approval prompt is available.");
+                $"Blocked: this step needs the user's approval ({card.TargetName}), and no approval prompt is available.");
         }
 
-        _overlay.ShowActionHud($"Confirm input to {Truncate(targetName, 36)}", OverlayAccent.DryRun);
-        EmitActivity($"Waiting for your approval to send input to {Truncate(targetName, 44)}...");
-        Log($"Input guard triggered for {targetName}; awaiting user approval...");
+        _overlay.ShowActionHud("Waiting for your OK", OverlayAccent.DryRun);
+        EmitActivity(card.WaitingStatus);
+        Log($"Input guard: asking the user ({card.Title})");
 
-        var decision = await _approvalService.RequestApprovalAsync(
+        var decision = await AskUserAsync(
             new ApprovalRequest(
-                Title: cardTitle,
-                RawCommand: cardText,
-                Reason: reason,
-                TargetPaths: [targetName],
+                Title: card.Title,
+                RawCommand: card.Content,
+                Reason: card.Reason,
+                TargetPaths: [card.TargetName],
                 IsReversible: false,
-                TimeoutSeconds: timeoutSeconds),
+                TimeoutSeconds: card.TimeoutSeconds,
+                ContentLabel: card.ContentLabel,
+                UndoNote: card.UndoNote),
             ct);
 
         if (!decision.Approved)
         {
-            Log($"Input guard DENIED input to {targetName} ({decision.Source}).");
-            EmitActivity("Action cancelled.");
+            bool timedOut = UserFacingFormatter.IsApprovalTimeout(decision.Source);
+            Log($"Input guard: {(timedOut ? "no answer" : "declined")} for {card.TargetName} ({decision.Source}).");
+            EmitActivity(timedOut ? "No answer, so that step was skipped." : "Okay \u2014 skipped that step.");
+            _overlay.HideActionHud();
             return CommandSurfaceDecision.Refused(
-                $"The user declined input to {targetName} ({decision.Source}). Do not retry it or reach the same result another way; ask the user or finish without it.");
+                timedOut
+                    ? $"The user did not answer in time, so this step was skipped ({card.TargetName}). Do not retry it or reach the same result another way; ask the user or finish without it."
+                    : $"The user declined this step ({card.TargetName}). Do not retry it or reach the same result another way; ask the user or finish without it.");
         }
 
         // The card has no timeout by default, so the window can change while the user decides. The card itself may
@@ -2910,18 +2947,145 @@ public sealed class AgentController : IAgentController
 
         if (!sameWindow)
         {
-            Log($"Input guard: target window changed after approval for {targetName}; nothing sent.");
+            Log($"Input guard: target window changed after approval for {card.TargetName}; nothing sent.");
+            EmitActivity("That window changed while I was waiting, so nothing was sent.");
+            _overlay.HideActionHud();
             return CommandSurfaceDecision.Refused(
                 "The user approved, but the target window changed while waiting, so nothing was sent. Re-observe the screen.");
         }
 
-        Log($"Input guard APPROVED input to {targetName} ({decision.Source}).");
+        Log($"Input guard: approved for {card.TargetName} ({decision.Source}).");
+        EmitActivity("Thanks \u2014 continuing.");
+        _overlay.ShowActionHud("Continuing...", OverlayAccent.Annotation);
         return new CommandSurfaceDecision(true, true, string.Empty, window.RootHwnd);
     }
 
+    private Task<CommandSurfaceDecision> CheckTypingCommandSurfaceGuardAsync(
+        Func<WindowProbeInfo> probe,
+        string? focusedElementName,
+        string text,
+        string commit,
+        CancellationToken ct)
+    {
+        string thenEnter = commit == "enter" ? " Navigator will press Enter afterwards." : string.Empty;
+        string lineBreaks = SendGuardPolicy.TextContainsLineBreak(text) ? " Line breaks in the text also act as Enter." : string.Empty;
+        return CheckCommandSurfaceGuardAsync(
+            probe,
+            focusedElementName,
+            _ => true,
+            surface => new GuardCard(
+                Title: $"Type this into {surface.DisplayName}?",
+                ContentLabel: "TEXT TO TYPE",
+                Content: text,
+                Reason: $"{surface.Risk}{thenEnter}{lineBreaks}",
+                UndoNote: "Can't be undone once it runs",
+                WaitingStatus: $"Needs your OK to type into {surface.DisplayName}.",
+                TargetName: surface.DisplayName,
+                TimeoutSeconds: _settings.ApprovalTimeoutSeconds),
+            ct);
+    }
+
+    private async Task<CommandSurfaceDecision> CheckKeyCommandSurfaceGuardAsync(string key, CancellationToken ct)
+    {
+        if (!CommandSurfacePolicy.KeyNeedsApproval(key))
+        {
+            return CommandSurfaceDecision.NotNeeded;
+        }
+
+        // Editors report a terminal pane only through the focused element, so ask UI Automation for it in those apps.
+        string? focusedName = null;
+        WindowProbeInfo foreground = _windowProbe.GetForeground();
+        if (!CommandSurfacePolicy.Classify(foreground).IsCommandSurface
+            && CommandSurfacePolicy.MayHostTerminalPane(foreground.ProcessName))
+        {
+            focusedName = (await _uiAutomation.QueryLiveFocusSummaryAsync(ct))?.Name;
+        }
+
+        string keyName = key.Trim();
+        return await CheckCommandSurfaceGuardAsync(
+            _windowProbe.GetForeground,
+            focusedName,
+            _ => true,
+            surface => new GuardCard(
+                Title: $"Press {keyName} in {surface.DisplayName}?",
+                ContentLabel: "KEY TO PRESS",
+                Content: keyName,
+                Reason: surface.Kind is CommandSurfaceKind.Terminal or CommandSurfaceKind.RunDialog
+                    ? "This can run or paste a command, and Navigator can't show the command line here. Check that window first."
+                    : surface.Risk,
+                UndoNote: "Can't be undone once it runs",
+                WaitingStatus: $"Needs your OK to press {keyName} in {surface.DisplayName}.",
+                TargetName: surface.DisplayName,
+                TimeoutSeconds: _settings.ApprovalTimeoutSeconds),
+            ct);
+    }
+
+    /// <summary>Enter after typed text: covered by the typing approval if the window is the same, otherwise checked afresh.</summary>
+    private async Task<CommandSurfaceDecision> CheckCommitEnterCommandSurfaceGuardAsync(CommandSurfaceDecision typingDecision, CancellationToken ct)
+    {
+        if (!typingDecision.WasApproved)
+        {
+            return await CheckKeyCommandSurfaceGuardAsync("Enter", ct);
+        }
+
+        return _windowProbe.GetForeground().RootHwnd == typingDecision.WindowRoot
+            ? typingDecision
+            : CommandSurfaceDecision.Refused("The window changed after typing, so Enter was not pressed. Re-observe the screen.");
+    }
+
     /// <summary>
-    /// The checks for typed text, strictest first, so that one action shows at most one card: the command-surface
-    /// card, then the card for text that may carry local file data out through a browser or a mail or chat app.
+    /// <paramref name="knownLabel"/> is the clicked control's name when the caller already has it. Otherwise the
+    /// name under the pointer is read here, both to recognize a terminal pane inside an editor and so that the card
+    /// can name the button instead of showing screen coordinates.
+    /// </summary>
+    private async Task<CommandSurfaceDecision> CheckClickCommandSurfaceGuardAsync(
+        string button,
+        int physicalX,
+        int physicalY,
+        string? knownLabel,
+        CancellationToken ct)
+    {
+        bool rightClick = button.Equals("right", StringComparison.OrdinalIgnoreCase);
+        CommandSurface atPoint = CommandSurfacePolicy.Classify(_windowProbe.GetAtPoint(physicalX, physicalY));
+
+        string? nameUnderPointer = knownLabel;
+        if (nameUnderPointer is null
+            && (atPoint.Kind == CommandSurfaceKind.RunDialog || (rightClick && !atPoint.IsCommandSurface)))
+        {
+            nameUnderPointer = (await _uiAutomation.HitTestPhysicalPointAsync(physicalX, physicalY, ct)).Name;
+        }
+
+        return await CheckCommandSurfaceGuardAsync(
+            () => _windowProbe.GetAtPoint(physicalX, physicalY),
+            // Only a right-click pastes, so only then does a terminal pane inside an editor matter.
+            rightClick ? nameUnderPointer : null,
+            surface => CommandSurfacePolicy.ClickNeedsApproval(surface, button),
+            surface => surface.Kind == CommandSurfaceKind.RunDialog
+                ? new GuardCard(
+                    Title: "Click in the Run box?",
+                    ContentLabel: "ACTION",
+                    Content: string.IsNullOrWhiteSpace(nameUnderPointer) ? "Click in the Run box" : $"Click \"{nameUnderPointer}\"",
+                    Reason: "Clicking OK runs whatever is typed in the box. Check it first.",
+                    UndoNote: "Can't be undone once it runs",
+                    WaitingStatus: "Needs your OK to click in the Run box.",
+                    TargetName: surface.DisplayName,
+                    TimeoutSeconds: _settings.ApprovalTimeoutSeconds)
+                : new GuardCard(
+                    Title: $"Right-click in {surface.DisplayName}?",
+                    ContentLabel: "ACTION",
+                    Content: "Right-click",
+                    Reason: "In a terminal, a right-click pastes whatever was last copied, and pasted text can run as a command.",
+                    UndoNote: "Can't be undone once it runs",
+                    WaitingStatus: $"Needs your OK to right-click in {surface.DisplayName}.",
+                    TargetName: surface.DisplayName,
+                    TimeoutSeconds: _settings.ApprovalTimeoutSeconds),
+            ct);
+    }
+
+    /// <summary>
+    /// The checks for typed text, strictest first, so that one action shows at most one card: the terminal card,
+    /// then the card for text that may carry what Navigator read from local files out through a browser or a mail
+    /// or chat app.
     /// </summary>
     private async Task<CommandSurfaceDecision> CheckTypingGuardsAsync(
         Func<WindowProbeInfo> probe,
@@ -2938,28 +3102,77 @@ public sealed class AgentController : IAgentController
         }
 
         WindowProbeInfo window = probe();
-        if (!EgressPolicy.IsEgressSink(window.ProcessName, out string sink) || _egressApprovedWindows.Contains(window.RootHwnd))
+        if (!EgressPolicy.IsEgressSink(window.ProcessName, out string app) || _egressApprovedPages.Contains(EgressPageKey(window)))
         {
             return surfaceDecision;
         }
 
-        string thenEnter = commit == "enter" ? " and press Enter" : string.Empty;
-        string lineBreaks = SendGuardPolicy.TextContainsLineBreak(text) ? " Line breaks in the text act as Enter." : string.Empty;
+        string thenEnter = commit == "enter" ? " Navigator will press Enter afterwards." : string.Empty;
+        string lineBreaks = SendGuardPolicy.TextContainsLineBreak(text) ? " Line breaks in the text also act as Enter." : string.Empty;
         var egressDecision = await RequestWindowApprovalAsync(
             probe,
             window,
-            sink,
-            "Review text before it leaves this PC",
-            text,
-            $"Navigator read local files earlier in this conversation, and now wants to type this into {sink}{thenEnter}.{lineBreaks} Approving also allows further typing into this window for the rest of this request.",
-            _settings.ApprovalTimeoutSeconds,
+            new GuardCard(
+                Title: $"Type this into {app}?",
+                ContentLabel: "TEXT TO TYPE",
+                Content: text,
+                Reason: $"Navigator looked at files on this PC earlier in this conversation, so this text may include what it read.{thenEnter}{lineBreaks} If you allow it, Navigator won't ask again for this page during this request.",
+                UndoNote: "Can't be taken back once it's sent",
+                WaitingStatus: $"Needs your OK to type into {app}.",
+                TargetName: app,
+                TimeoutSeconds: _settings.ApprovalTimeoutSeconds),
             ct);
         if (egressDecision.WasApproved)
         {
-            _egressApprovedWindows.Add(window.RootHwnd);
+            _egressApprovedPages.Add(EgressPageKey(window));
         }
 
         return egressDecision;
+    }
+
+    /// <summary>
+    /// One approval covers a window only while it shows the same page: a browser keeps one window handle across
+    /// tabs and sites, so the title is part of the key and a different tab or site asks again.
+    /// </summary>
+    private static (IntPtr Window, string Title) EgressPageKey(WindowProbeInfo window) => (window.RootHwnd, window.Title);
+
+    /// <summary>
+    /// After a file read, a key that inserts text or pastes into a browser or a mail or chat app asks first, like
+    /// typed text. The card cannot show what a paste would insert.
+    /// </summary>
+    private async Task<CommandSurfaceDecision> CheckKeyEgressGuardAsync(string key, CancellationToken ct)
+    {
+        if (!_threadReadLocalData || !SensitiveFieldPolicy.KeyEntersText(key))
+        {
+            return CommandSurfaceDecision.NotNeeded;
+        }
+
+        WindowProbeInfo window = _windowProbe.GetForeground();
+        if (!EgressPolicy.IsEgressSink(window.ProcessName, out string app) || _egressApprovedPages.Contains(EgressPageKey(window)))
+        {
+            return CommandSurfaceDecision.NotNeeded;
+        }
+
+        string keyName = key.Trim();
+        var decision = await RequestWindowApprovalAsync(
+            _windowProbe.GetForeground,
+            window,
+            new GuardCard(
+                Title: $"Press {keyName} in {app}?",
+                ContentLabel: "KEY TO PRESS",
+                Content: keyName,
+                Reason: "Navigator looked at files on this PC earlier in this conversation. A paste inserts whatever was last copied, which can't be shown here. If you allow it, Navigator won't ask again for this page during this request.",
+                UndoNote: "Can't be taken back once it's sent",
+                WaitingStatus: $"Needs your OK to press {keyName} in {app}.",
+                TargetName: app,
+                TimeoutSeconds: _settings.ApprovalTimeoutSeconds),
+            ct);
+        if (decision.WasApproved)
+        {
+            _egressApprovedPages.Add(EgressPageKey(window));
+        }
+
+        return decision;
     }
 
     /// <summary>Asks before a click on a button whose label says it pays, grants a permission, deletes or submits.</summary>
@@ -2991,96 +3204,29 @@ public sealed class AgentController : IAgentController
 
         Func<WindowProbeInfo> probe = () => _windowProbe.GetAtPoint(physicalX, physicalY);
         WindowProbeInfo window = probe();
-        string app = string.IsNullOrWhiteSpace(window.ProcessName) ? "this app" : CommandSurfacePolicy.NormalizeProcessName(window.ProcessName);
+        string app = UserFacingFormatter.FormatAppName(window.ProcessName);
+        string buttonName = Truncate((label ?? string.Empty).Trim(), 40);
         return RequestWindowApprovalAsync(
             probe,
             window,
-            $"the \"{Truncate(label ?? string.Empty, 40)}\" button in {app}",
-            "Confirm click",
-            $"Click \"{label}\" in {app}",
-            $"{ConsequentialClickPolicy.Describe(kind)} The label comes from the app itself, so check the window before approving.",
-            _settings.SendGuardTimeoutSeconds,
+            new GuardCard(
+                Title: $"Click \"{buttonName}\" in {app}?",
+                ContentLabel: "BUTTON",
+                Content: (label ?? string.Empty).Trim(),
+                Reason: $"{ConsequentialClickPolicy.Describe(kind)} Check the page before allowing it.",
+                UndoNote: ConsequentialClickPolicy.UndoNote(kind),
+                WaitingStatus: $"Needs your OK to click \"{buttonName}\".",
+                TargetName: app,
+                TimeoutSeconds: _settings.SendGuardTimeoutSeconds),
             ct);
     }
 
-    private Task<CommandSurfaceDecision> CheckTypingCommandSurfaceGuardAsync(
-        Func<WindowProbeInfo> probe,
-        string? focusedElementName,
-        string text,
-        string commit,
-        CancellationToken ct)
+    /// <summary>Tells the user that a field was skipped and that it is theirs to fill in.</summary>
+    private void NoteSensitiveFieldSkipped(SensitiveFieldKind kind, string where)
     {
-        string thenEnter = commit == "enter" ? " and press Enter" : string.Empty;
-        string lineBreaks = SendGuardPolicy.TextContainsLineBreak(text) ? " Line breaks in the text act as Enter." : string.Empty;
-        return CheckCommandSurfaceGuardAsync(
-            probe,
-            focusedElementName,
-            _ => true,
-            "Review text before typing",
-            text,
-            surface => $"Navigator wants to type this into {surface.DisplayName}{thenEnter}. Text typed there can run as a command.{lineBreaks}",
-            ct);
-    }
-
-    private async Task<CommandSurfaceDecision> CheckKeyCommandSurfaceGuardAsync(string key, CancellationToken ct)
-    {
-        if (!CommandSurfacePolicy.KeyNeedsApproval(key))
-        {
-            return CommandSurfaceDecision.NotNeeded;
-        }
-
-        // Editors report a terminal pane only through the focused element, so ask UI Automation for it in those apps.
-        string? focusedName = null;
-        WindowProbeInfo foreground = _windowProbe.GetForeground();
-        if (!CommandSurfacePolicy.Classify(foreground).IsCommandSurface
-            && CommandSurfacePolicy.MayHostTerminalPane(foreground.ProcessName))
-        {
-            focusedName = (await _uiAutomation.QueryLiveFocusSummaryAsync(ct))?.Name;
-        }
-
-        return await CheckCommandSurfaceGuardAsync(
-            _windowProbe.GetForeground,
-            focusedName,
-            _ => true,
-            "Confirm key press",
-            $"Press {key}",
-            surface => $"This key press goes to {surface.DisplayName}. Navigator cannot show the command line it would run or paste, so check that window first.",
-            ct);
-    }
-
-    /// <summary>Enter after typed text: covered by the typing approval if the window is the same, otherwise checked afresh.</summary>
-    private async Task<CommandSurfaceDecision> CheckCommitEnterCommandSurfaceGuardAsync(CommandSurfaceDecision typingDecision, CancellationToken ct)
-    {
-        if (!typingDecision.WasApproved)
-        {
-            return await CheckKeyCommandSurfaceGuardAsync("Enter", ct);
-        }
-
-        return _windowProbe.GetForeground().RootHwnd == typingDecision.WindowRoot
-            ? typingDecision
-            : CommandSurfaceDecision.Refused("The window changed after typing, so Enter was not pressed. Re-observe the screen.");
-    }
-
-    private async Task<CommandSurfaceDecision> CheckClickCommandSurfaceGuardAsync(string button, int physicalX, int physicalY, CancellationToken ct)
-    {
-        // A right-click pastes in an editor's terminal pane too, and only the element under the pointer reveals one.
-        string? nameUnderPointer = null;
-        if (button.Equals("right", StringComparison.OrdinalIgnoreCase)
-            && !CommandSurfacePolicy.Classify(_windowProbe.GetAtPoint(physicalX, physicalY)).IsCommandSurface)
-        {
-            nameUnderPointer = (await _uiAutomation.HitTestPhysicalPointAsync(physicalX, physicalY, ct)).Name;
-        }
-
-        return await CheckCommandSurfaceGuardAsync(
-            () => _windowProbe.GetAtPoint(physicalX, physicalY),
-            nameUnderPointer,
-            surface => CommandSurfacePolicy.ClickNeedsApproval(surface, button),
-            "Confirm click",
-            $"{(button.Length > 0 ? button : "left")}-click at ({physicalX}, {physicalY})",
-            surface => surface.Kind == CommandSurfaceKind.RunDialog
-                ? "Clicking OK in the Run dialog runs whatever is in its box. Check the box first."
-                : $"Right-click pastes the clipboard into {surface.DisplayName}, and a pasted line break runs it. Check the clipboard first.",
-            ct);
+        Log($"{where} refused: {kind} field.");
+        EmitActivity(SensitiveFieldPolicy.UserNote(kind));
+        _overlay.HideActionHud();
     }
 
     private async Task<IAsyncDisposable?> EvadeNavigatorWindowsAsync(int physicalX, int physicalY)
@@ -3560,8 +3706,30 @@ public sealed class AgentController : IAgentController
             _ => OverlayAccent.Annotation
         };
 
-    private void EmitState(AgentRunState state, bool dryRun) =>
+    private void EmitState(AgentRunState state, bool dryRun)
+    {
+        _lastEmittedState = (state, dryRun);
         StateChanged?.Invoke(state, _sessionUsage, dryRun);
+    }
+
+    /// <summary>
+    /// Shows an approval card. Every card goes through here, so that the status reads "Needs your OK" for as long as
+    /// Navigator is waiting on the user, and returns to what it showed before once they answer. Without this, the
+    /// status would keep saying "Typing" or "Working..." and the wait would look like lag.
+    /// </summary>
+    private async Task<ApprovalDecision> AskUserAsync(ApprovalRequest request, CancellationToken ct)
+    {
+        var (resumeState, resumeDryRun) = _lastEmittedState;
+        EmitState(AgentRunState.NeedsApproval, resumeDryRun);
+        try
+        {
+            return await _approvalService!.RequestApprovalAsync(request, ct);
+        }
+        finally
+        {
+            EmitState(resumeState, resumeDryRun);
+        }
+    }
 
     private static int GetRequiredInt(JsonObject obj, string key) =>
         GetOptionalInt(obj, key)

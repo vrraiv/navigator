@@ -6,22 +6,17 @@ namespace SkydiveWin.Services;
 /// </summary>
 public static class EgressPolicy
 {
-    public static bool IsEgressSink(string? processName, out string description)
+    /// <param name="appName">The app as the user would name it, such as "Chrome" or "Slack".</param>
+    public static bool IsEgressSink(string? processName, out string appName)
     {
         string process = CommandSurfacePolicy.NormalizeProcessName(processName);
-        if (SendGuardPolicy.IsBrowserProcess(process))
+        if (SendGuardPolicy.IsBrowserProcess(process) || SendGuardPolicy.IsNativeMessagingProcess(process))
         {
-            description = $"a browser ({process})";
+            appName = UserFacingFormatter.FormatAppName(process);
             return true;
         }
 
-        if (SendGuardPolicy.IsNativeMessagingProcess(process))
-        {
-            description = $"a mail or chat app ({process})";
-            return true;
-        }
-
-        description = string.Empty;
+        appName = string.Empty;
         return false;
     }
 }

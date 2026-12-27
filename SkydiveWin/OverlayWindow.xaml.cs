@@ -205,6 +205,7 @@ public partial class OverlayWindow : Window, IOverlayPresenter
             AgentRunState.RunningCommand => isDryRun ? "Previewing action" : "Working...",
             AgentRunState.Waiting => "Waiting...",
             AgentRunState.Stopped => "Stopped",
+            AgentRunState.NeedsApproval => "Needs your OK",
             _ => "Ready"
         };
 
@@ -221,6 +222,7 @@ public partial class OverlayWindow : Window, IOverlayPresenter
             AgentRunState.Annotating => Color.FromRgb(0xFB, 0xBF, 0x24),     // Amber
             AgentRunState.RunningCommand => Color.FromRgb(0x81, 0x8C, 0xF8), // Indigo
             AgentRunState.Waiting => Color.FromRgb(0x94, 0xA3, 0xB8),        // Slate
+            AgentRunState.NeedsApproval => Color.FromRgb(0xFA, 0xCC, 0x15),  // Yellow
             AgentRunState.Stopped => Color.FromRgb(0xF8, 0x71, 0x71),        // Red
             _ => Color.FromRgb(0x64, 0x74, 0x8B)
         };

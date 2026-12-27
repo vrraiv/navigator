@@ -107,6 +107,11 @@ public static partial class SensitiveFieldPolicy
         return !functionKey && !NonTextKeys.Contains(key);
     }
 
+    /// <summary>What the user is told when a field is skipped: what happened, and that it is theirs to fill in.</summary>
+    public static string UserNote(SensitiveFieldKind kind) => kind == SensitiveFieldKind.Payment
+        ? "Skipped a card or bank details field \u2014 please fill that one in yourself."
+        : "Skipped a password field \u2014 please type that one yourself.";
+
     public static string RefusalMessage(SensitiveFieldKind kind) => kind switch
     {
         SensitiveFieldKind.Password =>

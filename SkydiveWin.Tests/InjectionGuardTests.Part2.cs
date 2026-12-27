@@ -128,6 +128,27 @@ public sealed partial class InjectionGuardTests
         Assert.Equal(0, run.Input.SuppressedKeyDownCount);
         Assert.Contains("password field", run.ToolResult(1));
         Assert.DoesNotContain(run.Logs, line => line.Contains(secret));
+        Assert.DoesNotContain(run.Activities, line => line.Contains(secret));
+
+        // The user is told straight away, and told what to do.
+        Assert.Contains("Skipped a password field \u2014 please type that one yourself.", run.Activities);
+    }
+
+    [Fact]
+    public async Task PasswordField_IsRefusedBeforeTheSendGuardCouldShowTheText()
+    {
+        // Text with a line break in a chat app would normally show the send guard's card, which displays the text.
+        const string secret = "hunter2-do-not-show";
+        var run = await RunScenarioAsync(
+            [ToolUse("t_type", "type_text", $$"""{ "text": "{{secret}}\\n" }""")],
+            new FakeWindowProbe(Chat),
+            approve: true,
+            uia: new FakeUia("slack", "general", focusedName: "Field") { PasswordField = true },
+            settings: new AppSettings { GateMessagingSend = true, OverlayPreviewDelayMs = 50 });
+
+        Assert.Empty(run.Approvals);
+        Assert.Equal(0, run.Input.SuppressedKeyDownCount);
+        Assert.Contains("password field", run.ToolResult(1));
     }
 
     [Fact]
@@ -167,9 +188,11 @@ public sealed partial class InjectionGuardTests
             uia: new FakeUia("chrome", "Form", focusedName: "Comment"));
 
         ApprovalRequest request = Assert.Single(run.Approvals);
-        Assert.Equal("Review text before it leaves this PC", request.Title);
+        Assert.Equal("Type this into Chrome?", request.Title);
+        Assert.Equal("TEXT TO TYPE", request.ContentLabel);
         Assert.Equal("hello", request.RawCommand);
-        Assert.Contains("read local files", request.Reason);
+        Assert.Contains("looked at files on this PC", request.Reason);
+        Assert.Contains("Needs your OK to type into Chrome.", run.Activities);
         Assert.Contains("Zero characters were typed", run.ToolResult(2));
         Assert.Equal(0, run.Input.SuppressedKeyDownCount);
     }
@@ -189,6 +212,25 @@ public sealed partial class InjectionGuardTests
 
         Assert.Single(run.Approvals);
         Assert.Equal("onetwo".Length, run.Input.SuppressedKeyDownCount);
+    }
+
+    [Fact]
+    public async Task AfterReadingAFile_ADifferentPageInTheSameWindowAsksAgain()
+    {
+        // A browser keeps one window across tabs and sites; only the title tells them apart.
+        var otherPage = Browser with { Title = "Another site" };
+        var run = await RunScenarioAsync(
+            [
+                ToolUse("t_read", "query_powershell", ReadFile),
+                ToolUse("t_one", "type_text", """{ "text": "one" }"""),
+                ToolUse("t_two", "type_text", """{ "text": "two" }""")
+            ],
+            // Each typed action probes three times: the terminal check, the page check, and the check after approval.
+            new FakeWindowProbe(Browser, Browser, Browser, otherPage, otherPage, otherPage),
+            approve: true,
+            uia: new FakeUia("chrome", "Form", focusedName: "Comment"));
+
+        Assert.Equal(2, run.Approvals.Count);
     }
 
     [Fact]
@@ -216,7 +258,7 @@ public sealed partial class InjectionGuardTests
             settings: new AppSettings { GateMessagingSend = true, OverlayPreviewDelayMs = 50 });
 
         ApprovalRequest request = Assert.Single(run.Approvals);
-        Assert.Equal("Review text before it leaves this PC", request.Title);
+        Assert.Equal("Type this into Slack?", request.Title);
         Assert.Contains("press Enter", request.Reason);
         Assert.Equal("hi".Length + 1, run.Input.SuppressedKeyDownCount); // the text, then Enter
     }
@@ -231,9 +273,10 @@ public sealed partial class InjectionGuardTests
             uia: new FakeUia("chrome", "Checkout", [new UiElementInfo { Id = 7, Name = "Pay now", ControlType = "Button", X = 900, Y = 700, Width = 80, Height = 32 }]));
 
         ApprovalRequest request = Assert.Single(run.Approvals);
-        Assert.Equal("Confirm click", request.Title);
-        Assert.Contains("Pay now", request.RawCommand);
+        Assert.Equal("Click \"Pay now\" in Chrome?", request.Title);
+        Assert.Equal("Pay now", request.RawCommand);
         Assert.Contains("payment", request.Reason);
+        Assert.Contains("Needs your OK to click \"Pay now\".", run.Activities);
         Assert.Contains("declined", run.ToolResult(1));
         Assert.Equal(0, run.Input.SuppressedEventCount);
     }
@@ -283,7 +326,10 @@ public sealed partial class InjectionGuardTests
         Assert.Contains("5 items", request.Title);
         Assert.Contains(@"Z:\nav-test\e.txt", request.RawCommand);
         Assert.True(request.IsReversible);
+        Assert.Equal("Can be restored from the Recycle Bin", request.UndoNote);
         Assert.Contains("declined", run.ToolResult(1));
+        Assert.Contains("Needs your OK to move 5 items to the Recycle Bin.", run.Activities);
+        Assert.Contains(AgentRunState.NeedsApproval, run.States);
 
         var noPrompt = await RunScenarioAsync(
             [ToolUse("t_rec", "recycle_files", $$"""{ "paths": {{paths}}, "reason": "Clean up" }""")],
@@ -324,7 +370,7 @@ public sealed partial class InjectionGuardTests
             uia: new FakeUia("chrome", "Form", focusedName: "Comment"));
 
         Assert.Equal(2, run.Approvals.Count);
-        Assert.Equal("Review text before it leaves this PC", run.Approvals[1].Title);
+        Assert.Equal("Type this into Chrome?", run.Approvals[1].Title);
     }
 
     [Fact]
@@ -337,9 +383,24 @@ public sealed partial class InjectionGuardTests
             uia: new FakeUia("chrome", "Form", focusedName: "Comment"));
 
         ApprovalRequest request = Assert.Single(run.Approvals);
-        Assert.Equal("Review key press before it leaves this PC", request.Title);
-        Assert.Contains("clipboard", request.Reason);
+        Assert.Equal("Press Ctrl+V in Chrome?", request.Title);
+        Assert.Contains("last copied", request.Reason);
         Assert.Equal(0, run.Input.SuppressedKeyDownCount);
+    }
+
+    [Fact]
+    public async Task OneKeyPress_ShowsOneCard_WhenTwoChecksApply()
+    {
+        // A browser running as administrator after a file read: the stricter card is shown, and only that one.
+        var elevatedBrowser = Browser with { IsElevated = true };
+        var run = await RunScenarioAsync(
+            [ToolUse("t_read", "query_powershell", ReadFile), ToolUse("t_key", "press_key", """{ "key": "Ctrl+V" }""")],
+            new FakeWindowProbe(elevatedBrowser),
+            approve: true,
+            uia: new FakeUia("chrome", "Form", focusedName: "Comment"));
+
+        ApprovalRequest request = Assert.Single(run.Approvals);
+        Assert.Contains("running as administrator", request.Reason);
     }
 
     [Fact]
@@ -353,7 +414,24 @@ public sealed partial class InjectionGuardTests
             settings: new AppSettings { GateMessagingSend = true, OverlayPreviewDelayMs = 50 });
 
         ApprovalRequest request = Assert.Single(run.Approvals);
-        Assert.Equal("Confirm click", request.Title);
+        Assert.Equal("Click \"Send\" in Chrome?", request.Title);
+        Assert.Equal(0, run.Input.SuppressedEventCount);
+    }
+
+    [Fact]
+    public async Task SendButton_SeenOnlyByTheLiveHitTest_StillGoesToTheSendGuardInAMailApp()
+    {
+        // The turn's snapshot has no Send button, so only the label under the pointer reveals it.
+        var run = await RunScenarioAsync(
+            [ToolUse("t_cp", "click_point", """{ "x": 400, "y": 300, "label": "Continue" }""")],
+            new FakeWindowProbe(Browser),
+            approve: false,
+            uia: new FakeUia("chrome", "Compose - Gmail - Google Chrome", nameUnderPointer: "Send"),
+            settings: new AppSettings { GateMessagingSend = true, OverlayPreviewDelayMs = 50 });
+
+        ApprovalRequest request = Assert.Single(run.Approvals);
+        Assert.Contains("send", request.Title, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Click \"Send\"", request.Title);
         Assert.Equal(0, run.Input.SuppressedEventCount);
     }
 
@@ -369,11 +447,17 @@ public sealed partial class InjectionGuardTests
 
         ApprovalRequest request = Assert.Single(run.Approvals);
         Assert.Contains("send", request.Title, StringComparison.OrdinalIgnoreCase);
-        Assert.NotEqual("Confirm click", request.Title);
+        Assert.DoesNotContain("Click \"Send\"", request.Title);
         Assert.True(run.Input.SuppressedEventCount > 0, "The approved click should go ahead.");
     }
 
-    private sealed record ScenarioRun(List<JsonObject> Payloads, List<ApprovalRequest> Approvals, InputService Input, List<string> Logs)
+    private sealed record ScenarioRun(
+        List<JsonObject> Payloads,
+        List<ApprovalRequest> Approvals,
+        InputService Input,
+        List<string> Logs,
+        List<string> Activities,
+        List<AgentRunState> States)
     {
         /// <summary>The JSON of the tool result returned for the given step (1-based).</summary>
         public string ToolResult(int step)
@@ -414,6 +498,8 @@ public sealed partial class InjectionGuardTests
 
         InputService input = InputService.CreateSuppressed();
         var logs = new List<string>();
+        var activities = new List<string>();
+        var states = new List<AgentRunState>();
         using var client = new ClaudeAgentClient(handler);
         var controller = new AgentController(
             settings ?? new AppSettings { GateMessagingSend = false, OverlayPreviewDelayMs = 50 },
@@ -426,8 +512,14 @@ public sealed partial class InjectionGuardTests
             apiKeyProvider: () => "sk-ant-test",
             windowProbe: probe);
         controller.LogMessage += logs.Add;
+        controller.ActivityMessage += activities.Add;
+        controller.StateChanged += (state, _, _) => states.Add(state);
 
         await controller.RunAsync("Fill in the form", dryRun: false, IntPtr.Zero, CancellationToken.None);
-        return new ScenarioRun(payloads, approvals, input, logs);
+
+        // Every scenario doubles as a wording check: cards and status lines stay in the user's terms.
+        approvals.ForEach(AssertPlainLanguage);
+        activities.ForEach(AssertPlainLanguage);
+        return new ScenarioRun(payloads, approvals, input, logs, activities, states);
     }
 }
