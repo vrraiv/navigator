@@ -142,7 +142,7 @@ public sealed class Phase3Tests
     public async Task AgentController_PinnedCalloutAndClearAnnotations_EmitCleanActivityAndRouteToOverlay()
     {
         int callNum = 0;
-        var handler = new StubHttpHandler(_ =>
+        var handler = new StubResponseHandler(_ =>
         {
             callNum++;
             if (callNum == 1)
@@ -244,7 +244,7 @@ public sealed class Phase3Tests
     public async Task AgentController_WithSelectedRegion_AttachesNativeCropImageAndModelBoundsOnTurn1()
     {
         var capturedPayloads = new List<JsonObject>();
-        var handler = new StubHttpHandler(reqBody =>
+        var handler = new StubResponseHandler(reqBody =>
         {
             capturedPayloads.Add(JsonNode.Parse(reqBody)!.AsObject());
             return """
@@ -305,7 +305,7 @@ public sealed class Phase3Tests
         int callNum = 0;
         var capturedPayloads = new List<JsonObject>();
 
-        var handler = new StubHttpHandler(reqBody =>
+        var handler = new StubResponseHandler(reqBody =>
         {
             callNum++;
             capturedPayloads.Add(JsonNode.Parse(reqBody)!.AsObject());
@@ -445,14 +445,4 @@ public sealed class Phase3Tests
         public IntPtr ResolveTargetWindow(IntPtr preferredFallbackWindow) => preferredFallbackWindow;
     }
 
-    private sealed class StubHttpHandler : HttpMessageHandler
-    {
-        private readonly Func<string, string> _fn;
-        public StubHttpHandler(Func<string, string> fn) => _fn = fn;
-        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-        {
-            string body = request.Content is not null ? await request.Content.ReadAsStringAsync(cancellationToken) : "";
-            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(_fn(body), Encoding.UTF8, "application/json") };
-        }
-    }
 }

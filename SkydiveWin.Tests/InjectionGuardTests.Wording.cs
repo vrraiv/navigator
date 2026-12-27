@@ -112,22 +112,33 @@ public sealed partial class InjectionGuardTests
         Assert.Equal("Can't be unsent", request.UndoNote);
     }
 
-    [Fact]
-    public async Task SendCard_ForEnterInAChatApp()
+    [Theory]
+    [InlineData("enter", "Enter", "discord", "#general - Discord", "Discord",
+        "This would send a message or email in Discord.", "Discord")]
+    [InlineData("Ctrl+Enter", "Ctrl+Enter", "chrome", GmailTitle, "Chrome",
+        "This page looks like Gmail, so this would send a message or email.", "Chrome, on the page titled \"" + GmailTitle + "\"")]
+    public async Task SendCard_ForASendKey(string key, string shownKey, string process, string title, string app, string why, string where)
     {
         var run = await RunScenarioAsync(
-            [ToolUse("t", "press_key", """{ "key": "enter" }""")],
-            new FakeWindowProbe(Discord), approve: false, uia: new FakeUia("discord", "#general - Discord"), settings: SendGuardOn);
+            [ToolUse("t", "press_key", $$"""{ "key": "{{key}}" }""")],
+            new FakeWindowProbe(process == "chrome" ? Browser : Discord), approve: false, uia: new FakeUia(process, title), settings: SendGuardOn);
 
-        AssertSendCard(Assert.Single(run.Approvals), "Discord", "KEY TO PRESS", "Enter",
-            "This would send a message or email in Discord." + CantShowMessage, "Discord");
-        Assert.Contains("Needs your OK to send in Discord.", run.Activities);
+        ApprovalRequest request = Assert.Single(run.Approvals);
+        AssertSendCard(request, app, "KEY TO PRESS", shownKey, why + CantShowMessage, where);
+        Assert.False(request.IsReversible);
+        Assert.Contains($"Needs your OK to send in {app}.", run.Activities);
         Assert.Contains("Okay \u2014 it wasn't sent.", run.Activities);
         Assert.Contains(AgentRunState.NeedsApproval, run.States);
+        Assert.Equal(0, run.Input.SuppressedKeyDownCount);
 
-        // What goes back to the model is unchanged.
+        // The refusal goes back to the model as an error, in the same words as before.
+        Assert.True(run.ToolResultIsError(1));
         Assert.Contains("User denied", run.ToolResult(1));
-        Assert.Contains("to send inside discord", run.ToolResult(1));
+        Assert.Contains("to send inside", run.ToolResult(1));
+
+        // The run then ends normally: the label is cleared and the closing toast is shown.
+        Assert.True(run.HudHiddenCount >= 1);
+        Assert.Contains("Done", run.Shown);
     }
 
     [Fact]
@@ -224,6 +235,8 @@ public sealed partial class InjectionGuardTests
         AssertSendCard(Assert.Single(run.Approvals), "Chrome", "BUTTON", "Send",
             "This page looks like Gmail, so this would send a message or email.",
             $"Chrome, on the page titled \"{GmailTitle}\"");
+        Assert.DoesNotContain("Click \"Send\"", run.Approvals[0].Title); // the send card, not the button-label card
+        Assert.Equal(0, run.Input.SuppressedEventCount);
     }
 
     [Fact]

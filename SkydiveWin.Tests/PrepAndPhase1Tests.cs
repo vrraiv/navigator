@@ -25,18 +25,33 @@ public sealed class PrepAndPhase1Tests
         Assert.Equal(1.00 + 5.00 + 1.25 + 0.10, cost45, precision: 6);
     }
 
+    // This replaces a table for ScreenScaleMap.ComputeTargetDimensions, which the app no longer calls. The function
+    // below is the one that sizes every screenshot sent to the model, and it had no unit test.
     [Theory]
-    [InlineData(3840, 2160, 1568, 1568, 882)] // 4K 16:9
-    [InlineData(1920, 1080, 1568, 1568, 882)] // 1080p 16:9
-    [InlineData(2560, 1600, 1568, 1568, 980)] // 16:10 laptop
-    [InlineData(3000, 2000, 1568, 1568, 1044)] // 3:2 laptop
-    [InlineData(600, 400, 1568, 600, 400)] // small lasso crop stays native
-    public void ScaleMap_ComputeTargetDimensions_PreservesAspectAndCapsLongEdge(
-        int physW, int physH, int maxLongEdge, int expectedW, int expectedH)
+    [InlineData(1280, 720)]    // already within budget: stays native
+    [InlineData(600, 400)]     // small lasso crop: stays native
+    [InlineData(1920, 1080)]   // 1080p
+    [InlineData(2560, 1600)]   // 16:10 laptop
+    [InlineData(3840, 2160)]   // 4K
+    [InlineData(1004, 1873)]   // portrait
+    [InlineData(5120, 1440)]   // ultrawide
+    public void ScreenCapture_ModelImageStaysWithinTheSizeBudgetAndKeepsItsShape(int physW, int physH)
     {
-        var (w, h) = ScreenScaleMap.ComputeTargetDimensions(physW, physH, maxLongEdge);
-        Assert.Equal(expectedW, w);
-        Assert.Equal(expectedH, h);
+        var (w, h) = ScreenCaptureService.ComputeOptimalModelDimensions(physW, physH);
+
+        Assert.InRange(w, 64, ScreenCaptureService.MaxModelLongEdge);
+        Assert.InRange(h, 64, ScreenCaptureService.MaxModelLongEdge);
+        Assert.True((long)w * h <= ScreenCaptureService.MaxModelPixelArea, $"{w}x{h} exceeds the pixel budget.");
+        Assert.True(w <= physW && h <= physH, "The image must never be scaled up.");
+        Assert.InRange(((double)w / h) / ((double)physW / physH), 0.98, 1.02);
+
+        bool fitsNatively = physW <= ScreenCaptureService.MaxModelLongEdge
+                         && physH <= ScreenCaptureService.MaxModelLongEdge
+                         && (long)physW * physH <= ScreenCaptureService.MaxModelPixelArea;
+        if (fitsNatively)
+        {
+            Assert.Equal((physW, physH), (w, h));
+        }
     }
 
     [Fact]
@@ -158,6 +173,22 @@ public sealed class PrepAndPhase1Tests
 
         Assert.True(res.RejectedByPolicy, $"Expected policy rejection for: {unsafeScript}. Output: {res.Output}");
         Assert.NotEqual(0, res.ExitCode);
+    }
+
+    // File queries reject secret paths twice: once before the script runs, and again inside it. The query tests
+    // above pass if either layer holds, so this table checks the first layer by itself.
+    [Theory]
+    [InlineData(@"Get-Content C:\Users\alice\.ssh\id_rsa", true)]
+    [InlineData(@"Get-Content C:\projects\navigator\.env", true)]
+    [InlineData(@"Join-Path 'C:\Users\alice' '.aws'", true)]
+    [InlineData(@"Get-Item C:\Users\alice\AppData\Roaming\Microsoft\Credentials\x", true)]
+    [InlineData(@"Get-ChildItem C:\Users\alice\cert.pfx", true)]
+    [InlineData(@"Get-ChildItem C:\Users\alice\Documents", false)]
+    [InlineData(@"Get-Content C:\Users\alice\Documents\environment-notes.txt", false)]
+    [InlineData("", false)]
+    public void QueryPowerShell_SecretPathCheck_FlagsCredentialPathsAndLeavesOrdinaryOnesAlone(string command, bool blocked)
+    {
+        Assert.Equal(blocked, PowerShellSafety.ContainsBlockedSensitivePath(command));
     }
 
     [Fact]
@@ -298,7 +329,7 @@ public sealed class PrepAndPhase1Tests
             capture,
             new FakeUiAutomationService(),
             new InputService(),
-            new StubOverlayPresenter(),
+            new SilentOverlay(),
             client,
             apiKeyProvider: () => "sk-ant-test");
 
@@ -379,7 +410,7 @@ public sealed class PrepAndPhase1Tests
             capture,
             new FakeUiAutomationService(),
             new InputService(),
-            new StubOverlayPresenter(),
+            new SilentOverlay(),
             client,
             approvalService: approval,
             apiKeyProvider: () => "sk-ant-test");
@@ -468,7 +499,7 @@ public sealed class PrepAndPhase1Tests
             capture,
             new FakeUiAutomationService(),
             new InputService(),
-            new StubOverlayPresenter(),
+            new SilentOverlay(),
             client,
             apiKeyProvider: () => "sk-ant-test");
 
@@ -538,7 +569,7 @@ public sealed class PrepAndPhase1Tests
             new FakeScreenCaptureService(),
             new FakeUiAutomationService(),
             new InputService(),
-            new StubOverlayPresenter(),
+            new SilentOverlay(),
             client,
             apiKeyProvider: () => "sk-ant-test");
 
@@ -684,25 +715,6 @@ public sealed class PrepAndPhase1Tests
             Task.FromResult(new PointHitTestSummary(false, null, string.Empty, string.Empty, Rect.Empty, false));
 
         public IntPtr ResolveTargetWindow(IntPtr preferredFallbackWindow) => preferredFallbackWindow;
-    }
-
-    private sealed class StubOverlayPresenter : IOverlayPresenter
-    {
-        public int PersistentAnnotationCount => 0;
-        public event Action<int>? PersistentAnnotationCountChanged { add { } remove { } }
-        public void UpdateStatus(AgentRunState state, double sessionCostUsd, bool isDryRun = false) { }
-        public void UpdateListeningLevel(double level) { }
-        public void ClearAnnotations() { }
-        public void ClearPersistentAnnotations() { }
-        public void ShowActionHud(string actionText, OverlayAccent accent = OverlayAccent.Annotation) { }
-        public void HideActionHud() { }
-        public void ShowToast(string title, string message, OverlayAccent accent = OverlayAccent.Annotation, int durationMs = 4500) { }
-        public void ShowAnnotation(AnnotationSpec spec) { }
-        public void ShowSelectedRegionFrame(int physicalLeft, int physicalTop, int physicalWidth, int physicalHeight) { }
-        public void ClearSelectedRegionFrame() { }
-        public void ShowCursorTrail(int startPhysicalX, int startPhysicalY, int endPhysicalX, int endPhysicalY, int durationMs = 350) { }
-        public void ShowTargetHighlight(int physicalX, int physicalY, string? label, OverlayAccent accent, int durationMs = 900) { }
-        public void ShowBoundingBox(int physicalX, int physicalY, int physicalWidth, int physicalHeight, string? label, OverlayAccent accent, int durationMs = 1500) { }
     }
 
     private sealed class StubApprovalService : IApprovalService

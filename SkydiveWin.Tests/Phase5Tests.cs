@@ -449,7 +449,7 @@ public sealed class Phase5Tests
             capture ?? new Phase5FakeCapture(),
             new Phase5FakeUia(),
             new InputService(),
-            new Phase5FakeOverlay(),
+            new SilentOverlay(),
             client,
             apiKeyProvider: () => "sk-ant-test");
 
@@ -520,25 +520,6 @@ public sealed class Phase5Tests
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
         public override void SetLength(long value) => throw new NotSupportedException();
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-    }
-
-    private sealed class Phase5FakeOverlay : IOverlayPresenter
-    {
-        public int PersistentAnnotationCount => 0;
-        public event Action<int>? PersistentAnnotationCountChanged { add { } remove { } }
-        public void UpdateStatus(AgentRunState state, double sessionCostUsd, bool isDryRun = false) { }
-        public void UpdateListeningLevel(double level) { }
-        public void ClearAnnotations() { }
-        public void ClearPersistentAnnotations() { }
-        public void ShowActionHud(string actionText, OverlayAccent accent = OverlayAccent.Annotation) { }
-        public void HideActionHud() { }
-        public void ShowToast(string title, string message, OverlayAccent accent = OverlayAccent.Annotation, int durationMs = 4500) { }
-        public void ShowAnnotation(AnnotationSpec spec) { }
-        public void ShowSelectedRegionFrame(int physicalLeft, int physicalTop, int physicalWidth, int physicalHeight) { }
-        public void ClearSelectedRegionFrame() { }
-        public void ShowCursorTrail(int startPhysicalX, int startPhysicalY, int endPhysicalX, int endPhysicalY, int durationMs = 350) { }
-        public void ShowTargetHighlight(int physicalX, int physicalY, string? label, OverlayAccent accent, int durationMs = 900) { }
-        public void ShowBoundingBox(int physicalX, int physicalY, int physicalWidth, int physicalHeight, string? label, OverlayAccent accent, int durationMs = 1500) { }
     }
 
     private sealed class Phase5FakeCapture : IScreenCaptureService

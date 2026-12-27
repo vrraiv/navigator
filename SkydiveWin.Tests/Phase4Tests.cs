@@ -354,7 +354,7 @@ public sealed class Phase4Tests
         int callNum = 0;
         var capturedPayloads = new List<JsonObject>();
 
-        var handler = new StubHttpHandler(reqBody =>
+        var handler = new StubResponseHandler(reqBody =>
         {
             callNum++;
             capturedPayloads.Add(JsonNode.Parse(reqBody)!.AsObject());
@@ -430,7 +430,7 @@ public sealed class Phase4Tests
             new Phase4FakeCapture(),
             new Phase4FakeUia(),
             new InputService(),
-            new Phase4FakeOverlay(),
+            new SilentOverlay(),
             client,
             apiKeyProvider: () => "sk-ant-test",
             artifactPresenter: artifactSpy);
@@ -459,7 +459,7 @@ public sealed class Phase4Tests
     public async Task AgentController_OmitsArtifactToolsWhenWebView2Unavailable()
     {
         var capturedPayloads = new List<JsonObject>();
-        var handler = new StubHttpHandler(reqBody =>
+        var handler = new StubResponseHandler(reqBody =>
         {
             capturedPayloads.Add(JsonNode.Parse(reqBody)!.AsObject());
             return """
@@ -482,7 +482,7 @@ public sealed class Phase4Tests
             new Phase4FakeCapture(),
             new Phase4FakeUia(),
             new InputService(),
-            new Phase4FakeOverlay(),
+            new SilentOverlay(),
             client,
             apiKeyProvider: () => "sk-ant-test",
             artifactPresenter: new FakeArtifactPresenter(runtimeAvailable: false));
@@ -496,7 +496,7 @@ public sealed class Phase4Tests
     public async Task AgentController_ClickPointAbortDisposesTemporaryWidgetEvasion()
     {
         int callNum = 0;
-        var handler = new StubHttpHandler(_ =>
+        var handler = new StubResponseHandler(_ =>
         {
             callNum++;
             if (callNum == 1)
@@ -541,7 +541,7 @@ public sealed class Phase4Tests
             new Phase4FakeCapture(forceDriftFail: true),
             new Phase4FakeUia(),
             new InputService(),
-            new Phase4FakeOverlay(),
+            new SilentOverlay(),
             client,
             apiKeyProvider: () => "sk-ant-test",
             artifactPresenter: artifactSpy);
@@ -601,25 +601,6 @@ public sealed class Phase4Tests
                 return ValueTask.CompletedTask;
             }
         }
-    }
-
-    private sealed class Phase4FakeOverlay : IOverlayPresenter
-    {
-        public int PersistentAnnotationCount => 0;
-        public event Action<int>? PersistentAnnotationCountChanged { add { } remove { } }
-        public void UpdateStatus(AgentRunState state, double sessionCostUsd, bool isDryRun = false) { }
-        public void UpdateListeningLevel(double level) { }
-        public void ClearAnnotations() { }
-        public void ClearPersistentAnnotations() { }
-        public void ShowActionHud(string actionText, OverlayAccent accent = OverlayAccent.Annotation) { }
-        public void HideActionHud() { }
-        public void ShowToast(string title, string message, OverlayAccent accent = OverlayAccent.Annotation, int durationMs = 4500) { }
-        public void ShowAnnotation(AnnotationSpec spec) { }
-        public void ShowSelectedRegionFrame(int physicalLeft, int physicalTop, int physicalWidth, int physicalHeight) { }
-        public void ClearSelectedRegionFrame() { }
-        public void ShowCursorTrail(int startPhysicalX, int startPhysicalY, int endPhysicalX, int endPhysicalY, int durationMs = 350) { }
-        public void ShowTargetHighlight(int physicalX, int physicalY, string? label, OverlayAccent accent, int durationMs = 900) { }
-        public void ShowBoundingBox(int physicalX, int physicalY, int physicalWidth, int physicalHeight, string? label, OverlayAccent accent, int durationMs = 1500) { }
     }
 
     private sealed class Phase4FakeCapture : IScreenCaptureService
@@ -716,14 +697,4 @@ public sealed class Phase4Tests
         public IntPtr ResolveTargetWindow(IntPtr preferredFallbackWindow) => preferredFallbackWindow;
     }
 
-    private sealed class StubHttpHandler : HttpMessageHandler
-    {
-        private readonly Func<string, string> _fn;
-        public StubHttpHandler(Func<string, string> fn) => _fn = fn;
-        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-        {
-            string body = request.Content is not null ? await request.Content.ReadAsStringAsync(cancellationToken) : "";
-            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(_fn(body), Encoding.UTF8, "application/json") };
-        }
-    }
 }
