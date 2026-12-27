@@ -1895,10 +1895,15 @@ public sealed class AgentController : IAgentController
                     string key = GetOptionalString(input, "key") ?? string.Empty;
                     EmitState(AgentRunState.Typing, dryRun);
 
+                    // The focused field is read once, for any key that is more than navigation. It decides two things:
+                    // whether this is a password or card field, and whether it is a terminal inside another app.
+                    FocusedUiSummary? focusNow = CommandSurfacePolicy.KeyNeedsApproval(key)
+                        ? await _uiAutomation.QueryLiveFocusSummaryAsync(ct)
+                        : null;
+
                     // A key aimed at a password or card field is refused before it is shown, previewed or logged.
                     if (SensitiveFieldPolicy.KeyEntersText(key))
                     {
-                        var focusNow = await _uiAutomation.QueryLiveFocusSummaryAsync(ct);
                         var sensitiveFocus = SensitiveFieldPolicy.Classify(focusNow?.IsPassword == true, focusNow?.Name);
                         if (sensitiveFocus != SensitiveFieldKind.None)
                         {
@@ -1918,7 +1923,7 @@ public sealed class AgentController : IAgentController
 
                     // One key press shows at most one card, strictest first: the terminal card, then the send guard,
                     // then the card for text that may carry local file data out.
-                    var keySurface = await CheckKeyCommandSurfaceGuardAsync(key, ct);
+                    var keySurface = await CheckKeyCommandSurfaceGuardAsync(key, ct, focusNow?.Name, focusAlreadyRead: true);
                     if (!keySurface.Allowed)
                     {
                         return TextOutcome(keySurface.Note, isError: true, isDone: false, mutated: false);
@@ -2989,17 +2994,26 @@ public sealed class AgentController : IAgentController
             ct);
     }
 
-    private async Task<CommandSurfaceDecision> CheckKeyCommandSurfaceGuardAsync(string key, CancellationToken ct)
+    /// <param name="focusedName">The focused element's name, when the caller has already read it.</param>
+    /// <param name="focusAlreadyRead">
+    /// True when <paramref name="focusedName"/> is current, even if it is null. A terminal inside another app, such
+    /// as an editor pane or a web shell in a browser, shows only through the focused element.
+    /// </param>
+    private async Task<CommandSurfaceDecision> CheckKeyCommandSurfaceGuardAsync(
+        string key,
+        CancellationToken ct,
+        string? focusedName = null,
+        bool focusAlreadyRead = false)
     {
         if (!CommandSurfacePolicy.KeyNeedsApproval(key))
         {
             return CommandSurfaceDecision.NotNeeded;
         }
 
-        // Editors report a terminal pane only through the focused element, so ask UI Automation for it in those apps.
-        string? focusedName = null;
+        // Without a name from the caller, ask UI Automation only in editors, where a terminal pane is likely.
         WindowProbeInfo foreground = _windowProbe.GetForeground();
-        if (!CommandSurfacePolicy.Classify(foreground).IsCommandSurface
+        if (!focusAlreadyRead
+            && !CommandSurfacePolicy.Classify(foreground).IsCommandSurface
             && CommandSurfacePolicy.MayHostTerminalPane(foreground.ProcessName))
         {
             focusedName = (await _uiAutomation.QueryLiveFocusSummaryAsync(ct))?.Name;
