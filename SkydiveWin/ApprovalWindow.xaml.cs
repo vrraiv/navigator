@@ -29,19 +29,12 @@ public partial class ApprovalWindow : Window
             ? "Review action before continuing"
             : request.Title;
         RawCommandBox.Text = request.RawCommand;
-        int lineCount = string.IsNullOrEmpty(request.RawCommand)
-            ? 0
-            : request.RawCommand.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n').Length;
-        string contentLabel = string.IsNullOrWhiteSpace(request.ContentLabel) ? "ACTION TO RUN" : request.ContentLabel;
-        RawCommandHeaderText.Text = lineCount == 1 && request.ContentLabel is not null
-            ? contentLabel
-            : $"{contentLabel} · {lineCount} {(lineCount == 1 ? "line" : "lines")}";
+        RawCommandHeaderText.Text = ApprovalCardText.ContentHeader(request);
         ReasonText.Text = request.Reason;
 
-        if (request.TargetPaths is { Count: > 0 })
+        if (ApprovalCardText.TargetLine(request) is { } targetLine)
         {
-            PathsText.Text = "Expected to affect: " + string.Join(", ", request.TargetPaths.Take(6))
-                + (request.TargetPaths.Count > 6 ? $" (+{request.TargetPaths.Count - 6} more)" : string.Empty);
+            PathsText.Text = targetLine;
             PathsText.Visibility = Visibility.Visible;
         }
         else
@@ -51,19 +44,14 @@ public partial class ApprovalWindow : Window
 
         if (request.IsReversible)
         {
-            ReversibilityText.Text = "Navigator says this can be undone";
+            ReversibilityText.Text = ApprovalCardText.UndoNote(request);
             ReversibilityBadge.Background = new SolidColorBrush(Color.FromRgb(0x06, 0x4E, 0x3B));
             ReversibilityBadge.BorderBrush = new SolidColorBrush(Color.FromRgb(0x34, 0xD3, 0x99));
             ReversibilityText.Foreground = new SolidColorBrush(Color.FromRgb(0xA7, 0xF3, 0xD0));
         }
         else
         {
-            ReversibilityText.Text = "Navigator says this can't be undone";
-        }
-
-        if (!string.IsNullOrWhiteSpace(request.UndoNote))
-        {
-            ReversibilityText.Text = request.UndoNote;
+            ReversibilityText.Text = ApprovalCardText.UndoNote(request);
         }
 
         _remainingSeconds = request.TimeoutSeconds <= 0

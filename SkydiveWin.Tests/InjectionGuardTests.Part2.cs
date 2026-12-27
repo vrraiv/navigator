@@ -151,6 +151,33 @@ public sealed partial class InjectionGuardTests
         Assert.Contains("password field", run.ToolResult(1));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]   // a Dry Run must not preview or log the text either
+    public async Task PasswordField_TextNeverReachesTheScreenOrTheLog(bool dryRun)
+    {
+        const string secret = "hunter2-never-shown";
+        var uia = new FakeUia("chrome", "Sign in", focusedName: "Field") { PasswordField = true };
+
+        var typed = await RunScenarioAsync(
+            [ToolUse("t", "type_text", $$"""{ "text": "{{secret}}" }""")],
+            new FakeWindowProbe(Browser), approve: true, uia: uia, dryRun: dryRun);
+        Assert.Contains("password field", typed.ToolResult(1));
+        Assert.DoesNotContain(secret, typed.ToolResult(1));
+        Assert.DoesNotContain(typed.Logs, line => line.Contains(secret));
+        Assert.DoesNotContain(typed.Shown, line => line.Contains(secret));
+        Assert.DoesNotContain(typed.Activities, line => line.Contains(secret));
+
+        // One key at a time is still the password: the key is not put on screen or in the log.
+        var key = await RunScenarioAsync(
+            [ToolUse("k", "press_key", """{ "key": "Q" }""")],
+            new FakeWindowProbe(Browser), approve: true, uia: uia, dryRun: dryRun);
+        Assert.Contains("password field", key.ToolResult(1));
+        Assert.DoesNotContain(key.Shown, line => line.Contains("Q"));
+        Assert.DoesNotContain(key.Logs, line => line.Contains("\"Q\""));
+        Assert.Equal(0, key.Input.SuppressedKeyDownCount);
+    }
+
     [Fact]
     public async Task PasswordField_ByLabel_IsRefusedBeforeTheFocusingClick()
     {
@@ -478,7 +505,8 @@ public sealed partial class InjectionGuardTests
         bool? approve,
         FakeUia uia,
         AppSettings? settings = null,
-        string denySource = "Test deny")
+        string denySource = "Test deny",
+        bool dryRun = false)
     {
         var payloads = new List<JsonObject>();
         var handler = new StubHttpHandler(body =>
@@ -518,7 +546,7 @@ public sealed partial class InjectionGuardTests
         controller.ActivityMessage += activities.Add;
         controller.StateChanged += (state, _, _) => states.Add(state);
 
-        await controller.RunAsync("Fill in the form", dryRun: false, IntPtr.Zero, CancellationToken.None);
+        await controller.RunAsync("Fill in the form", dryRun, IntPtr.Zero, CancellationToken.None);
 
         // Every scenario doubles as a wording check: cards and status lines stay in the user's terms.
         approvals.ForEach(AssertPlainLanguage);

@@ -57,8 +57,52 @@ public sealed partial class InjectionGuardTests
         Assert.Equal(matched && siteName is not null ? title : null, place.PageTitle);
     }
 
+    [Theory]
+    [InlineData("slack", "general")]
+    [InlineData("OUTLOOK.EXE", "Inbox")]
+    [InlineData("discord", "")]
+    [InlineData("chrome", GmailTitle)]
+    [InlineData("msedge", "Inbox - someone")]
+    [InlineData("firefox", "Slack | general")]
+    [InlineData("chrome", "Messages for web")]
+    [InlineData("chrome", "News")]
+    [InlineData("chrome", "")]
+    [InlineData("notepad", "Gmail notes.txt")]
+    [InlineData("", "Gmail")]
+    public void MessagingPlaces_AgreeWithTheSendGuardsOwnTest(string process, string title)
+    {
+        // Two methods run the same match. If they ever disagreed, a card could read "Send this in this app?".
+        Assert.Equal(
+            SendGuardPolicy.IsMessagingContext(process, title, out _),
+            SendGuardPolicy.TryDescribeMessagingContext(process, title, out _));
+    }
+
+    [Fact]
+    public void ApprovalCard_ComposesItsOwnLinesInPlainWords()
+    {
+        var typed = new ApprovalRequest("Type this into Chrome?", "hello", "Why", ["Chrome"], false, 0, "TEXT TO TYPE", "Can't be unsent", "Where");
+        Assert.Equal("TEXT TO TYPE", ApprovalCardText.ContentHeader(typed));
+        Assert.Equal("Where: Chrome", ApprovalCardText.TargetLine(typed));
+        Assert.Equal("Can't be unsent", ApprovalCardText.UndoNote(typed));
+
+        // A trailing line break is not a second line.
+        var message = typed with { RawCommand = "Hello team\n", ContentLabel = "MESSAGE" };
+        Assert.Equal("MESSAGE", ApprovalCardText.ContentHeader(message));
+        Assert.Equal("MESSAGE · 2 lines", ApprovalCardText.ContentHeader(message with { RawCommand = "Hi\nthere" }));
+
+        // A script card keeps the hedge: the paths and the undo claim are the assistant's own.
+        var script = new ApprovalRequest("Run this script?", "a\nb\nc", "Why", [@"C:\a", @"C:\b"], true, 0, "SCRIPT");
+        Assert.Equal("SCRIPT · 3 lines", ApprovalCardText.ContentHeader(script));
+        Assert.Equal(@"Expected to affect: C:\a, C:\b", ApprovalCardText.TargetLine(script));
+        Assert.Equal("Navigator says this can be undone", ApprovalCardText.UndoNote(script));
+        Assert.Equal("Navigator says this can't be undone", ApprovalCardText.UndoNote(script with { IsReversible = false }));
+
+        Assert.Null(ApprovalCardText.TargetLine(script with { TargetPaths = [] }));
+    }
+
     private static void AssertSendCard(ApprovalRequest request, string app, string label, string content, string reason, string affects)
     {
+        Assert.Equal("Where", request.TargetLabel);
         Assert.Equal($"Send this in {app}?", request.Title);
         Assert.Equal(label, request.ContentLabel);
         Assert.Equal(content, request.RawCommand);
@@ -220,6 +264,57 @@ public sealed partial class InjectionGuardTests
 
         // What goes back to the model is unchanged.
         Assert.Contains("User denied the mutating PowerShell command", run.ToolResult(1));
+    }
+
+    [Fact]
+    public async Task ClickWithNoLabel_ShowsNoToolNameOrPosition()
+    {
+        // The model may leave the label out. The log keeps the tool name and position; the screen does not.
+        var run = await RunScenarioAsync(
+            [
+                ToolUse("a", "click_point", """{ "x": 400, "y": 300 }"""),
+                ToolUse("b", "drag", """{ "start_x": 100, "start_y": 100, "end_x": 300, "end_y": 300 }""")
+            ],
+            new FakeWindowProbe(Notepad), approve: true, uia: new FakeUia("notepad", "Untitled"));
+
+        Assert.DoesNotContain(run.Shown, line => line.Contains("click_point") || line.Contains("400") || line.Contains("->"));
+        Assert.DoesNotContain(run.Activities, line => line.Contains("click_point") || line.Contains("400"));
+        Assert.Contains("Dragging", run.Shown);
+    }
+
+    [Fact]
+    public async Task DryRun_PreviewsUsePlainWords()
+    {
+        var elements = new List<UiElementInfo>
+        {
+            new() { Id = 3, Name = "Save", ControlType = "Button", X = 300, Y = 200, Width = 80, Height = 30 },
+            new() { Id = 4, Name = "Subject", ControlType = "Edit", X = 300, Y = 260, Width = 300, Height = 30 }
+        };
+        const string script = """{ "command": "Write-Output 'x'", "reason": "Rename the report", "target_paths": [], "reversible": true }""";
+        var run = await RunScenarioAsync(
+            [
+                ToolUse("a", "click_element", """{ "element_id": 3, "snapshot_id": 1 }"""),
+                ToolUse("b", "click_point", """{ "x": 400, "y": 300, "label": "Menu" }"""),
+                ToolUse("c", "click_point", """{ "x": 400, "y": 300 }"""),
+                ToolUse("d", "type_into_element", """{ "element_id": 4, "snapshot_id": 1, "text": "Hello" }"""),
+                ToolUse("e", "press_key", """{ "key": "ctrl+s" }"""),
+                ToolUse("f", "scroll", """{ "x": 400, "y": 300, "direction": "down", "amount": 3 }"""),
+                ToolUse("g", "drag", """{ "start_x": 100, "start_y": 100, "end_x": 300, "end_y": 300, "label": "Slider" }"""),
+                ToolUse("h", "run_powershell_mutate", script)
+            ],
+            new FakeWindowProbe(Notepad), approve: true, uia: new FakeUia("notepad", "Untitled", elements), dryRun: true);
+
+        // Every label shown in a Dry Run has already passed the plain-language check in the helper.
+        Assert.Contains("Preview: Save", run.Shown);
+        Assert.Contains("Preview: Menu", run.Shown);
+        Assert.Contains("Preview", run.Shown);
+        Assert.Contains("Preview: Type into Subject", run.Shown);
+        Assert.Contains("Pressing Ctrl+S", run.Shown);
+        Assert.Contains("Preview: Scrolling down", run.Shown);
+        Assert.Contains("Preview: Slider", run.Shown);
+        Assert.Contains("Preview: Rename the report", run.Shown);
+        Assert.Empty(run.Approvals);
+        Assert.Equal(0, run.Input.SuppressedEventCount);
     }
 
     [Fact]

@@ -1420,9 +1420,7 @@ public sealed class AgentController : IAgentController
                     Log(sensitiveField
                         ? $"Typing [masked] into verified #{elementId} \"{resolved.ElementLabel}\" (mode={mode}, commit={commit})"
                         : $"Typing \"{Truncate(text, 42)}\" into verified #{elementId} \"{resolved.ElementLabel}\" (mode={mode}, commit={commit})");
-                    EmitActivity(sensitiveField
-                        ? "Entering protected text..."
-                        : $"Typing into \"{Truncate(resolved.ElementLabel, 36)}\"");
+                    EmitActivity($"Typing into \"{Truncate(resolved.ElementLabel, 36)}\"");
                     var (typedChars, abortedMidType) = await _inputService.TypeTextChunkedAsync(
                         text,
                         ct,
@@ -1497,13 +1495,24 @@ public sealed class AgentController : IAgentController
                     string commit = ResolveCommitKey(input);
 
                     EmitState(AgentRunState.Typing, dryRun);
+
+                    // Password and card fields are refused before the text could be shown, previewed or logged,
+                    // in a Dry Run too.
+                    var liveFocus = await _uiAutomation.QueryLiveFocusSummaryAsync(ct);
+                    var sensitiveFocus = SensitiveFieldPolicy.Classify(liveFocus?.IsPassword == true, liveFocus?.Name, expectedFocus);
+                    if (sensitiveFocus != SensitiveFieldKind.None)
+                    {
+                        NoteSensitiveFieldSkipped(sensitiveFocus, "type_text");
+                        return TextOutcome(
+                            $"{SensitiveFieldPolicy.RefusalMessage(sensitiveFocus)} Zero characters were typed.",
+                            isError: true, isDone: false, mutated: false);
+                    }
+
                     bool likelySensitive = UserFacingFormatter.IsSensitiveInputLabel(expectedFocus);
                     _overlay.ShowActionHud(
-                        likelySensitive
-                            ? "Entering protected text..."
-                            : !string.IsNullOrWhiteSpace(expectedFocus)
-                                ? $"Typing into {Truncate(expectedFocus, 32)}"
-                                : "Typing...",
+                        !string.IsNullOrWhiteSpace(expectedFocus)
+                            ? $"Typing into {Truncate(expectedFocus, 32)}"
+                            : "Typing...",
                         dryRun ? OverlayAccent.DryRun : OverlayAccent.TypeOrKey);
 
                     if (dryRun)
@@ -1516,17 +1525,6 @@ public sealed class AgentController : IAgentController
                         return TextOutcome(
                             $"Dry Run (Overlay Only) active: previewed type_text ({previewText}) without injecting keystrokes.",
                             isError: false, isDone: false, mutated: false);
-                    }
-
-                    // Password and card fields are refused before any card could show the text.
-                    var liveFocus = await _uiAutomation.QueryLiveFocusSummaryAsync(ct);
-                    var sensitiveFocus = SensitiveFieldPolicy.Classify(liveFocus?.IsPassword == true, liveFocus?.Name, expectedFocus);
-                    if (sensitiveFocus != SensitiveFieldKind.None)
-                    {
-                        NoteSensitiveFieldSkipped(sensitiveFocus, "type_text");
-                        return TextOutcome(
-                            $"{SensitiveFieldPolicy.RefusalMessage(sensitiveFocus)} Zero characters were typed.",
-                            isError: true, isDone: false, mutated: false);
                     }
 
                     // When the send guard shows its card for this text, the data-leaving card is not shown as well.
@@ -1599,11 +1597,9 @@ public sealed class AgentController : IAgentController
                     Log(focusIsSensitive
                         ? $"Typing [masked] into {focusLogLabel} (commit={commit})"
                         : $"Typing \"{Truncate(text, 45)}\" into {focusLogLabel} (commit={commit})");
-                    EmitActivity(focusIsSensitive
-                        ? "Entering protected text..."
-                        : !string.IsNullOrWhiteSpace(liveFocus?.Name)
-                            ? $"Typing into \"{Truncate(liveFocus.Name, 36)}\""
-                            : "Typing...");
+                    EmitActivity(!string.IsNullOrWhiteSpace(liveFocus?.Name)
+                        ? $"Typing into \"{Truncate(liveFocus.Name, 36)}\""
+                        : "Typing...");
 
                     var (typedChars, abortedMidType) = await _inputService.TypeTextChunkedAsync(
                         text,
@@ -1693,6 +1689,10 @@ public sealed class AgentController : IAgentController
                     int mx = GetRequiredInt(input, "x");
                     int my = GetRequiredInt(input, "y");
                     string label = GetOptionalString(input, "label") ?? $"{name} ({mx},{my})";
+
+                    // What the user sees. The fallback above names the tool and the position, which is for the log only.
+                    string shownLabel = (GetOptionalString(input, "label") ?? string.Empty).Trim();
+                    string previewLabel = shownLabel.Length > 0 ? $"Preview: {shownLabel}" : "Preview";
                     string button = name switch
                     {
                         "double_click" => "double",
@@ -1706,8 +1706,8 @@ public sealed class AgentController : IAgentController
                     if (dryRun)
                     {
                         EmitState(AgentRunState.Clicking, dryRun: true);
-                        _overlay.ShowActionHud($"Preview: {label}", OverlayAccent.DryRun);
-                        _overlay.ShowTargetHighlight(px, py, $"Preview: {label}", OverlayAccent.DryRun, durationMs: 1300);
+                        _overlay.ShowActionHud(previewLabel, OverlayAccent.DryRun);
+                        _overlay.ShowTargetHighlight(px, py, previewLabel, OverlayAccent.DryRun, durationMs: 1300);
                         await Task.Delay(previewMs, ct);
                         Log($"[DRY RUN] Would {modPrefix}{button}-click \"{label}\" at model ({mx}, {my}) -> physical ({px}, {py})");
                         await Task.Delay(220, ct);
@@ -1798,7 +1798,7 @@ public sealed class AgentController : IAgentController
                             _activeZoom = new ActiveZoomRegion(turn, crop.ModelLeft, crop.ModelTop, crop.ModelRight, crop.ModelBottom, decisionFrame);
 
                             EmitState(AgentRunState.Annotating, dryRun: false);
-                            _overlay.ShowActionHud($"Checking target: {Truncate(label, 30)}", OverlayAccent.Annotation);
+                            _overlay.ShowActionHud(shownLabel.Length > 0 ? $"Checking target: {Truncate(shownLabel, 30)}" : "Checking target", OverlayAccent.Annotation);
                             _overlay.ShowBoundingBox(
                                 crop.PhysicalLeft,
                                 crop.PhysicalTop,
@@ -1826,11 +1826,11 @@ public sealed class AgentController : IAgentController
                     // Show click-through preview (OverlayWindow has WDA_EXCLUDEFROMCAPTURE so GDI drift guard never sees it!)
                     OverlayAccent clickAccent = AccentForButton(button);
                     EmitState(AgentRunState.Clicking, dryRun: false);
-                    _overlay.ShowActionHud(UserFacingFormatter.DescribeClick(button, modifiers, label), clickAccent);
+                    _overlay.ShowActionHud(UserFacingFormatter.DescribeClick(button, modifiers, shownLabel), clickAccent);
                     _overlay.ShowTargetHighlight(
                         px,
                         py,
-                        $"{modPrefix}{label}",
+                        $"{modPrefix}{shownLabel}",
                         clickAccent,
                         durationMs: previewMs + 550);
 
@@ -1877,7 +1877,7 @@ public sealed class AgentController : IAgentController
                     _motionAbortTracker = default;
                     _inputService.ReleaseCommonModifiers();
                     Log($"{modPrefix}{button}-click \"{label}\" at ({mx}, {my}) -> physical ({px}, {py})");
-                    EmitActivity($"Clicking \"{Truncate(label, 40)}\"");
+                    EmitActivity(shownLabel.Length > 0 ? $"Clicking \"{Truncate(shownLabel, 40)}\"" : "Clicking...");
                     if (glideMs > 0)
                     {
                         var (curX, curY) = InputService.GetCurrentCursorPhysicalPosition();
@@ -1898,15 +1898,8 @@ public sealed class AgentController : IAgentController
                 {
                     string key = GetOptionalString(input, "key") ?? string.Empty;
                     EmitState(AgentRunState.Typing, dryRun);
-                    _overlay.ShowActionHud($"Pressing {UserFacingFormatter.FormatKeyForDisplay(key)}", dryRun ? OverlayAccent.DryRun : OverlayAccent.TypeOrKey);
 
-                    if (dryRun)
-                    {
-                        Log($"[DRY RUN] Would press key \"{key}\"");
-                        await Task.Delay(220, ct);
-                        return TextOutcome($"Dry Run (Overlay Only) active: skipped injecting key '{key}'.", isError: false, isDone: false, mutated: false);
-                    }
-
+                    // A key aimed at a password or card field is refused before it is shown, previewed or logged.
                     if (SensitiveFieldPolicy.KeyEntersText(key))
                     {
                         var focusNow = await _uiAutomation.QueryLiveFocusSummaryAsync(ct);
@@ -1916,6 +1909,15 @@ public sealed class AgentController : IAgentController
                             NoteSensitiveFieldSkipped(sensitiveFocus, "press_key");
                             return TextOutcome(SensitiveFieldPolicy.RefusalMessage(sensitiveFocus), isError: true, isDone: false, mutated: false);
                         }
+                    }
+
+                    _overlay.ShowActionHud($"Pressing {UserFacingFormatter.FormatKeyForDisplay(key)}", dryRun ? OverlayAccent.DryRun : OverlayAccent.TypeOrKey);
+
+                    if (dryRun)
+                    {
+                        Log($"[DRY RUN] Would press key \"{key}\"");
+                        await Task.Delay(220, ct);
+                        return TextOutcome($"Dry Run (Overlay Only) active: skipped injecting key '{key}'.", isError: false, isDone: false, mutated: false);
                     }
 
                     // One key press shows at most one card, strictest first: the terminal card, then the send guard,
@@ -2012,13 +2014,14 @@ public sealed class AgentController : IAgentController
                     int boxH = Math.Max(12, Math.Abs(pey - psy));
 
                     EmitState(AgentRunState.Clicking, dryRun);
-                    _overlay.ShowActionHud($"Dragging {label}", dryRun ? OverlayAccent.DryRun : OverlayAccent.Click);
+                    string shownDragLabel = (GetOptionalString(input, "label") ?? string.Empty).Trim();
+                    _overlay.ShowActionHud(shownDragLabel.Length > 0 ? $"Dragging {shownDragLabel}" : "Dragging", dryRun ? OverlayAccent.DryRun : OverlayAccent.Click);
                     _overlay.ShowBoundingBox(
                         boxX,
                         boxY,
                         boxW,
                         boxH,
-                        dryRun ? $"Preview: {label}" : label,
+                        dryRun ? (shownDragLabel.Length > 0 ? $"Preview: {shownDragLabel}" : "Preview") : shownDragLabel,
                         dryRun ? OverlayAccent.DryRun : OverlayAccent.Click,
                         durationMs: dryRun ? 1300 : previewMs + 600);
 
@@ -2862,7 +2865,8 @@ public sealed class AgentController : IAgentController
                 IsReversible: false,
                 TimeoutSeconds: _settings.SendGuardTimeoutSeconds,
                 ContentLabel: card.ContentLabel,
-                UndoNote: "Can't be unsent"),
+                UndoNote: "Can't be unsent",
+                TargetLabel: "Where"),
             ct);
 
         if (!decision.Approved)
@@ -2961,7 +2965,8 @@ public sealed class AgentController : IAgentController
                 IsReversible: false,
                 TimeoutSeconds: card.TimeoutSeconds,
                 ContentLabel: card.ContentLabel,
-                UndoNote: card.UndoNote),
+                UndoNote: card.UndoNote,
+                TargetLabel: "Where"),
             ct);
 
         if (!decision.Approved)
