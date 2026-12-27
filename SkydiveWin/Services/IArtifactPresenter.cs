@@ -1,5 +1,19 @@
 namespace SkydiveWin.Services;
 
+public enum ArtifactAppearance
+{
+    Margin,
+    Floating,
+    Window
+}
+
+public enum ArtifactTheme
+{
+    Auto,
+    Light,
+    Dark
+}
+
 public sealed record ArtifactRenderRequest(
     string Id,
     string Title,
@@ -9,7 +23,13 @@ public sealed record ArtifactRenderRequest(
     int? PhysicalWidth,
     int? PhysicalHeight,
     IntPtr AnchorWindowHandle,
-    bool ForceReanchor = false);
+    bool ForceReanchor = false,
+    ArtifactAppearance Appearance = ArtifactAppearance.Margin,
+    ArtifactTheme Theme = ArtifactTheme.Auto,
+    bool ResolvedLightBackground = false,
+    byte? SampledBgR = null,
+    byte? SampledBgG = null,
+    byte? SampledBgB = null);
 
 public sealed record ArtifactRenderResult(
     bool Success,

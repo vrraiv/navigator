@@ -206,6 +206,15 @@ public sealed class ArtifactWidgetManager : IArtifactPresenter, IDisposable
                 window.ApplyProgrammaticPlacement(left, top, w, h);
             }
 
+            bool isLightTheme = ArtifactHtmlSandbox.ResolveIsLightTheme(request.Theme, request.ResolvedLightBackground);
+            bool useTransparentBody = request.Appearance != ArtifactAppearance.Window;
+            window.ApplyVisualStyle(
+                request.Appearance,
+                isLightTheme,
+                request.SampledBgR,
+                request.SampledBgG,
+                request.SampledBgB);
+
             bool preserveUserDetach = !isNew && window.UserExplicitlyDetached && !request.ForceReanchor;
             if (!preserveUserDetach)
             {
@@ -245,7 +254,7 @@ public sealed class ArtifactWidgetManager : IArtifactPresenter, IDisposable
             IReadOnlyList<string> runtimeErrors;
             try
             {
-                runtimeErrors = await window.RenderSandboxedHtmlAsync(env, request.Html, ct);
+                runtimeErrors = await window.RenderSandboxedHtmlAsync(env, request.Html, isLightTheme, useTransparentBody, ct);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {

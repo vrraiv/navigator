@@ -9,12 +9,16 @@ public enum AnnotationStyle
     Highlight,
     Arrow,
     Callout,
-    Spotlight
+    Spotlight,
+    MarginNote,
+    Underline,
+    Bracket
 }
 
 /// <summary>
 /// Describes a visual overlay annotation in physical screen coordinates.
-/// Supports transient previews as well as persistent (pinned) highlights, arrows, callouts, and spotlights.
+/// Supports transient previews as well as persistent (pinned) highlights, arrows, callouts,
+/// spotlights, paper-adaptive margin notes, underlines, and editorial brackets.
 /// </summary>
 public sealed record AnnotationSpec(
     string Id,
@@ -30,7 +34,8 @@ public sealed record AnnotationSpec(
     OverlayAccent Accent,
     bool Persist,
     int DurationMs,
-    IntPtr AnchorWindowHandle);
+    IntPtr AnchorWindowHandle,
+    bool IsLightBackground = false);
 
 /// <summary>
 /// Represents a user-selected screen region captured fresh on turn 1 for focused visual queries.

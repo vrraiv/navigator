@@ -99,6 +99,13 @@ public readonly record struct DriftCheckResult(
     int PatchHeight,
     string Reason);
 
+public readonly record struct RegionBackgroundSample(
+    byte R,
+    byte G,
+    byte B,
+    double RelativeLuminance,
+    bool IsLight);
+
 public sealed class NativeZoomCrop
 {
     public required byte[] JpegBytes { get; init; }
@@ -219,6 +226,72 @@ public sealed class ScreenCaptureService : IScreenCaptureService
 
     public static byte[] EncodeJpegFromBgra(byte[] bgraPixels, int width, int height, int quality = 78) =>
         EncodeJpeg(bgraPixels, width, height, Math.Clamp(quality, 30, 95));
+
+    /// <summary>
+    /// Samples the median background RGB and relative luminance inside a physical pixel rectangle
+    /// (relative to the captured frame's top-left) so overlays automatically adapt to light paper vs dark apps.
+    /// Using per-channel medians prevents thin text strokes from darkening a white page sample.
+    /// </summary>
+    public static RegionBackgroundSample SampleRegionBackground(
+        byte[]? bgraPixels,
+        int imageWidth,
+        int imageHeight,
+        int rectLeft,
+        int rectTop,
+        int rectWidth,
+        int rectHeight)
+    {
+        if (bgraPixels is null
+            || imageWidth <= 0
+            || imageHeight <= 0
+            || bgraPixels.Length < imageWidth * imageHeight * 4)
+        {
+            return new RegionBackgroundSample(0x0B, 0x12, 0x20, 0.06, IsLight: false);
+        }
+
+        int x0 = Math.Clamp(rectLeft, 0, imageWidth - 1);
+        int y0 = Math.Clamp(rectTop, 0, imageHeight - 1);
+        int x1 = Math.Clamp(rectLeft + Math.Max(1, rectWidth), x0 + 1, imageWidth);
+        int y1 = Math.Clamp(rectTop + Math.Max(1, rectHeight), y0 + 1, imageHeight);
+
+        int spanW = x1 - x0;
+        int spanH = y1 - y0;
+        int stepX = Math.Max(1, spanW / 16);
+        int stepY = Math.Max(1, spanH / 16);
+
+        var rSamples = new List<byte>(289);
+        var gSamples = new List<byte>(289);
+        var bSamples = new List<byte>(289);
+
+        int stride = imageWidth * 4;
+        for (int y = y0; y < y1; y += stepY)
+        {
+            int row = y * stride;
+            for (int x = x0; x < x1; x += stepX)
+            {
+                int idx = row + x * 4;
+                bSamples.Add(bgraPixels[idx]);
+                gSamples.Add(bgraPixels[idx + 1]);
+                rSamples.Add(bgraPixels[idx + 2]);
+            }
+        }
+
+        if (rSamples.Count == 0)
+        {
+            return new RegionBackgroundSample(0x0B, 0x12, 0x20, 0.06, IsLight: false);
+        }
+
+        rSamples.Sort();
+        gSamples.Sort();
+        bSamples.Sort();
+
+        int mid = rSamples.Count / 2;
+        byte r = rSamples[mid];
+        byte g = gSamples[mid];
+        byte b = bSamples[mid];
+        double lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0;
+        return new RegionBackgroundSample(r, g, b, lum, IsLight: lum >= 0.56);
+    }
 
     public ScreenCaptureFrame CapturePrimaryMonitor(bool updateBaseline = true)
     {

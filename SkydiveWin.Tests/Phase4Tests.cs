@@ -92,25 +92,145 @@ public sealed class Phase4Tests
     }
 
     [Fact]
-    public void ArtifactHtmlSandbox_SafePlacementReservesBottomApprovalAndDismissZones()
+    public void ArtifactHtmlSandbox_ExplicitRightMarginPlacementStaysInMarginAndClearsDismissBar()
     {
+        // Explicit right-margin request (e.g. beside a PDF column) must NOT be shoved left onto text for a closed approval card.
         var (left, top, w, h) = ArtifactHtmlSandbox.ComputeSafePlacement(
             workLeft: 0,
             workTop: 0,
             workWidth: 1920,
             workHeight: 1040,
-            requestedLeftDip: 1800,
-            requestedTopDip: 950,
-            requestedWidthDip: 500,
-            requestedHeightDip: 450);
+            requestedLeftDip: 1500,
+            requestedTopDip: 120,
+            requestedWidthDip: 380,
+            requestedHeightDip: 620);
 
+        Assert.Equal(1500, left);
+        Assert.Equal(120, top);
+        Assert.Equal(380, w);
+        Assert.Equal(620, h);
         Assert.True(left + w <= 1920);
-        Assert.True(top + h <= 1040 - ArtifactHtmlSandbox.BottomSafeReserveDip + 1);
+        Assert.True(top + h <= 1040 - ArtifactHtmlSandbox.ExplicitBottomSafeReserveDip + 1);
 
-        // Must not overlap the bottom-right ApprovalWindow safe zone (480x360)
-        bool overlapsApproval = left + w > (1920 - ArtifactHtmlSandbox.ApprovalSafeWidthDip)
-                             && top + h > (1040 - ArtifactHtmlSandbox.ApprovalSafeHeightDip);
-        Assert.False(overlapsApproval);
+        // Out-of-bounds explicit coordinates still clamp safely inside work area and clear the bottom dismiss strip.
+        var (clampedLeft, clampedTop, cw, ch) = ArtifactHtmlSandbox.ComputeSafePlacement(
+            workLeft: 0,
+            workTop: 0,
+            workWidth: 1920,
+            workHeight: 1040,
+            requestedLeftDip: 1850,
+            requestedTopDip: 960,
+            requestedWidthDip: 420,
+            requestedHeightDip: 400);
+
+        Assert.True(clampedLeft + cw <= 1920);
+        Assert.True(clampedTop + ch <= 1040 - ArtifactHtmlSandbox.ExplicitBottomSafeReserveDip + 1);
+    }
+
+    [Fact]
+    public void ArtifactHtmlSandbox_LightThemeAndTransparentCanvasEmitPaperInkStyles()
+    {
+        string lightShell = ArtifactHtmlSandbox.BuildOuterShellHtml(
+            "<p>Paper note</p>",
+            includeVendorAssets: true,
+            isLightTheme: true,
+            transparentBackground: true);
+
+        Assert.Contains("data-theme=\"light\"", lightShell);
+        Assert.Contains("color-scheme: light", lightShell);
+        Assert.Contains("background: transparent", lightShell);
+        Assert.Contains("allowtransparency=\"true\"", lightShell);
+        Assert.Contains("#0F172A", lightShell);
+        Assert.Equal(ArtifactAppearance.Margin, ArtifactHtmlSandbox.ParseAppearance(null));
+        Assert.Equal(ArtifactAppearance.Floating, ArtifactHtmlSandbox.ParseAppearance("floating"));
+        Assert.Equal(ArtifactAppearance.Window, ArtifactHtmlSandbox.ParseAppearance("window"));
+        Assert.True(ArtifactHtmlSandbox.ResolveIsLightTheme(ArtifactTheme.Auto, sampledLightBackground: true));
+        Assert.False(ArtifactHtmlSandbox.ResolveIsLightTheme(ArtifactTheme.Dark, sampledLightBackground: true));
+    }
+
+    [Fact]
+    public void ScreenCaptureService_SampleRegionBackgroundDetectsWhitePaperWithTextAndDarkApps()
+    {
+        const int w = 120;
+        const int h = 80;
+
+        // White paper (#FFFFFF) with ~15% dark text strokes -> median must stay white & light!
+        byte[] paper = new byte[w * h * 4];
+        for (int i = 0; i < paper.Length; i += 4)
+        {
+            paper[i] = 0xFA;     // B
+            paper[i + 1] = 0xFC; // G
+            paper[i + 2] = 0xFF; // R
+            paper[i + 3] = 0xFF;
+        }
+        for (int y = 10; y < 70; y += 8)
+        {
+            for (int x = 10; x < 110; x++)
+            {
+                int idx = (y * w + x) * 4;
+                paper[idx] = 0x10;
+                paper[idx + 1] = 0x10;
+                paper[idx + 2] = 0x10;
+            }
+        }
+
+        var lightSample = ScreenCaptureService.SampleRegionBackground(paper, w, h, 0, 0, w, h);
+        Assert.True(lightSample.IsLight);
+        Assert.True(lightSample.R >= 245 && lightSample.G >= 245 && lightSample.B >= 245);
+
+        // Dark IDE (#181C28)
+        byte[] dark = new byte[w * h * 4];
+        for (int i = 0; i < dark.Length; i += 4)
+        {
+            dark[i] = 0x28;
+            dark[i + 1] = 0x1C;
+            dark[i + 2] = 0x18;
+            dark[i + 3] = 0xFF;
+        }
+
+        var darkSample = ScreenCaptureService.SampleRegionBackground(dark, w, h, 0, 0, w, h);
+        Assert.False(darkSample.IsLight);
+        Assert.Equal(0x18, darkSample.R);
+    }
+
+    [Fact]
+    public void MarginAnnotationsAndToggleHotkeyFallbacks_ParseCleanly()
+    {
+        Assert.Equal(AnnotationStyle.MarginNote, AgentController.ParseAnnotationStyle("margin_note", hasSize: false, hasBody: true));
+        Assert.Equal(AnnotationStyle.Underline, AgentController.ParseAnnotationStyle("underline", hasSize: true, hasBody: false));
+        Assert.Equal(AnnotationStyle.Bracket, AgentController.ParseAnnotationStyle("bracket", hasSize: true, hasBody: true));
+
+        var candidates = TrayIconService.GetToggleHotkeyCandidates("Ctrl+Alt+Space");
+        Assert.Equal("Ctrl+Alt+Space", candidates[0]);
+        Assert.Contains("Ctrl+Alt+N", candidates);
+        Assert.True(candidates.Count >= 4);
+
+        // Configured hotkey already in fallbacks should not be duplicated.
+        var deduped = TrayIconService.GetToggleHotkeyCandidates("Ctrl+Alt+N");
+        Assert.Equal("Ctrl+Alt+N", deduped[0]);
+        Assert.Equal(deduped.Count, deduped.Distinct(StringComparer.OrdinalIgnoreCase).Count());
+    }
+
+    [Fact]
+    public void ClaudeAgentClient_SystemPromptAndToolResultsWarnAboutCaptureExclusion()
+    {
+        var sys = ClaudeAgentClient.BuildCachedSystemBlocks(1408, 792, includeInteractiveArtifactTools: true);
+        string sysText = sys[0]!["text"]!.GetValue<string>();
+        Assert.Contains("excluded from screen captures", sysText, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("NEVER call `screenshot`", sysText, StringComparison.OrdinalIgnoreCase);
+
+        var tools = ClaudeAgentClient.BuildCachedToolsArray(1408, 792, includeInteractiveArtifactTools: true);
+        var renderTool = tools.First(t => t?["name"]?.GetValue<string>() == "render_artifact")!.AsObject();
+        var props = renderTool["input_schema"]!["properties"]!.AsObject();
+        Assert.NotNull(props["appearance"]);
+        Assert.NotNull(props["theme"]);
+        Assert.Contains("capture-excluded", renderTool["description"]!.GetValue<string>(), StringComparison.OrdinalIgnoreCase);
+
+        var drawTool = tools.First(t => t?["name"]?.GetValue<string>() == "draw_annotation")!.AsObject();
+        string styleEnum = drawTool["input_schema"]!["properties"]!["style"]!["enum"]!.ToJsonString();
+        Assert.Contains("margin_note", styleEnum);
+        Assert.Contains("underline", styleEnum);
+        Assert.Contains("bracket", styleEnum);
     }
 
     [Fact]

@@ -756,9 +756,10 @@ public sealed class ClaudeAgentClient : IDisposable
         string artifactGuidance = includeInteractiveArtifactTools
             ? $$"""
                - INTERACTIVE ONSCREEN ARTIFACTS (`render_artifact`): Whenever the user asks for an interactive visualization, equation explorer, chart, calculator, diagram, or explorable widget, ALWAYS use `render_artifact` to float it directly on screen beside their window — do NOT write an HTML file to Desktop via PowerShell or open a browser tab unless the user explicitly asks to save a file.
-                 * `render_artifact` runs in a strictly offline sandbox: NO external CDNs or network fetches will load. Offline KaTeX (`$...$`, `$$...$$`, `katex.render(...)`) and `NavChart` (`NavChart.line(el, {title, series})`, `NavChart.bar(el, {title, data})`, `NavChart.scatter(el, {title, series})`) are preloaded locally automatically! Keep `html` compact (<16 KB, max 32 KB).
+                 * `render_artifact` defaults to chromeless `appearance: "margin"` and `theme: "auto"` (auto-detects white paper vs dark apps and blends seamlessly into page margins with hover-only controls — NO clunky window chrome). Use CSS variables (`var(--text)`, `var(--muted)`, `var(--surface)`, `var(--border)`, `var(--accent)`) instead of hardcoding dark-only backgrounds so your diagrams adapt cleanly to white PDFs and dark IDEs alike! Use `appearance: "floating"` for a frosted card over busy content, or `"window"` only when a titled panel is specifically helpful.
+                 * `render_artifact` runs in a strictly offline sandbox: NO external CDNs or network fetches will load. Offline KaTeX (`$...$`, `$$...$$`, `katex.render(...)`) and `NavChart` (`NavChart.line(el, {title, series})`, `NavChart.bar(el, {title, data})`, `NavChart.scatter(el, {title, series})`) are preloaded locally automatically and adapt to light/dark themes! Keep `html` compact (<16 KB, max 32 KB).
                  * Interactive buttons inside widgets can call `NavigatorBridge.copyText(text)` (copies to clipboard on click) or `NavigatorBridge.pulseHighlight({x, y, width, height, label})` (pulses a highlight strictly inside the anchored window in {{dims}} coordinates; ignored if the widget is detached or unanchored).
-                 * You can combine `render_artifact` with `draw_annotation` highlights or arrows pointing to terms on the page. If `render_artifact` reports any JS or CSP errors, fix them immediately by calling `render_artifact` again with the same `id`.
+                 * You can combine `render_artifact` with `draw_annotation` highlights, `underline`, `bracket`, `arrow`, or click-through `margin_note` callouts pointing to terms on the page. If `render_artifact` reports any JS or CSP errors, fix them immediately by calling `render_artifact` again with the same `id`.
                - BACKGROUND SCREEN WATCHERS (`watch_screen`, `stop_watchers`): When the user asks to monitor a build, terminal, download, or page region and alert them when it changes or settles, call `watch_screen` (zero API tokens while polling; notifies with a desktop toast and chime).
                - REUSABLE ROUTINES (`save_routine`, `list_routines`, `delete_routine`): ONLY call `save_routine` when the user explicitly asks to save a task as a reusable routine (opens a review editor with plain-English goal & steps — never put raw tool JSON or PowerShell scripts into routines).
             """
@@ -792,9 +793,10 @@ public sealed class ClaudeAgentClient : IDisposable
                  * Use `query_powershell` for read-only inspection (full PowerShell cmdlet names — no aliases, no .NET static/method calls; `$DesktopPath`, `$PublicDesktopPath`, `$DocumentsPath`, `$DownloadsPath` and helpers `Get-DesktopShortcuts` / `Get-ShortcutInfo` are preloaded).
                  * Use `recycle_files` to move unwanted files or shortcuts safely to the Windows Recycle Bin (always prefer this over `run_powershell_mutate` when deleting user files/shortcuts).
                  * Use `run_powershell_mutate` ONLY for mutating scripts that cannot be done via `recycle_files`; it always prompts the user for explicit approval.
-            5. VISUAL ANNOTATIONS & SELECTED AREAS:
+            5. VISUAL ANNOTATIONS, OVERLAY VISIBILITY & SELECTED AREAS:
                - Call `screenshot` if a screenshot was omitted as unchanged and you explicitly need a fresh image.
-               - Use `draw_annotation` when asked to highlight, point out, spotlight, or explain anything on screen (documents, tables, charts, images, UI controls) without clicking. Set `persist: true` so visual highlights, arrows, spotlights, or floating `callout` summary cards stay pinned on screen after you finish until the user clears them. Call `clear_annotations` when asked to remove pinned highlights.
+               - Use `draw_annotation` when asked to highlight, underline, bracket, point out, spotlight, or place click-through `margin_note` explanations on screen (documents, papers, tables, charts, images, UI controls) without clicking. Set `persist: true` so annotations stay pinned on screen (tracking window movement) until the user clears them. For static text/margin notes over a PDF or article, prefer `style: "margin_note"` with optional `(from_x, from_y)` pointing to the equation or sentence — it renders with paper-adaptive ink styling and zero window chrome! Call `clear_annotations` when asked to remove pinned highlights.
+               - IMPORTANT — OVERLAY VISIBILITY IN SCREENSHOTS: All Navigator onscreen artifacts (`render_artifact`) and annotations (`draw_annotation`) are intentionally excluded from screen captures so they never obstruct your view of the user's apps. They ARE live and visible on the user's display! NEVER call `screenshot` to check if an artifact or annotation appeared, NEVER re-render just because it is not visible in a screenshot, and NEVER tell the user it failed to show when the tool reported success.
                - When the user selected a specific screen area, you also receive a crisp high-resolution crop of that region with its full-screen coordinate bounds — use it to read fine details and place annotations accurately in full-screen {dims} coordinates.
             {artifactGuidance}6. Call `done` with a concise, plain-English summary (no internal tool names, pixel coordinates, or technical IDs) as soon as the user's instruction is satisfied, or stop and explain if an unauthorized sensitive confirmation (passwords, payments, sending external messages unless requested, irreversible deletions) is encountered.
             """;
@@ -948,20 +950,20 @@ public sealed class ClaudeAgentClient : IDisposable
 
             CreateTool(
                 "draw_annotation",
-                $"Draw a click-through visual highlight, box, arrow, spotlight cutout, or floating callout card on the user's screen in {dims} space without injecting mouse or keyboard input. Set persist=true so highlights stay pinned on screen until dismissed.",
+                $"Draw a click-through, paper-adaptive visual highlight, underline, bracket, box, arrow, spotlight cutout, callout card, or chromeless margin_note on the user's screen in {dims} space without injecting mouse or keyboard input. Set persist=true so annotations stay pinned on screen until dismissed. Note: overlays are intentionally hidden from screenshots (capture-excluded) — trust the tool result; do not take a screenshot to verify visibility.",
                 new JsonObject
                 {
-                    ["x"] = IntProp($"X coordinate (top-left for box/highlight/spotlight/callout, or tip point for target/arrow) in {dims} space."),
-                    ["y"] = IntProp($"Y coordinate (top-left for box/highlight/spotlight/callout, or tip point for target/arrow) in {dims} space."),
-                    ["width"] = IntProp($"Optional region width in {dims} space (recommended for box, highlight, spotlight, callout)."),
-                    ["height"] = IntProp($"Optional region height in {dims} space (recommended for box, highlight, spotlight, callout)."),
-                    ["from_x"] = IntProp($"Optional arrow tail X coordinate in {dims} space (used when style='arrow')."),
-                    ["from_y"] = IntProp($"Optional arrow tail Y coordinate in {dims} space (used when style='arrow')."),
+                    ["x"] = IntProp($"X coordinate (top-left for box/highlight/underline/bracket/spotlight/callout/margin_note, or tip point for target/arrow) in {dims} space."),
+                    ["y"] = IntProp($"Y coordinate (top-left for box/highlight/underline/bracket/spotlight/callout/margin_note, or tip point for target/arrow) in {dims} space."),
+                    ["width"] = IntProp($"Optional region width in {dims} space (recommended for box, highlight, underline, bracket, spotlight, callout, margin_note)."),
+                    ["height"] = IntProp($"Optional region height in {dims} space (recommended for box, highlight, underline, bracket, spotlight, callout)."),
+                    ["from_x"] = IntProp($"Optional source/target point X coordinate in {dims} space (arrow tail for style='arrow', or document anchor point for curved leader line on style='margin_note')."),
+                    ["from_y"] = IntProp($"Optional source/target point Y coordinate in {dims} space (arrow tail for style='arrow', or document anchor point for curved leader line on style='margin_note')."),
                     ["style"] = new JsonObject
                     {
                         ["type"] = "string",
-                        ["enum"] = new JsonArray("target", "box", "highlight", "arrow", "callout", "spotlight"),
-                        ["description"] = "Visual style: 'highlight' (translucent highlighter wash), 'box' (outline), 'arrow' (pointer from from_x/from_y to x/y), 'callout' (floating summary card with body), 'spotlight' (dim outside region), or 'target' (ring)."
+                        ["enum"] = new JsonArray("target", "box", "highlight", "arrow", "callout", "spotlight", "margin_note", "underline", "bracket"),
+                        ["description"] = "Visual style: 'margin_note' (chromeless click-through paper-adaptive margin note with accent bar & optional curved pointer from from_x/from_y), 'underline' (clean highlighter underline), 'bracket' (editorial margin bracket beside a paragraph/equation), 'highlight' (translucent wash), 'box' (outline), 'arrow' (pointer from from_x/from_y to x/y), 'callout' (floating summary card), 'spotlight' (dim outside region), or 'target' (ring)."
                     },
                     ["color"] = new JsonObject
                     {
@@ -970,7 +972,7 @@ public sealed class ClaudeAgentClient : IDisposable
                         ["description"] = "Optional highlight accent color (default 'cyan')."
                     },
                     ["label"] = StringProp("Short title or label displayed with the annotation."),
-                    ["body"] = StringProp("Optional plain-English explanation or summary shown inside a 'callout' card."),
+                    ["body"] = StringProp("Optional plain-English explanation or summary shown inside a 'margin_note', 'callout', or 'bracket'."),
                     ["persist"] = BoolProp("If true, pins this annotation on screen (tracking window movement) until the user clicks Clear or presses Ctrl+Shift+C."),
                     ["anchor_to_window"] = BoolProp("When persist=true, anchors the annotation to the active window so it moves/hides with it (default true)."),
                     ["duration_ms"] = IntProp("Display duration in milliseconds when persist=false (default 1800).")
@@ -988,12 +990,24 @@ public sealed class ClaudeAgentClient : IDisposable
         {
             tools.Add(CreateTool(
                 "render_artifact",
-                $"Render a compact, self-contained interactive HTML/CSS/SVG/Canvas/vanilla-JS widget directly as a floating window on the user's screen (no files saved, no approval prompt needed; user can click Save to export standalone HTML). Strictly offline sandbox: zero external CDNs or network requests; local KaTeX ($...$ / $$...$$ / katex.render) and NavChart (NavChart.line / bar / scatter) are preloaded automatically. Keep html compact (<16 KB, max 32 KB). Reuse the same id to update an open widget in place. All coordinates are in {dims} space.",
+                $"Render a compact, self-contained interactive HTML/CSS/SVG/Canvas/vanilla-JS overlay directly on the user's screen (no files saved, no approval prompt needed; user can click Save to export standalone HTML). Defaults to chromeless paper-adaptive 'margin' mode (blends seamlessly into light paper or dark apps with hover-only controls) — use CSS vars (--text, --muted, --surface, --border, --accent) instead of hardcoding dark backgrounds. Strictly offline sandbox: local KaTeX ($...$ / $$...$$ / katex.render) and theme-aware NavChart (NavChart.line / bar / scatter) are preloaded automatically. Keep html compact (<16 KB, max 32 KB). Reuse the same id to update in place. All coordinates are in {dims} space. Note: rendered overlays are intentionally hidden from screenshots (capture-excluded) — trust the tool result; do not take a screenshot to verify visibility.",
                 new JsonObject
                 {
-                    ["title"] = StringProp("Short plain-English title displayed in the widget header (max 60 chars)."),
-                    ["html"] = StringProp("Compact, self-contained HTML body content with inline <style>, inline <svg>/<canvas>, LaTeX math ($...$/$$...$$), NavChart, and inline vanilla <script>. No external CDNs or network calls."),
-                    ["id"] = StringProp("Optional short slug id (e.g. 'hybrid-viz'). Reusing an id updates the existing widget in place."),
+                    ["title"] = StringProp("Short plain-English title (shown on hover pill or window header, max 60 chars)."),
+                    ["html"] = StringProp("Compact, self-contained HTML body content with inline <style>, inline <svg>/<canvas>, LaTeX math ($...$/$$...$$), NavChart, and inline vanilla <script>. Prefer CSS vars (--text, --muted, --surface, --border, --accent) and transparent backgrounds so it blends with the page. No external CDNs or network calls."),
+                    ["id"] = StringProp("Optional short slug id (e.g. 'hybrid-viz'). Reusing an id updates the existing overlay in place."),
+                    ["appearance"] = new JsonObject
+                    {
+                        ["type"] = "string",
+                        ["enum"] = new JsonArray("margin", "floating", "window"),
+                        ["description"] = "'margin' (default): chromeless page-blended overlay with hover-only controls for PDF/article margins; 'floating': frosted glass card with subtle elevation and hover-only controls; 'window': compact titled panel."
+                    },
+                    ["theme"] = new JsonObject
+                    {
+                        ["type"] = "string",
+                        ["enum"] = new JsonArray("auto", "light", "dark"),
+                        ["description"] = "'auto' (default) matches the light paper or dark app behind the overlay; 'light' or 'dark' forces a palette."
+                    },
                     ["width"] = IntProp($"Optional width in {dims} model coordinates (default ~480px equivalent)."),
                     ["height"] = IntProp($"Optional height in {dims} model coordinates (default ~440px equivalent)."),
                     ["x"] = IntProp($"Optional top-left X coordinate in {dims} space (omit for automatic placement beside content)."),

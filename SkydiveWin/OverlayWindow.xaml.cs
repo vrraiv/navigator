@@ -421,6 +421,15 @@ public partial class OverlayWindow : Window, IOverlayPresenter
             case AnnotationStyle.Spotlight:
                 (visual, spotlightDipRect) = BuildSpotlightVisual(spec, strokeColor);
                 break;
+            case AnnotationStyle.MarginNote:
+                visual = BuildMarginNoteVisual(spec, strokeColor);
+                break;
+            case AnnotationStyle.Underline:
+                visual = BuildUnderlineVisual(spec, strokeColor);
+                break;
+            case AnnotationStyle.Bracket:
+                visual = BuildBracketVisual(spec, strokeColor);
+                break;
             case AnnotationStyle.Box:
                 visual = BuildBoxVisual(spec, strokeColor);
                 break;
@@ -791,7 +800,7 @@ public partial class OverlayWindow : Window, IOverlayPresenter
 
         if (!string.IsNullOrWhiteSpace(spec.Label))
         {
-            PlaceBadgeNearPoint(container, spec.Label!, strokeColor, topLeft.X, topLeft.Y - 4, topLeft.Y + height + 5);
+            PlaceBadgeNearPoint(container, spec.Label!, strokeColor, topLeft.X, topLeft.Y - 4, topLeft.Y + height + 5, spec.IsLightBackground);
         }
 
         return container;
@@ -817,7 +826,7 @@ public partial class OverlayWindow : Window, IOverlayPresenter
 
         if (!string.IsNullOrWhiteSpace(spec.Label))
         {
-            PlaceBadgeNearPoint(container, spec.Label!, strokeColor, topLeft.X, topLeft.Y - 4, topLeft.Y + height + 5);
+            PlaceBadgeNearPoint(container, spec.Label!, strokeColor, topLeft.X, topLeft.Y - 4, topLeft.Y + height + 5, spec.IsLightBackground);
         }
 
         return container;
@@ -868,7 +877,7 @@ public partial class OverlayWindow : Window, IOverlayPresenter
 
         if (!string.IsNullOrWhiteSpace(spec.Label))
         {
-            PlaceBadgeNearPoint(container, spec.Label!, strokeColor, tail.X, tail.Y - 8, tail.Y + 10);
+            PlaceBadgeNearPoint(container, spec.Label!, strokeColor, tail.X, tail.Y - 8, tail.Y + 10, spec.IsLightBackground);
         }
 
         return container;
@@ -900,12 +909,13 @@ public partial class OverlayWindow : Window, IOverlayPresenter
         }
 
         var stack = new StackPanel();
+        Color inkAccent = GetInkAccentColor(strokeColor, spec.IsLightBackground);
         if (!string.IsNullOrWhiteSpace(spec.Label))
         {
             stack.Children.Add(new TextBlock
             {
                 Text = spec.Label!.Length > 64 ? spec.Label[..61] + "..." : spec.Label,
-                Foreground = new SolidColorBrush(strokeColor),
+                Foreground = new SolidColorBrush(inkAccent),
                 FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI"),
                 FontSize = 11.5,
                 FontWeight = FontWeights.SemiBold,
@@ -919,7 +929,9 @@ public partial class OverlayWindow : Window, IOverlayPresenter
             stack.Children.Add(new TextBlock
             {
                 Text = spec.Body!.Length > 340 ? spec.Body[..337] + "..." : spec.Body,
-                Foreground = new SolidColorBrush(Color.FromRgb(0xF1, 0xF5, 0xF9)),
+                Foreground = new SolidColorBrush(spec.IsLightBackground
+                    ? Color.FromRgb(0x1E, 0x29, 0x3B)
+                    : Color.FromRgb(0xF1, 0xF5, 0xF9)),
                 FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI"),
                 FontSize = 12,
                 TextWrapping = TextWrapping.Wrap,
@@ -932,10 +944,20 @@ public partial class OverlayWindow : Window, IOverlayPresenter
             MaxWidth = 320,
             CornerRadius = new CornerRadius(10),
             Padding = new Thickness(12, 9, 12, 9),
-            Background = new SolidColorBrush(Color.FromArgb(0xEE, 0x0F, 0x17, 0x2A)),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(0xAA, strokeColor.R, strokeColor.G, strokeColor.B)),
-            BorderThickness = new Thickness(1.2),
-            Effect = new DropShadowEffect { Color = Colors.Black, BlurRadius = 16, ShadowDepth = 4, Opacity = 0.5 },
+            Background = new SolidColorBrush(spec.IsLightBackground
+                ? Color.FromArgb(0xF2, 0xFF, 0xFF, 0xFF)
+                : Color.FromArgb(0xEE, 0x0F, 0x17, 0x2A)),
+            BorderBrush = new SolidColorBrush(spec.IsLightBackground
+                ? Color.FromArgb(0x66, inkAccent.R, inkAccent.G, inkAccent.B)
+                : Color.FromArgb(0xAA, strokeColor.R, strokeColor.G, strokeColor.B)),
+            BorderThickness = new Thickness(1.1),
+            Effect = new DropShadowEffect
+            {
+                Color = spec.IsLightBackground ? Color.FromRgb(0x0F, 0x17, 0x2A) : Colors.Black,
+                BlurRadius = 14,
+                ShadowDepth = 3,
+                Opacity = spec.IsLightBackground ? 0.14 : 0.48
+            },
             Child = stack
         };
 
@@ -954,6 +976,247 @@ public partial class OverlayWindow : Window, IOverlayPresenter
         Canvas.SetLeft(card, cardLeft);
         Canvas.SetTop(card, cardTop);
         container.Children.Add(card);
+
+        return container;
+    }
+
+    private Canvas BuildMarginNoteVisual(AnnotationSpec spec, Color strokeColor)
+    {
+        Point anchor = PhysicalToCanvasDip(spec.PhysicalX, spec.PhysicalY);
+        Color inkAccent = GetInkAccentColor(strokeColor, spec.IsLightBackground);
+        var accentBrush = new SolidColorBrush(inkAccent);
+        accentBrush.Freeze();
+
+        var container = new Canvas { IsHitTestVisible = false };
+
+        var stack = new StackPanel();
+        if (!string.IsNullOrWhiteSpace(spec.Label))
+        {
+            stack.Children.Add(new TextBlock
+            {
+                Text = spec.Label!.Length > 68 ? spec.Label[..65] + "..." : spec.Label,
+                Foreground = accentBrush,
+                FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI"),
+                FontSize = 11.5,
+                FontWeight = FontWeights.SemiBold,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, string.IsNullOrWhiteSpace(spec.Body) ? 0 : 3)
+            });
+        }
+
+        if (!string.IsNullOrWhiteSpace(spec.Body))
+        {
+            stack.Children.Add(new TextBlock
+            {
+                Text = spec.Body!.Length > 420 ? spec.Body[..417] + "..." : spec.Body,
+                Foreground = new SolidColorBrush(spec.IsLightBackground
+                    ? Color.FromRgb(0x1E, 0x29, 0x3B)
+                    : Color.FromRgb(0xE2, 0xE8, 0xF0)),
+                FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI"),
+                FontSize = 11.8,
+                TextWrapping = TextWrapping.Wrap,
+                LineHeight = 16.5
+            });
+        }
+
+        double maxNoteW = spec.PhysicalWidth > 80
+            ? Math.Clamp(GetDipRect(spec).Width, 180, 340)
+            : 290;
+
+        var note = new Border
+        {
+            MaxWidth = maxNoteW,
+            Padding = new Thickness(10, 6, 10, 6),
+            CornerRadius = new CornerRadius(0, 6, 6, 0),
+            BorderBrush = accentBrush,
+            BorderThickness = new Thickness(2.5, 0, 0, 0),
+            Background = new SolidColorBrush(spec.IsLightBackground
+                ? Color.FromArgb(0xE2, 0xFF, 0xFF, 0xFF)
+                : Color.FromArgb(0xDC, 0x0F, 0x17, 0x2A)),
+            Child = stack
+        };
+
+        note.Measure(new Size(maxNoteW, 420));
+        double noteW = note.DesiredSize.Width;
+        double noteH = note.DesiredSize.Height;
+        double canvasW = ActualWidth > 0 ? ActualWidth : SystemParameters.PrimaryScreenWidth;
+        double canvasH = ActualHeight > 0 ? ActualHeight : SystemParameters.PrimaryScreenHeight;
+
+        double noteLeft = Math.Clamp(anchor.X, 10, Math.Max(10, canvasW - noteW - 10));
+        double noteTop = Math.Clamp(anchor.Y, 10, Math.Max(10, canvasH - noteH - 56));
+
+        // Optional delicate curved leader line from target point (from_x, from_y) in the document to the margin note.
+        if (spec.FromPhysicalX.HasValue && spec.FromPhysicalY.HasValue)
+        {
+            Point targetPt = PhysicalToCanvasDip(spec.FromPhysicalX.Value, spec.FromPhysicalY.Value);
+            double attachX = targetPt.X <= noteLeft ? noteLeft : noteLeft + noteW;
+            double attachY = noteTop + Math.Min(18, noteH / 2.0);
+            double midX = (targetPt.X + attachX) / 2.0;
+
+            var figure = new PathFigure { StartPoint = targetPt };
+            figure.Segments.Add(new BezierSegment(
+                new Point(midX, targetPt.Y),
+                new Point(midX, attachY),
+                new Point(attachX, attachY),
+                isStroked: true));
+
+            var connector = new Path
+            {
+                Stroke = new SolidColorBrush(Color.FromArgb(0xB8, inkAccent.R, inkAccent.G, inkAccent.B)),
+                StrokeThickness = 1.5,
+                StrokeDashCap = PenLineCap.Round,
+                Data = new PathGeometry { Figures = { figure } }
+            };
+            container.Children.Add(connector);
+
+            const double dotSize = 6;
+            var dot = new Ellipse
+            {
+                Width = dotSize,
+                Height = dotSize,
+                Fill = accentBrush
+            };
+            Canvas.SetLeft(dot, targetPt.X - dotSize / 2.0);
+            Canvas.SetTop(dot, targetPt.Y - dotSize / 2.0);
+            container.Children.Add(dot);
+        }
+
+        Canvas.SetLeft(note, noteLeft);
+        Canvas.SetTop(note, noteTop);
+        container.Children.Add(note);
+        return container;
+    }
+
+    private Canvas BuildUnderlineVisual(AnnotationSpec spec, Color strokeColor)
+    {
+        var (topLeft, width, height) = GetDipRect(spec);
+        Color inkAccent = GetInkAccentColor(strokeColor, spec.IsLightBackground);
+        double lineY = topLeft.Y + height;
+
+        var container = new Canvas { IsHitTestVisible = false };
+
+        var softGlow = new Rectangle
+        {
+            Width = width,
+            Height = 6,
+            RadiusX = 3,
+            RadiusY = 3,
+            Fill = new SolidColorBrush(Color.FromArgb(0x36, strokeColor.R, strokeColor.G, strokeColor.B))
+        };
+        Canvas.SetLeft(softGlow, topLeft.X);
+        Canvas.SetTop(softGlow, lineY - 4);
+        container.Children.Add(softGlow);
+
+        var line = new Line
+        {
+            X1 = topLeft.X,
+            Y1 = lineY,
+            X2 = topLeft.X + width,
+            Y2 = lineY,
+            Stroke = new SolidColorBrush(inkAccent),
+            StrokeThickness = 2.6,
+            StrokeStartLineCap = PenLineCap.Round,
+            StrokeEndLineCap = PenLineCap.Round
+        };
+        container.Children.Add(line);
+
+        if (!string.IsNullOrWhiteSpace(spec.Label))
+        {
+            PlaceBadgeNearPoint(container, spec.Label!, strokeColor, topLeft.X, topLeft.Y - 4, lineY + 6, spec.IsLightBackground);
+        }
+
+        return container;
+    }
+
+    private Canvas BuildBracketVisual(AnnotationSpec spec, Color strokeColor)
+    {
+        var (topLeft, width, height) = GetDipRect(spec);
+        Color inkAccent = GetInkAccentColor(strokeColor, spec.IsLightBackground);
+        var accentBrush = new SolidColorBrush(inkAccent);
+        accentBrush.Freeze();
+
+        var container = new Canvas { IsHitTestVisible = false };
+        double canvasW = ActualWidth > 0 ? ActualWidth : SystemParameters.PrimaryScreenWidth;
+        bool placeRight = (topLeft.X + width + 180) <= canvasW;
+
+        double bracketX = placeRight ? topLeft.X + width + 6 : topLeft.X - 6;
+        double tickDir = placeRight ? -8 : 8;
+        double topY = topLeft.Y;
+        double botY = topLeft.Y + Math.Max(20, height);
+
+        var figure = new PathFigure { StartPoint = new Point(bracketX + tickDir, topY) };
+        figure.Segments.Add(new PolyLineSegment(
+            new[]
+            {
+                new Point(bracketX, topY),
+                new Point(bracketX, botY),
+                new Point(bracketX + tickDir, botY)
+            },
+            isStroked: true));
+
+        var bracket = new Path
+        {
+            Stroke = accentBrush,
+            StrokeThickness = 2.2,
+            StrokeStartLineCap = PenLineCap.Round,
+            StrokeEndLineCap = PenLineCap.Round,
+            StrokeLineJoin = PenLineJoin.Round,
+            Data = new PathGeometry { Figures = { figure } }
+        };
+        container.Children.Add(bracket);
+
+        if (!string.IsNullOrWhiteSpace(spec.Label) || !string.IsNullOrWhiteSpace(spec.Body))
+        {
+            var stack = new StackPanel();
+            if (!string.IsNullOrWhiteSpace(spec.Label))
+            {
+                stack.Children.Add(new TextBlock
+                {
+                    Text = spec.Label!.Length > 60 ? spec.Label[..57] + "..." : spec.Label,
+                    Foreground = accentBrush,
+                    FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI"),
+                    FontSize = 11.5,
+                    FontWeight = FontWeights.SemiBold,
+                    TextWrapping = TextWrapping.Wrap
+                });
+            }
+            if (!string.IsNullOrWhiteSpace(spec.Body))
+            {
+                stack.Children.Add(new TextBlock
+                {
+                    Text = spec.Body!.Length > 260 ? spec.Body[..257] + "..." : spec.Body,
+                    Foreground = new SolidColorBrush(spec.IsLightBackground
+                        ? Color.FromRgb(0x1E, 0x29, 0x3B)
+                        : Color.FromRgb(0xE2, 0xE8, 0xF0)),
+                    FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI"),
+                    FontSize = 11.5,
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(0, 2, 0, 0)
+                });
+            }
+
+            var caption = new Border
+            {
+                MaxWidth = 260,
+                Padding = new Thickness(8, 5, 8, 5),
+                CornerRadius = new CornerRadius(6),
+                Background = new SolidColorBrush(spec.IsLightBackground
+                    ? Color.FromArgb(0xDC, 0xFF, 0xFF, 0xFF)
+                    : Color.FromArgb(0xD8, 0x0F, 0x17, 0x2A)),
+                Child = stack
+            };
+            caption.Measure(new Size(260, 260));
+            double capW = caption.DesiredSize.Width;
+            double capH = caption.DesiredSize.Height;
+
+            double capLeft = placeRight
+                ? Math.Min(canvasW - capW - 8, bracketX + 8)
+                : Math.Max(8, bracketX - capW - 8);
+            double capTop = Math.Max(8, (topY + botY - capH) / 2.0);
+            Canvas.SetLeft(caption, capLeft);
+            Canvas.SetTop(caption, capTop);
+            container.Children.Add(caption);
+        }
 
         return container;
     }
@@ -1007,9 +1270,10 @@ public partial class OverlayWindow : Window, IOverlayPresenter
         Color strokeColor,
         double preferredLeft,
         double aboveAnchorY,
-        double belowAnchorY)
+        double belowAnchorY,
+        bool isLightBackground = false)
     {
-        var badge = CreateLabelBadge(label, strokeColor);
+        var badge = CreateLabelBadge(label, strokeColor, isLightBackground);
         badge.Measure(new Size(400, 100));
         double badgeW = badge.DesiredSize.Width;
         double badgeH = badge.DesiredSize.Height;
@@ -1027,26 +1291,49 @@ public partial class OverlayWindow : Window, IOverlayPresenter
         container.Children.Add(badge);
     }
 
-    private static Border CreateLabelBadge(string text, Color accentColor)
+    private static Border CreateLabelBadge(string text, Color accentColor, bool isLightBackground = false)
     {
         string clean = text.Length > 52 ? text[..49] + "..." : text;
+        Color inkAccent = GetInkAccentColor(accentColor, isLightBackground);
         return new Border
         {
             CornerRadius = new CornerRadius(7),
             Padding = new Thickness(9, 4, 9, 4),
-            Background = new SolidColorBrush(Color.FromArgb(0xEA, 0x0F, 0x17, 0x2A)),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(0xCC, accentColor.R, accentColor.G, accentColor.B)),
-            BorderThickness = new Thickness(1.2),
-            Effect = new DropShadowEffect { Color = Colors.Black, BlurRadius = 8, ShadowDepth = 2, Opacity = 0.45 },
+            Background = new SolidColorBrush(isLightBackground
+                ? Color.FromArgb(0xF0, 0xFF, 0xFF, 0xFF)
+                : Color.FromArgb(0xEA, 0x0F, 0x17, 0x2A)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(isLightBackground ? (byte)0x88 : (byte)0xCC, inkAccent.R, inkAccent.G, inkAccent.B)),
+            BorderThickness = new Thickness(1.1),
+            Effect = new DropShadowEffect
+            {
+                Color = isLightBackground ? Color.FromRgb(0x0F, 0x17, 0x2A) : Colors.Black,
+                BlurRadius = 8,
+                ShadowDepth = 2,
+                Opacity = isLightBackground ? 0.14 : 0.45
+            },
             Child = new TextBlock
             {
                 Text = clean,
-                Foreground = Brushes.White,
+                Foreground = isLightBackground ? new SolidColorBrush(Color.FromRgb(0x0F, 0x17, 0x2A)) : Brushes.White,
                 FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI"),
                 FontSize = 11.5,
                 FontWeight = FontWeights.SemiBold
             }
         };
+    }
+
+    private static Color GetInkAccentColor(Color accent, bool isLightBackground)
+    {
+        if (!isLightBackground)
+        {
+            return accent;
+        }
+
+        // Deepen bright pastel accents for crisp WCAG-AA ink contrast over white documents.
+        return Color.FromRgb(
+            (byte)Math.Round(accent.R * 0.62),
+            (byte)Math.Round(accent.G * 0.62),
+            (byte)Math.Round(accent.B * 0.68));
     }
 
     private void ScheduleFadeAndRemove(UIElement element, int durationMs)

@@ -2,8 +2,13 @@ using System.IO;
 using System.Text;
 using System.Text.Json;
 using System.Windows;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Media.Effects;
+using System.Windows.Threading;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Win32;
 using SkydiveWin.Interop;
@@ -12,15 +17,22 @@ using SkydiveWin.Services;
 namespace SkydiveWin;
 
 /// <summary>
-/// Borderless, capture-excluded floating WebView2 host for Phase 4 onscreen interactive artifacts.
-/// Locks down WebView2 at both the Chromium iframe sandbox layer and native CoreWebView2 event layer.
+/// Chromeless, paper-adaptive, capture-excluded floating WebView2CompositionControl host for onscreen
+/// interactive artifacts. Supports seamless page-integrated Margin mode, frosted Floating cards, and
+/// compact framed Window mode while preserving strict Chromium iframe + CoreWebView2 sandboxing.
 /// </summary>
 public partial class ArtifactWidgetWindow : Window
 {
     private readonly string? _vendorDir;
     private readonly WidgetBridgePolicy _bridgePolicy = new();
+    private readonly DispatcherTimer _hoverFadeTimer;
     private string _rawModelHtml = string.Empty;
     private string _widgetTitle;
+    private ArtifactAppearance _appearance = ArtifactAppearance.Margin;
+    private bool _isLightTheme;
+    private byte? _sampledBgR;
+    private byte? _sampledBgG;
+    private byte? _sampledBgB;
     private IntPtr _hwnd;
     private bool _webViewInitialized;
     private bool _isClosing;
@@ -30,6 +42,7 @@ public partial class ArtifactWidgetWindow : Window
     private bool _isHiddenByAnchor;
     private bool _isHiddenForEvasion;
     private bool _expectingShellNavigate;
+    private bool _isHoverChromeVisible;
     private TaskCompletionSource<bool>? _navigationTcs;
 
     public string WidgetId { get; }
@@ -44,6 +57,8 @@ public partial class ArtifactWidgetWindow : Window
     public bool IsHiddenByAnchor => _isHiddenByAnchor;
     public bool UserExplicitlyDetached { get; private set; }
     public bool IsClosingOrClosed => _isClosing;
+    public ArtifactAppearance Appearance => _appearance;
+    public bool IsLightTheme => _isLightTheme;
 
     public event Action<ArtifactWidgetWindow>? UserDetachedAnchor;
     public event Action<ArtifactWidgetWindow, ParsedBridgeCommand>? BridgeCommandReceived;
@@ -56,11 +71,32 @@ public partial class ArtifactWidgetWindow : Window
         InitializeComponent();
 
         ArtifactWebView.AllowExternalDrop = false;
+        ArtifactWebView.DefaultBackgroundColor = System.Drawing.Color.Transparent;
         WidgetTitleText.Text = title;
+        HoverTitleText.Text = title;
         Title = $"Navigator · {title}";
+
+        _hoverFadeTimer = new DispatcherTimer
+        {
+            Interval = TimeSpan.FromMilliseconds(320)
+        };
+        _hoverFadeTimer.Tick += (_, _) =>
+        {
+            _hoverFadeTimer.Stop();
+            if (!IsMouseOver && !_isClosing)
+            {
+                SetHoverChromeVisible(false);
+            }
+        };
+
+        MouseEnter += (_, _) => OnPointerEnteredWidget();
+        PreviewMouseMove += (_, _) => OnPointerEnteredWidget();
+        MouseLeave += (_, _) => OnPointerLeftWidget();
         ContentRendered += (_, _) => _hasRenderedOnce = true;
         LocationChanged += OnLocationChanged;
         Closing += OnClosing;
+
+        ApplyVisualStyle(ArtifactAppearance.Margin, isLightTheme: false, null, null, null);
     }
 
     protected override void OnSourceInitialized(EventArgs e)
@@ -69,7 +105,7 @@ public partial class ArtifactWidgetWindow : Window
 
         _hwnd = new WindowInteropHelper(this).Handle;
 
-        // Strip WS_MAXIMIZEBOX so double-clicking the caption bar never triggers maximized frame overhang.
+        // Strip WS_MAXIMIZEBOX so nothing can accidentally maximize a floating overlay.
         long style = NativeMethods.GetWindowLongPtrSafe(_hwnd, NativeMethods.GWL_STYLE).ToInt64();
         style &= ~NativeMethods.WS_MAXIMIZEBOX;
         NativeMethods.SetWindowLongPtrSafe(_hwnd, NativeMethods.GWL_STYLE, new IntPtr(style));
@@ -79,22 +115,182 @@ public partial class ArtifactWidgetWindow : Window
         exStyle |= NativeMethods.WS_EX_TOOLWINDOW;
         NativeMethods.SetWindowLongPtrSafe(_hwnd, NativeMethods.GWL_EXSTYLE, new IntPtr(exStyle));
         NativeMethods.SetWindowDisplayAffinity(_hwnd, NativeMethods.WDA_EXCLUDEFROMCAPTURE);
+    }
 
-        try
+    public void ApplyVisualStyle(
+        ArtifactAppearance appearance,
+        bool isLightTheme,
+        byte? sampledBgR,
+        byte? sampledBgG,
+        byte? sampledBgB)
+    {
+        _appearance = appearance;
+        _isLightTheme = isLightTheme;
+        _sampledBgR = sampledBgR;
+        _sampledBgG = sampledBgG;
+        _sampledBgB = sampledBgB;
+
+        bool isWindowChrome = appearance == ArtifactAppearance.Window;
+        ChromeRow.Height = new GridLength(isWindowChrome ? 30 : 28);
+        WindowHeaderBar.Visibility = isWindowChrome ? Visibility.Visible : Visibility.Collapsed;
+        HoverChromeHost.Visibility = isWindowChrome ? Visibility.Collapsed : Visibility.Visible;
+
+        if (isWindowChrome)
         {
-            int darkMode = 1;
-            NativeMethods.DwmSetWindowAttribute(_hwnd, NativeMethods.DWMWA_USE_IMMERSIVE_DARK_MODE, ref darkMode, sizeof(int));
-
-            int cornerPref = NativeMethods.DWMWCP_ROUND;
-            NativeMethods.DwmSetWindowAttribute(_hwnd, NativeMethods.DWMWA_WINDOW_CORNER_PREFERENCE, ref cornerPref, sizeof(int));
-
-            // Subtle cool slate-blue border (#3B5374 in COLORREF BGR = 0x0074533B)
-            int borderColor = 0x0074533B;
-            NativeMethods.DwmSetWindowAttribute(_hwnd, NativeMethods.DWMWA_BORDER_COLOR, ref borderColor, sizeof(int));
+            _hoverFadeTimer.Stop();
+            _isHoverChromeVisible = false;
+            HoverBridgeStrip.Visibility = Visibility.Collapsed;
+            HoverPill.Opacity = 0;
+            HoverPill.IsHitTestVisible = false;
         }
-        catch
+
+        // Theme hover pill & header controls for high contrast on both light paper and dark glass.
+        if (isLightTheme)
         {
-            // Ignore DWM styling on older Windows builds.
+            HoverPill.Background = new SolidColorBrush(Color.FromArgb(0xEC, 0xFF, 0xFF, 0xFF));
+            HoverPill.BorderBrush = new SolidColorBrush(Color.FromArgb(0x38, 0x0F, 0x17, 0x2A));
+            HoverPill.Effect = new DropShadowEffect { Color = Color.FromRgb(0x0F, 0x17, 0x2A), BlurRadius = 10, ShadowDepth = 2, Opacity = 0.14 };
+            HoverGripGlyph.Foreground = new SolidColorBrush(Color.FromRgb(0x64, 0x74, 0x8B));
+            HoverTitleText.Foreground = new SolidColorBrush(Color.FromRgb(0x1E, 0x29, 0x3B));
+            HoverSaveButton.Foreground = new SolidColorBrush(Color.FromRgb(0x02, 0x84, 0xC7));
+            HoverPinButton.Foreground = new SolidColorBrush(Color.FromRgb(0x33, 0x41, 0x55));
+            HoverCloseButton.Foreground = new SolidColorBrush(Color.FromRgb(0x47, 0x55, 0x69));
+
+            WindowHeaderBar.Background = new SolidColorBrush(Color.FromArgb(0xF2, 0xF8, 0xFA, 0xFC));
+            WindowHeaderBar.BorderBrush = new SolidColorBrush(Color.FromArgb(0x2E, 0x0F, 0x17, 0x2A));
+            HeaderDot.Fill = new SolidColorBrush(Color.FromRgb(0x02, 0x84, 0xC7));
+            WidgetTitleText.Foreground = new SolidColorBrush(Color.FromRgb(0x0F, 0x17, 0x2A));
+            SaveWidgetButton.Foreground = new SolidColorBrush(Color.FromRgb(0x02, 0x84, 0xC7));
+            PinToggleButton.Foreground = new SolidColorBrush(Color.FromRgb(0x33, 0x41, 0x55));
+            CloseWidgetButton.Foreground = new SolidColorBrush(Color.FromRgb(0x47, 0x55, 0x69));
+            LoadingText.Foreground = new SolidColorBrush(Color.FromRgb(0x64, 0x74, 0x8B));
+        }
+        else
+        {
+            HoverPill.Background = new SolidColorBrush(Color.FromArgb(0xE8, 0x0F, 0x17, 0x2A));
+            HoverPill.BorderBrush = new SolidColorBrush(Color.FromArgb(0x55, 0x38, 0xBD, 0xF8));
+            HoverPill.Effect = new DropShadowEffect { Color = Colors.Black, BlurRadius = 12, ShadowDepth = 2, Opacity = 0.42 };
+            HoverGripGlyph.Foreground = new SolidColorBrush(Color.FromRgb(0x94, 0xA3, 0xB8));
+            HoverTitleText.Foreground = new SolidColorBrush(Color.FromRgb(0xE2, 0xE8, 0xF0));
+            HoverSaveButton.Foreground = new SolidColorBrush(Color.FromRgb(0x7D, 0xD3, 0xFC));
+            HoverPinButton.Foreground = new SolidColorBrush(Color.FromRgb(0xCB, 0xD5, 0xE1));
+            HoverCloseButton.Foreground = new SolidColorBrush(Color.FromRgb(0xCB, 0xD5, 0xE1));
+
+            WindowHeaderBar.Background = new SolidColorBrush(Color.FromArgb(0xEE, 0x10, 0x1A, 0x2E));
+            WindowHeaderBar.BorderBrush = new SolidColorBrush(Color.FromRgb(0x3B, 0x53, 0x74));
+            HeaderDot.Fill = new SolidColorBrush(Color.FromRgb(0x22, 0xD3, 0xEE));
+            WidgetTitleText.Foreground = new SolidColorBrush(Color.FromRgb(0xF1, 0xF5, 0xF9));
+            SaveWidgetButton.Foreground = new SolidColorBrush(Color.FromRgb(0x93, 0xC5, 0xFD));
+            PinToggleButton.Foreground = new SolidColorBrush(Color.FromRgb(0xE2, 0xE8, 0xF0));
+            CloseWidgetButton.Foreground = new SolidColorBrush(Color.FromRgb(0xCB, 0xD5, 0xE1));
+            LoadingText.Foreground = new SolidColorBrush(Color.FromRgb(0x94, 0xA3, 0xB8));
+        }
+
+        // Apply appearance surface: Margin melts seamlessly into sampled page color; Floating uses frosted glass; Window uses framed panel.
+        switch (appearance)
+        {
+            case ArtifactAppearance.Margin:
+            {
+                byte r = sampledBgR ?? (byte)(isLightTheme ? 0xFF : 0x0E);
+                byte g = sampledBgG ?? (byte)(isLightTheme ? 0xFF : 0x16);
+                byte b = sampledBgB ?? (byte)(isLightTheme ? 0xFF : 0x28);
+                ContentBorder.Background = new SolidColorBrush(Color.FromArgb(0xDC, r, g, b));
+                ContentBorder.CornerRadius = new CornerRadius(10);
+                ContentBorder.BorderThickness = new Thickness(1);
+                ContentBorder.BorderBrush = _isHoverChromeVisible ? GetHoverOutlineBrush() : Brushes.Transparent;
+                ContentBorder.Effect = null;
+                break;
+            }
+
+            case ArtifactAppearance.Floating:
+            {
+                ContentBorder.Background = isLightTheme
+                    ? new SolidColorBrush(Color.FromArgb(0xF0, 0xFF, 0xFF, 0xFF))
+                    : new SolidColorBrush(Color.FromArgb(0xE8, 0x0F, 0x17, 0x2A));
+                ContentBorder.CornerRadius = new CornerRadius(14);
+                ContentBorder.BorderThickness = new Thickness(1);
+                ContentBorder.BorderBrush = isLightTheme
+                    ? new SolidColorBrush(Color.FromArgb(0x28, 0x0F, 0x17, 0x2A))
+                    : new SolidColorBrush(Color.FromArgb(0x48, 0x38, 0xBD, 0xF8));
+                ContentBorder.Effect = new DropShadowEffect
+                {
+                    Color = isLightTheme ? Color.FromRgb(0x0F, 0x17, 0x2A) : Colors.Black,
+                    BlurRadius = 18,
+                    ShadowDepth = 4,
+                    Opacity = isLightTheme ? 0.16 : 0.42
+                };
+                break;
+            }
+
+            default: // ArtifactAppearance.Window
+            {
+                ContentBorder.Background = isLightTheme
+                    ? new SolidColorBrush(Color.FromArgb(0xFA, 0xFF, 0xFF, 0xFF))
+                    : new SolidColorBrush(Color.FromArgb(0xF5, 0x0B, 0x12, 0x20));
+                ContentBorder.CornerRadius = new CornerRadius(0, 0, 12, 12);
+                ContentBorder.BorderThickness = new Thickness(1);
+                ContentBorder.BorderBrush = isLightTheme
+                    ? new SolidColorBrush(Color.FromArgb(0x30, 0x0F, 0x17, 0x2A))
+                    : new SolidColorBrush(Color.FromRgb(0x3B, 0x53, 0x74));
+                ContentBorder.Effect = new DropShadowEffect
+                {
+                    Color = isLightTheme ? Color.FromRgb(0x0F, 0x17, 0x2A) : Colors.Black,
+                    BlurRadius = 18,
+                    ShadowDepth = 5,
+                    Opacity = isLightTheme ? 0.18 : 0.46
+                };
+                break;
+            }
+        }
+    }
+
+    private Brush GetHoverOutlineBrush() =>
+        _isLightTheme
+            ? new SolidColorBrush(Color.FromArgb(0x44, 0x02, 0x84, 0xC7))
+            : new SolidColorBrush(Color.FromArgb(0x55, 0x38, 0xBD, 0xF8));
+
+    private void OnPointerEnteredWidget()
+    {
+        if (_isClosing || _appearance == ArtifactAppearance.Window)
+        {
+            return;
+        }
+
+        _hoverFadeTimer.Stop();
+        SetHoverChromeVisible(true);
+    }
+
+    private void OnPointerLeftWidget()
+    {
+        if (_isClosing || _appearance == ArtifactAppearance.Window)
+        {
+            return;
+        }
+
+        _hoverFadeTimer.Stop();
+        _hoverFadeTimer.Start();
+    }
+
+    private void SetHoverChromeVisible(bool visible)
+    {
+        if (_isHoverChromeVisible == visible)
+        {
+            return;
+        }
+
+        _isHoverChromeVisible = visible;
+        HoverPill.IsHitTestVisible = visible;
+        HoverBridgeStrip.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+
+        var anim = new DoubleAnimation(visible ? 0.96 : 0.0, TimeSpan.FromMilliseconds(visible ? 130 : 210))
+        {
+            EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut }
+        };
+        HoverPill.BeginAnimation(OpacityProperty, anim);
+
+        if (_appearance == ArtifactAppearance.Margin)
+        {
+            ContentBorder.BorderBrush = visible ? GetHoverOutlineBrush() : Brushes.Transparent;
         }
     }
 
@@ -257,12 +453,15 @@ public partial class ArtifactWidgetWindow : Window
     {
         _widgetTitle = title;
         WidgetTitleText.Text = title;
+        HoverTitleText.Text = title;
         Title = $"Navigator · {title}";
     }
 
     public async Task<IReadOnlyList<string>> RenderSandboxedHtmlAsync(
         CoreWebView2Environment environment,
         string rawModelHtml,
+        bool isLightTheme,
+        bool transparentBackground,
         CancellationToken ct)
     {
         if (_isClosing)
@@ -278,6 +477,7 @@ public partial class ArtifactWidgetWindow : Window
                 return Array.Empty<string>();
             }
 
+            ArtifactWebView.DefaultBackgroundColor = System.Drawing.Color.Transparent;
             await ConfigureStrictSandboxAsync(ArtifactWebView.CoreWebView2);
             _webViewInitialized = true;
         }
@@ -290,14 +490,16 @@ public partial class ArtifactWidgetWindow : Window
 
         _rawModelHtml = rawModelHtml;
 
-        // Collapse WebView2 during load so LoadingOverlay is not hidden behind Win32 airspace on re-renders.
-        ArtifactWebView.Visibility = Visibility.Collapsed;
         CrashOverlay.Visibility = Visibility.Collapsed;
         LoadingOverlay.Visibility = Visibility.Visible;
 
         _navigationTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         bool hasVendor = !string.IsNullOrWhiteSpace(_vendorDir) && Directory.Exists(_vendorDir);
-        string shellHtml = ArtifactHtmlSandbox.BuildOuterShellHtml(rawModelHtml, includeVendorAssets: hasVendor);
+        string shellHtml = ArtifactHtmlSandbox.BuildOuterShellHtml(
+            rawModelHtml,
+            includeVendorAssets: hasVendor,
+            isLightTheme: isLightTheme,
+            transparentBackground: transparentBackground);
         _expectingShellNavigate = true;
         core.NavigateToString(shellHtml);
 
@@ -399,8 +601,6 @@ public partial class ArtifactWidgetWindow : Window
 
         core.NavigationStarting += (_, args) =>
         {
-            // Allow trusted host NavigateToString() top-level load (which WebView2 reports as about:blank
-            // or data:text/html depending on runtime version), while blocking all other top-level navigations.
             bool isHostShellLoad = _expectingShellNavigate
                 && (ArtifactHtmlSandbox.IsAllowedNavigationUri(args.Uri)
                     || (!string.IsNullOrWhiteSpace(args.Uri)
@@ -430,7 +630,6 @@ public partial class ArtifactWidgetWindow : Window
         core.PermissionRequested += (_, args) => args.State = CoreWebView2PermissionState.Deny;
         core.ScriptDialogOpening += (_, args) =>
         {
-            // Never allow native modal popups; AreDefaultScriptDialogsEnabled=false already suppresses them.
             _ = args.Kind;
         };
 
@@ -447,7 +646,6 @@ public partial class ArtifactWidgetWindow : Window
                 return;
             }
 
-            // Defense-in-depth: accept messages only from the top-level shell document's current source.
             if (!string.Equals(args.Source, core.Source, StringComparison.OrdinalIgnoreCase))
             {
                 return;
@@ -471,8 +669,6 @@ public partial class ArtifactWidgetWindow : Window
             var parsed = WidgetBridgePolicy.ValidateAndParse(rawJson);
             if (parsed.Kind != WidgetBridgeActionKind.Invalid)
             {
-                // Dispatch off the synchronous WebView2 WebMessageReceived callback so confirmation dialogs
-                // never create a nested Win32 message loop inside a WebView2 COM event handler.
                 Dispatcher.InvokeAsync(() => BridgeCommandReceived?.Invoke(this, parsed));
             }
         };
@@ -483,7 +679,6 @@ public partial class ArtifactWidgetWindow : Window
             {
                 if (!_isClosing)
                 {
-                    // Collapse the Win32 WebView2 child HWND so WPF CrashOverlay is never hidden by airspace.
                     ArtifactWebView.Visibility = Visibility.Collapsed;
                     LoadingOverlay.Visibility = Visibility.Collapsed;
                     CrashOverlay.Visibility = Visibility.Visible;
@@ -507,7 +702,6 @@ public partial class ArtifactWidgetWindow : Window
                 return Array.Empty<string>();
             }
 
-            // ExecuteScriptAsync returns a JSON-encoded string literal; unwrap once then deserialize array.
             string? unwrapped = JsonSerializer.Deserialize<string>(rawJson);
             if (string.IsNullOrWhiteSpace(unwrapped))
             {
@@ -542,10 +736,56 @@ public partial class ArtifactWidgetWindow : Window
 
     private void UpdatePinVisual()
     {
-        PinToggleButton.Opacity = _isAnchored ? 1.0 : 0.45;
-        PinToggleButton.ToolTip = _isAnchored
+        double opacity = _isAnchored ? 1.0 : 0.45;
+        string tip = _isAnchored
             ? "Anchored to window — click to detach"
             : "Detached (stays in place)";
+        PinToggleButton.Opacity = opacity;
+        PinToggleButton.ToolTip = tip;
+        HoverPinButton.Opacity = opacity;
+        HoverPinButton.ToolTip = tip;
+    }
+
+    private void DragStrip_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.LeftButton == MouseButtonState.Pressed && !_isClosing)
+        {
+            try
+            {
+                DragMove();
+            }
+            catch
+            {
+                // Ignore if mouse button released before DragMove entered modal loop.
+            }
+        }
+    }
+
+    private void ResizeRight_DragDelta(object sender, DragDeltaEventArgs e)
+    {
+        Width = Math.Clamp(Width + e.HorizontalChange, MinWidth, ArtifactHtmlSandbox.MaxWidthDip);
+    }
+
+    private void ResizeLeft_DragDelta(object sender, DragDeltaEventArgs e)
+    {
+        double nextW = Math.Clamp(Width - e.HorizontalChange, MinWidth, ArtifactHtmlSandbox.MaxWidthDip);
+        double appliedDelta = Width - nextW;
+        if (Math.Abs(appliedDelta) > 0.1)
+        {
+            Left += appliedDelta;
+            Width = nextW;
+        }
+    }
+
+    private void ResizeBottom_DragDelta(object sender, DragDeltaEventArgs e)
+    {
+        Height = Math.Clamp(Height + e.VerticalChange, MinHeight, ArtifactHtmlSandbox.MaxHeightDip);
+    }
+
+    private void ResizeBottomRight_DragDelta(object sender, DragDeltaEventArgs e)
+    {
+        Width = Math.Clamp(Width + e.HorizontalChange, MinWidth, ArtifactHtmlSandbox.MaxWidthDip);
+        Height = Math.Clamp(Height + e.VerticalChange, MinHeight, ArtifactHtmlSandbox.MaxHeightDip);
     }
 
     private void OnLocationChanged(object? sender, EventArgs e)
@@ -590,16 +830,21 @@ public partial class ArtifactWidgetWindow : Window
 
         try
         {
-            string exportHtml = ArtifactHtmlSandbox.BuildStandaloneExportHtml(_widgetTitle, _rawModelHtml, _vendorDir);
+            string exportHtml = ArtifactHtmlSandbox.BuildStandaloneExportHtml(_widgetTitle, _rawModelHtml, _vendorDir, _isLightTheme);
             File.WriteAllText(dlg.FileName, exportHtml, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
 
             SaveWidgetButton.Content = "✓";
-            SaveWidgetButton.ToolTip = $"Saved to {Path.GetFileName(dlg.FileName)}";
+            HoverSaveButton.Content = "✓";
+            string savedTip = $"Saved to {Path.GetFileName(dlg.FileName)}";
+            SaveWidgetButton.ToolTip = savedTip;
+            HoverSaveButton.ToolTip = savedTip;
             await Task.Delay(1800);
             if (!_isClosing)
             {
                 SaveWidgetButton.Content = "⬇";
+                HoverSaveButton.Content = "⬇";
                 SaveWidgetButton.ToolTip = "Save as standalone HTML";
+                HoverSaveButton.ToolTip = "Save as standalone HTML";
             }
         }
         catch (Exception ex)
@@ -616,6 +861,7 @@ public partial class ArtifactWidgetWindow : Window
     private void OnClosing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
         _isClosing = true;
+        _hoverFadeTimer.Stop();
         _navigationTcs?.TrySetCanceled();
         try
         {

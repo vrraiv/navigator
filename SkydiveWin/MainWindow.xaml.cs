@@ -49,6 +49,7 @@ public partial class MainWindow : Window
     private long _micPressTickMs;
     private IntPtr _hwnd;
     private IntPtr _lastExternalForegroundWindow;
+    private string _effectiveToggleHotkey;
 
     public MainWindow()
         : this(AppSettings.Load(), null, null, null, null, null, null, null, null)
@@ -85,10 +86,11 @@ public partial class MainWindow : Window
         _logFilePath = ResolveSessionLogFilePath();
 
         string pttDisplay = UserFacingFormatter.FormatHotkeyForDisplay(_settings.PushToTalkHotkey);
+        _effectiveToggleHotkey = _settings.ToggleWindowHotkey;
         ConfirmVoiceCheckBox.IsChecked = _settings.ConfirmVoiceBeforeSend;
         MicButton.ToolTip = $"Click to toggle, or hold {pttDisplay} to speak";
         SelectAreaButton.ToolTip = $"Select an area on screen ({_settings.RegionSelectHotkey})";
-        AmbientHideButton.ToolTip = $"Hide to tray ({_settings.ToggleWindowHotkey} to reopen)";
+        AmbientHideButton.ToolTip = $"Hide to tray ({_effectiveToggleHotkey} to reopen)";
         ClearPinsButton.ToolTip = $"Remove pinned highlights ({_settings.ClearAnnotationsHotkey})";
         ShortcutHintText.Text = $"Hold {pttDisplay} to speak · {_settings.RegionSelectHotkey} to select area · Esc×2 to stop";
 
@@ -181,9 +183,31 @@ public partial class MainWindow : Window
         string pttDisplay = UserFacingFormatter.FormatHotkeyForDisplay(_settings.PushToTalkHotkey);
         _trayIcon.Attach(_hwnd, $"Navigator · Hold {pttDisplay} to speak");
 
-        if (!_trayIcon.RegisterToggleHotkey(_settings.ToggleWindowHotkey))
+        string? registeredToggle = null;
+        foreach (string candidate in TrayIconService.GetToggleHotkeyCandidates(_settings.ToggleWindowHotkey))
         {
-            WriteDiagnosticLog($"Toggle hotkey '{_settings.ToggleWindowHotkey}' unavailable; tray icon remains active.");
+            if (_trayIcon.RegisterToggleHotkey(candidate))
+            {
+                registeredToggle = candidate;
+                break;
+            }
+        }
+
+        if (registeredToggle is null)
+        {
+            _effectiveToggleHotkey = string.Empty;
+            AmbientHideButton.ToolTip = "Hide to tray (click tray icon to reopen)";
+            WriteDiagnosticLog($"Toggle hotkey '{_settings.ToggleWindowHotkey}' and fallbacks unavailable; tray icon remains active.");
+        }
+        else if (!registeredToggle.Equals(_settings.ToggleWindowHotkey, StringComparison.OrdinalIgnoreCase))
+        {
+            _effectiveToggleHotkey = registeredToggle;
+            AmbientHideButton.ToolTip = $"Hide to tray ({_effectiveToggleHotkey} to reopen)";
+            WriteDiagnosticLog($"Toggle hotkey '{_settings.ToggleWindowHotkey}' unavailable; fell back to '{_effectiveToggleHotkey}'.");
+        }
+        else
+        {
+            _effectiveToggleHotkey = registeredToggle;
         }
 
         if (!_trayIcon.RegisterRegionSelectHotkey(_settings.RegionSelectHotkey))
@@ -560,9 +584,12 @@ public partial class MainWindow : Window
         if (showToast)
         {
             string pttDisplay = UserFacingFormatter.FormatHotkeyForDisplay(_settings.PushToTalkHotkey);
+            string reopenHint = string.IsNullOrWhiteSpace(_effectiveToggleHotkey)
+                ? "click tray icon to reopen"
+                : $"{_effectiveToggleHotkey} to reopen";
             _overlayWindow.ShowToast(
                 "Running in background",
-                $"Hold {pttDisplay} to speak · {_settings.ToggleWindowHotkey} to reopen",
+                $"Hold {pttDisplay} to speak · {reopenHint}",
                 OverlayAccent.Annotation,
                 durationMs: 3200);
         }

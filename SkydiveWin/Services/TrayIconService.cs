@@ -316,6 +316,41 @@ public sealed class TrayIconService : IDisposable
         }
     }
 
+    private static readonly string[] DefaultToggleHotkeyFallbacks =
+    [
+        "Ctrl+Alt+N",
+        "Ctrl+Alt+G",
+        "Ctrl+Alt+K"
+    ];
+
+    /// <summary>
+    /// Returns the preferred toggle hotkey followed by non-conflicting fallback chords (deduplicated).
+    /// </summary>
+    public static IReadOnlyList<string> GetToggleHotkeyCandidates(string? configuredHotkey)
+    {
+        var list = new List<string>(4);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (!string.IsNullOrWhiteSpace(configuredHotkey))
+        {
+            string trimmed = configuredHotkey.Trim();
+            if (seen.Add(trimmed))
+            {
+                list.Add(trimmed);
+            }
+        }
+
+        foreach (string fb in DefaultToggleHotkeyFallbacks)
+        {
+            if (seen.Add(fb))
+            {
+                list.Add(fb);
+            }
+        }
+
+        return list;
+    }
+
     public static bool TryParseHotKey(string? spec, out uint modifiers, out uint vk)
     {
         modifiers = 0;

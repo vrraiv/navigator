@@ -619,12 +619,18 @@ public partial class App : Application
                 new ArtifactRenderRequest(
                     Id: "verify-smoke",
                     Title: "Verification Smoke",
-                    Html: "<div id='ok'>$$E=mc^2$$</div><div id='chart'></div><script>if (typeof RTCPeerConnection !== 'undefined') throw new Error('webrtc-open'); if (typeof katex !== 'object' || typeof NavChart !== 'object') throw new Error('vendor-missing'); NavChart.bar('#chart', { data: [{label:'A',value:3},{label:'B',value:5}] });</script>",
+                    Html: "<div id='ok'>$$E=mc^2$$</div><div id='chart'></div><script>if (typeof RTCPeerConnection !== 'undefined') throw new Error('webrtc-open'); if (typeof katex !== 'object' || typeof NavChart !== 'object') throw new Error('vendor-missing'); if (document.documentElement.dataset.theme !== 'light') throw new Error('theme-mismatch'); NavChart.bar('#chart', { data: [{label:'A',value:3},{label:'B',value:5}] });</script>",
                     PhysicalX: null,
                     PhysicalY: null,
                     PhysicalWidth: 380,
                     PhysicalHeight: 280,
-                    AnchorWindowHandle: IntPtr.Zero),
+                    AnchorWindowHandle: IntPtr.Zero,
+                    Appearance: ArtifactAppearance.Margin,
+                    Theme: ArtifactTheme.Light,
+                    ResolvedLightBackground: true,
+                    SampledBgR: 0xFF,
+                    SampledBgG: 0xFF,
+                    SampledBgB: 0xFF),
                 cts.Token);
 
             var errRes = await manager.RenderArtifactAsync(

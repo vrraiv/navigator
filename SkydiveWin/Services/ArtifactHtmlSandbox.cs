@@ -16,14 +16,15 @@ public static class ArtifactHtmlSandbox
     public const string VendorHost = "navigator.local";
     public const string VendorOrigin = "https://navigator.local";
     public const int MaxHtmlBytes = 32_768;
-    public const int MinWidthDip = 300;
+    public const int MinWidthDip = 260;
     public const int MaxWidthDip = 920;
-    public const int MinHeightDip = 220;
+    public const int MinHeightDip = 180;
     public const int MaxHeightDip = 780;
     public const int DefaultWidthDip = 480;
     public const int DefaultHeightDip = 440;
-    public const int BottomSafeReserveDip = 96; // Reserves space for AnnotationDismissBar
-    public const int ApprovalSafeWidthDip = 480; // Reserves bottom-right rectangle for ApprovalWindow
+    public const int BottomSafeReserveDip = 96; // Reserves space for AnnotationDismissBar on auto placement
+    public const int ExplicitBottomSafeReserveDip = 64; // Compact bottom dismiss strip clearance on explicit (x, y) placement
+    public const int ApprovalSafeWidthDip = 480; // Reserves bottom-right rectangle for ApprovalWindow on auto placement
     public const int ApprovalSafeHeightDip = 360;
 
     public const string StrictCsp =
@@ -225,25 +226,58 @@ public static class ArtifactHtmlSandbox
         return string.IsNullOrWhiteSpace(slug) ? "navigator-view.html" : $"{slug}.html";
     }
 
+    public static ArtifactAppearance ParseAppearance(string? raw) =>
+        (raw ?? string.Empty).Trim().ToLowerInvariant() switch
+        {
+            "floating" or "card" => ArtifactAppearance.Floating,
+            "window" or "framed" => ArtifactAppearance.Window,
+            _ => ArtifactAppearance.Margin
+        };
+
+    public static ArtifactTheme ParseTheme(string? raw) =>
+        (raw ?? string.Empty).Trim().ToLowerInvariant() switch
+        {
+            "light" or "paper" => ArtifactTheme.Light,
+            "dark" => ArtifactTheme.Dark,
+            _ => ArtifactTheme.Auto
+        };
+
+    public static bool ResolveIsLightTheme(ArtifactTheme theme, bool sampledLightBackground) =>
+        theme switch
+        {
+            ArtifactTheme.Light => true,
+            ArtifactTheme.Dark => false,
+            _ => sampledLightBackground
+        };
+
     /// <summary>
     /// Builds the trusted outer shell document hosting the model's HTML inside an opaque-origin
     /// sandboxed iframe (`sandbox="allow-scripts"`, blocking modals, popups, print, and top navigation).
+    /// Supports adaptive light/dark paper palettes and transparent canvas compositing.
     /// </summary>
-    public static string BuildOuterShellHtml(string rawModelHtml, bool includeVendorAssets = false)
+    public static string BuildOuterShellHtml(
+        string rawModelHtml,
+        bool includeVendorAssets = false,
+        bool isLightTheme = false,
+        bool transparentBackground = false)
     {
-        string innerDoc = BuildInnerSrcDocHtml(rawModelHtml, includeVendorAssets);
+        string innerDoc = BuildInnerSrcDocHtml(rawModelHtml, includeVendorAssets, isLightTheme, transparentBackground);
         string encodedSrcDoc = WebUtility.HtmlEncode(innerDoc);
+        string colorScheme = isLightTheme ? "light" : "dark";
+        string shellBg = transparentBackground
+            ? "transparent"
+            : isLightTheme ? "#FFFFFF" : "#0B1220";
 
         return $$"""
             <!DOCTYPE html>
-            <html lang="en">
+            <html lang="en" data-theme="{{colorScheme}}">
             <head>
             <meta charset="utf-8">
             <meta http-equiv="Content-Security-Policy" content="{{OuterShellCsp}}">
             <style>
-            :root { color-scheme: dark; }
-            html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #0B1220; }
-            #nav-frame { border: 0; width: 100%; height: 100%; display: block; background: #0B1220; }
+            :root { color-scheme: {{colorScheme}}; }
+            html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: {{shellBg}}; }
+            #nav-frame { border: 0; width: 100%; height: 100%; display: block; background: {{shellBg}}; }
             </style>
             <script>
             window.__navErrors = [];
@@ -284,20 +318,75 @@ public static class ArtifactHtmlSandbox
             </script>
             </head>
             <body>
-            <iframe id="nav-frame" sandbox="allow-scripts" referrerpolicy="no-referrer" srcdoc="{{encodedSrcDoc}}"></iframe>
+            <iframe id="nav-frame" allowtransparency="true" sandbox="allow-scripts" referrerpolicy="no-referrer" srcdoc="{{encodedSrcDoc}}"></iframe>
             </body>
             </html>
             """;
     }
 
-    private const string SharedDarkBaseStyles = """
+    private static string BuildBaseStyles(bool isLightTheme, bool transparentBackground)
+    {
+        if (isLightTheme)
+        {
+            string bgVal = transparentBackground ? "transparent" : "#FFFFFF";
+            return $$"""
+                <style>
+                :root {
+                  color-scheme: light;
+                  --bg: {{bgVal}};
+                  --surface: rgba(248, 250, 252, 0.90);
+                  --surface-2: rgba(241, 245, 249, 0.94);
+                  --border: rgba(15, 23, 42, 0.14);
+                  --text: #0F172A;
+                  --muted: #475569;
+                  --accent: #0284C7;
+                  --emerald: #059669;
+                  --amber: #D97706;
+                  --rose: #E11D48;
+                }
+                * { box-sizing: border-box; }
+                html, body {
+                  margin: 0;
+                  padding: 10px 12px;
+                  background: var(--bg);
+                  color: var(--text);
+                  font-family: 'Segoe UI Variable Text', 'Segoe UI', system-ui, -apple-system, sans-serif;
+                  font-size: 13px;
+                  line-height: 1.48;
+                  overflow-x: hidden;
+                }
+                h1, h2, h3, h4 { margin: 0 0 6px 0; font-weight: 600; color: #0F172A; }
+                p { margin: 0 0 8px 0; color: #334155; }
+                button {
+                  background: var(--surface-2);
+                  color: var(--text);
+                  border: 1px solid var(--border);
+                  border-radius: 7px;
+                  padding: 5px 11px;
+                  font: inherit;
+                  cursor: pointer;
+                }
+                button:hover { border-color: var(--accent); background: rgba(224, 242, 254, 0.72); }
+                input[type="range"] { accent-color: var(--accent); cursor: pointer; }
+                code, pre { font-family: 'Cascadia Mono', Consolas, monospace; color: #0F172A; }
+                math { font-size: 1.06em; }
+                .katex { color: #0F172A; }
+                ::-webkit-scrollbar { width: 6px; height: 6px; }
+                ::-webkit-scrollbar-track { background: transparent; }
+                ::-webkit-scrollbar-thumb { background: rgba(15, 23, 42, 0.18); border-radius: 4px; }
+                </style>
+                """;
+        }
+
+        string darkBg = transparentBackground ? "transparent" : "#0B1220";
+        return $$"""
             <style>
             :root {
               color-scheme: dark;
-              --bg: #0B1220;
-              --surface: #131D31;
-              --surface-2: #1B2842;
-              --border: #2B3D5B;
+              --bg: {{darkBg}};
+              --surface: rgba(19, 29, 49, 0.88);
+              --surface-2: rgba(27, 40, 66, 0.92);
+              --border: rgba(148, 163, 184, 0.22);
               --text: #F1F5F9;
               --muted: #94A3B8;
               --accent: #38BDF8;
@@ -308,7 +397,7 @@ public static class ArtifactHtmlSandbox
             * { box-sizing: border-box; }
             html, body {
               margin: 0;
-              padding: 14px 16px;
+              padding: 12px 14px;
               background: var(--bg);
               color: var(--text);
               font-family: 'Segoe UI Variable Text', 'Segoe UI', system-ui, -apple-system, sans-serif;
@@ -337,6 +426,7 @@ public static class ArtifactHtmlSandbox
             ::-webkit-scrollbar-thumb { background: #334155; border-radius: 4px; }
             </style>
             """;
+    }
 
     private const string AutoRenderMathInitScript = """
             <script>
@@ -358,7 +448,11 @@ public static class ArtifactHtmlSandbox
             </script>
             """;
 
-    public static string BuildInnerSrcDocHtml(string rawModelHtml, bool includeVendorAssets = false)
+    public static string BuildInnerSrcDocHtml(
+        string rawModelHtml,
+        bool includeVendorAssets = false,
+        bool isLightTheme = false,
+        bool transparentBackground = false)
     {
         // Note: Multiple CSP meta tags strictly intersect in Chromium, so even if model HTML includes
         // its own <meta> or <base>, this leading strict CSP + base-uri 'none' cannot be weakened.
@@ -372,13 +466,16 @@ public static class ArtifactHtmlSandbox
                 """
             : string.Empty;
 
+        string themeAttr = isLightTheme ? "light" : "dark";
+        string baseStyles = BuildBaseStyles(isLightTheme, transparentBackground);
+
         return $$"""
             <!DOCTYPE html>
-            <html lang="en">
+            <html lang="en" data-theme="{{themeAttr}}">
             <head>
             <meta charset="utf-8">
             <meta http-equiv="Content-Security-Policy" content="{{StrictCsp}}">
-            {{SharedDarkBaseStyles}}
+            {{baseStyles}}
             {{vendorTags}}
             <script>
             {{DocumentCreatedGuardScript}}
@@ -396,7 +493,11 @@ public static class ArtifactHtmlSandbox
     /// opaque-origin sandboxed iframe (`sandbox="allow-scripts"`) as live rendering, with bundled offline
     /// KaTeX CSS/JS/WOFF2 fonts and NavChart inlined so saved artifacts stay sandboxed and work offline anywhere.
     /// </summary>
-    public static string BuildStandaloneExportHtml(string title, string rawModelHtml, string? vendorDir = null)
+    public static string BuildStandaloneExportHtml(
+        string title,
+        string rawModelHtml,
+        string? vendorDir = null,
+        bool isLightTheme = false)
     {
         string safeTitle = WebUtility.HtmlEncode(SanitizeTitle(title));
         string? resolvedVendor = vendorDir ?? ResolveVendorDirectory();
@@ -420,13 +521,17 @@ public static class ArtifactHtmlSandbox
             inlinedAssets.AppendLine(AutoRenderMathInitScript);
         }
 
+        string themeAttr = isLightTheme ? "light" : "dark";
+        string exportBg = isLightTheme ? "#FFFFFF" : "#0B1220";
+        string baseStyles = BuildBaseStyles(isLightTheme, transparentBackground: false);
+
         string innerDoc = $$"""
             <!DOCTYPE html>
-            <html lang="en">
+            <html lang="en" data-theme="{{themeAttr}}">
             <head>
             <meta charset="utf-8">
             <meta http-equiv="Content-Security-Policy" content="{{StandaloneExportCsp}}">
-            {{SharedDarkBaseStyles}}
+            {{baseStyles}}
             {{inlinedAssets}}
             <script>
             {{StandaloneWebRtcGuardScript}}
@@ -442,16 +547,16 @@ public static class ArtifactHtmlSandbox
 
         return $$"""
             <!DOCTYPE html>
-            <html lang="en">
+            <html lang="en" data-theme="{{themeAttr}}">
             <head>
             <meta charset="utf-8">
             <meta name="viewport" content="width=device-width, initial-scale=1">
             <meta http-equiv="Content-Security-Policy" content="{{StandaloneOuterShellCsp}}">
             <title>{{safeTitle}} · Navigator</title>
             <style>
-            :root { color-scheme: dark; }
-            html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #0B1220; }
-            #nav-frame { border: 0; width: 100%; height: 100%; display: block; background: #0B1220; }
+            :root { color-scheme: {{themeAttr}}; }
+            html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: {{exportBg}}; }
+            #nav-frame { border: 0; width: 100%; height: 100%; display: block; background: {{exportBg}}; }
             </style>
             </head>
             <body>
@@ -566,51 +671,54 @@ public static class ArtifactHtmlSandbox
         double requestedHeightDip,
         int existingWidgetCount = 0)
     {
-        double maxAllowedW = Math.Max(MinWidthDip, Math.Min(MaxWidthDip, workWidth - 32));
-        double maxAllowedH = Math.Max(MinHeightDip, Math.Min(MaxHeightDip, workHeight - BottomSafeReserveDip - 24));
+        bool hasExplicitPosition = requestedLeftDip.HasValue && requestedTopDip.HasValue;
+        double bottomReserve = hasExplicitPosition ? ExplicitBottomSafeReserveDip : BottomSafeReserveDip;
+
+        double maxAllowedW = Math.Max(MinWidthDip, Math.Min(MaxWidthDip, workWidth - 20));
+        double maxAllowedH = Math.Max(MinHeightDip, Math.Min(MaxHeightDip, workHeight - bottomReserve - 16));
 
         double w = Math.Clamp(requestedWidthDip > 0 ? requestedWidthDip : DefaultWidthDip, MinWidthDip, maxAllowedW);
         double h = Math.Clamp(requestedHeightDip > 0 ? requestedHeightDip : DefaultHeightDip, MinHeightDip, maxAllowedH);
 
-        double maxLeft = workLeft + Math.Max(12, workWidth - w - 16);
-        double maxTop = workTop + Math.Max(12, workHeight - h - BottomSafeReserveDip);
+        double maxLeft = workLeft + Math.Max(8, workWidth - w - 8);
+        double maxTop = workTop + Math.Max(8, workHeight - h - bottomReserve);
 
         double left;
         double top;
-        if (requestedLeftDip.HasValue && requestedTopDip.HasValue)
+        if (hasExplicitPosition)
         {
-            left = Math.Clamp(requestedLeftDip.Value, workLeft + 12, maxLeft);
-            top = Math.Clamp(requestedTopDip.Value, workTop + 12, maxTop);
+            // Honor explicit margin/side coordinates without shoving widgets onto document text for a closed approval card.
+            left = Math.Clamp(requestedLeftDip!.Value, workLeft + 8, maxLeft);
+            top = Math.Clamp(requestedTopDip!.Value, workTop + 8, maxTop);
         }
         else
         {
-            // Default to clean mid-right placement away from top-center MainWindow and bottom-right ApprovalWindow.
+            // Default auto-placement cascades cleanly on the mid-right away from MainWindow and ApprovalWindow.
             double cascade = (existingWidgetCount % 3) * 28.0;
             left = Math.Clamp(workLeft + workWidth - w - 24 - cascade, workLeft + 12, maxLeft);
             top = Math.Clamp(workTop + 72 + cascade, workTop + 12, maxTop);
-        }
 
-        // Reserve the bottom-right ApprovalWindow rectangle so interactive widgets never obscure safety cards.
-        double approvalLeft = workLeft + workWidth - ApprovalSafeWidthDip;
-        double approvalTop = workTop + workHeight - ApprovalSafeHeightDip;
-        bool overlapsApproval = left + w > approvalLeft && top + h > approvalTop;
-        if (overlapsApproval)
-        {
-            double raisedTop = approvalTop - h - 12;
-            if (raisedTop >= workTop + 12)
+            double approvalLeft = workLeft + workWidth - ApprovalSafeWidthDip;
+            double approvalTop = workTop + workHeight - ApprovalSafeHeightDip;
+            bool overlapsApproval = left + w > approvalLeft && top + h > approvalTop;
+            if (overlapsApproval)
             {
-                top = raisedTop;
-            }
-            else
-            {
-                double shiftedLeft = approvalLeft - w - 12;
-                if (shiftedLeft >= workLeft + 12)
+                double raisedTop = approvalTop - h - 12;
+                if (raisedTop >= workTop + 12)
                 {
-                    left = shiftedLeft;
+                    top = raisedTop;
                 }
                 else
                 {
-                    top = workTop + 12;
+                    double shiftedLeft = approvalLeft - w - 12;
+                    if (shiftedLeft >= workLeft + 12)
+                    {
+                        left = shiftedLeft;
+                    }
+                    else
+                    {
+                        top = workTop + 12;
+                    }
                 }
             }
         }

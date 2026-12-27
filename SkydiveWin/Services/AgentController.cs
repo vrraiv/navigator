@@ -1838,6 +1838,14 @@ public sealed class AgentController : IAgentController
                     {
                         (pw, ph) = scaleMap.ModelSizeToPhysical(160, 48);
                     }
+                    else if (style == AnnotationStyle.Underline)
+                    {
+                        (pw, ph) = scaleMap.ModelSizeToPhysical(180, 20);
+                    }
+                    else if (style == AnnotationStyle.Bracket)
+                    {
+                        (pw, ph) = scaleMap.ModelSizeToPhysical(260, 84);
+                    }
 
                     int? fromPx = null;
                     int? fromPy = null;
@@ -1853,6 +1861,18 @@ public sealed class AgentController : IAgentController
                         int centerPy = py + Math.Max(0, ph) / 2;
                         anchorHwnd = ResolveAnnotationAnchorWindow(centerPx, centerPy, regionAnchorHwnd, decisionRootHwnd);
                     }
+
+                    int localSampleX = px - scaleMap.OriginX;
+                    int localSampleY = py - scaleMap.OriginY;
+                    var bgSample = ScreenCaptureService.SampleRegionBackground(
+                        decisionFrame.NativeBgraPixels,
+                        scaleMap.PhysicalWidth,
+                        scaleMap.PhysicalHeight,
+                        localSampleX,
+                        localSampleY,
+                        Math.Max(140, pw),
+                        Math.Max(70, ph));
+
                     var spec = new AnnotationSpec(
                         Id: Guid.NewGuid().ToString("N"),
                         Style: style,
@@ -1867,13 +1887,14 @@ public sealed class AgentController : IAgentController
                         Accent: accent,
                         Persist: persist,
                         DurationMs: durationMs,
-                        AnchorWindowHandle: anchorHwnd);
+                        AnchorWindowHandle: anchorHwnd,
+                        IsLightBackground: bgSample.IsLight);
 
                     EmitState(AgentRunState.Annotating, dryRun);
                     _overlay.ShowAnnotation(spec);
 
                     Log(persist
-                        ? $"Pinned {style} annotation \"{label}\" at ({mx}, {my}, {mw ?? 0}×{mh ?? 0})"
+                        ? $"Pinned {style} annotation \"{label}\" at ({mx}, {my}, {mw ?? 0}×{mh ?? 0}, bg={(bgSample.IsLight ? "light" : "dark")})"
                         : $"Annotated {style} \"{label}\" at ({mx}, {my})");
                     EmitActivity(persist
                         ? $"Pinned highlight: \"{Truncate(label, 44)}\""
@@ -1887,7 +1908,9 @@ public sealed class AgentController : IAgentController
                     string persistNote = persist
                         ? " (pinned on screen until cleared)"
                         : $" for {durationMs}ms";
-                    return TextOutcome($"Drew {style.ToString().ToLowerInvariant()} annotation '{label}' at ({mx}, {my}){persistNote}.", isError: false, isDone: false, mutated: false);
+                    return TextOutcome(
+                        $"Drew {style.ToString().ToLowerInvariant()} annotation '{label}' at ({mx}, {my}){persistNote}. Note: Navigator overlays are visible to the user but intentionally excluded from screenshots — do not take a screenshot to verify it.",
+                        isError: false, isDone: false, mutated: false);
                 }
 
                 case "clear_annotations":
@@ -1903,6 +1926,8 @@ public sealed class AgentController : IAgentController
                     string title = ArtifactHtmlSandbox.SanitizeTitle(GetOptionalString(input, "title"));
                     string html = GetOptionalString(input, "html") ?? string.Empty;
                     string id = ArtifactHtmlSandbox.NormalizeId(GetOptionalString(input, "id"));
+                    ArtifactAppearance appearance = ArtifactHtmlSandbox.ParseAppearance(GetOptionalString(input, "appearance"));
+                    ArtifactTheme theme = ArtifactHtmlSandbox.ParseTheme(GetOptionalString(input, "theme"));
                     int? mx = GetOptionalInt(input, "x");
                     int? my = GetOptionalInt(input, "y");
                     int? mw = GetOptionalInt(input, "width");
@@ -1913,7 +1938,7 @@ public sealed class AgentController : IAgentController
                     if (_artifactPresenter is null || !_artifactPresenter.IsRuntimeAvailable)
                     {
                         return TextOutcome(
-                            "Onscreen interactive artifacts are not available on this device. Fall back to draw_annotation callout cards instead.",
+                            "Onscreen interactive artifacts are not available on this device. Fall back to draw_annotation margin_note/callout cards instead.",
                             isError: true, isDone: false, mutated: false);
                     }
 
@@ -1944,15 +1969,50 @@ public sealed class AgentController : IAgentController
                         ph = mappedSize.PhysicalHeight;
                     }
 
+                    // Sample the underlying screen background color & luminance behind the target placement rect
+                    // so Margin/Floating overlays blend cleanly into white PDFs or dark apps automatically.
+                    int sampleW = pw ?? Math.Max(260, scaleMap.PhysicalWidth / 4);
+                    int sampleH = ph ?? Math.Max(220, scaleMap.PhysicalHeight / 3);
+                    int sampleLeft = px.HasValue
+                        ? px.Value - scaleMap.OriginX
+                        : Math.Max(0, scaleMap.PhysicalWidth - sampleW - 32);
+                    int sampleTop = py.HasValue
+                        ? py.Value - scaleMap.OriginY
+                        : Math.Min(scaleMap.PhysicalHeight / 6, Math.Max(0, scaleMap.PhysicalHeight - sampleH));
+                    var bgSample = ScreenCaptureService.SampleRegionBackground(
+                        decisionFrame.NativeBgraPixels,
+                        scaleMap.PhysicalWidth,
+                        scaleMap.PhysicalHeight,
+                        sampleLeft,
+                        sampleTop,
+                        sampleW,
+                        sampleH);
+                    bool resolvedLight = ArtifactHtmlSandbox.ResolveIsLightTheme(theme, bgSample.IsLight);
+
                     IntPtr anchorHwnd = IntPtr.Zero;
                     if (anchorToWindow)
                     {
                         anchorHwnd = regionAnchorHwnd != IntPtr.Zero ? regionAnchorHwnd : decisionRootHwnd;
                     }
 
-                    Log($"Rendering onscreen interactive artifact id='{id}' title=\"{title}\" ({System.Text.Encoding.UTF8.GetByteCount(html)} bytes)");
+                    Log($"Rendering onscreen interactive artifact id='{id}' title=\"{title}\" ({System.Text.Encoding.UTF8.GetByteCount(html)} bytes, appearance={appearance}, theme={(resolvedLight ? "light" : "dark")})");
                     var renderRes = await _artifactPresenter.RenderArtifactAsync(
-                        new ArtifactRenderRequest(id, title, html, px, py, pw, ph, anchorHwnd, ForceReanchor: explicitAnchor == true),
+                        new ArtifactRenderRequest(
+                            id,
+                            title,
+                            html,
+                            px,
+                            py,
+                            pw,
+                            ph,
+                            anchorHwnd,
+                            ForceReanchor: explicitAnchor == true,
+                            Appearance: appearance,
+                            Theme: theme,
+                            ResolvedLightBackground: bgSample.IsLight,
+                            SampledBgR: bgSample.R,
+                            SampledBgG: bgSample.G,
+                            SampledBgB: bgSample.B),
                         ct);
 
                     if (!renderRes.Success)
@@ -1980,9 +2040,11 @@ public sealed class AgentController : IAgentController
                             isError: true, isDone: false, mutated: false);
                     }
 
-                    Log($"Artifact '{renderRes.Id}' rendered cleanly at model rect [{rx}..{rx + rw}, {ry}..{ry + rh}]");
+                    string themeLabel = resolvedLight ? "light" : "dark";
+                    Log($"Artifact '{renderRes.Id}' rendered cleanly at model rect [{rx}..{rx + rw}, {ry}..{ry + rh}] ({appearance}, {themeLabel})");
                     return TextOutcome(
-                        $"Rendered interactive artifact '{renderRes.Id}' (\"{renderRes.Title}\") cleanly onscreen at model rect x={rx}, y={ry}, width={rw}, height={rh} (right={rx + rw}, bottom={ry + rh}). Zero runtime/CSP errors.",
+                        $"Rendered interactive artifact '{renderRes.Id}' (\"{renderRes.Title}\", appearance={appearance.ToString().ToLowerInvariant()}, theme={themeLabel}) cleanly onscreen at model rect x={rx}, y={ry}, width={rw}, height={rh} (right={rx + rw}, bottom={ry + rh}). Zero runtime/CSP errors. " +
+                        $"Note: Navigator overlays are intentionally excluded from screenshots (WDA_EXCLUDEFROMCAPTURE), so this overlay IS live and visible on the user's screen even though it will not appear in screenshots — do not take a screenshot to check visibility.",
                         isError: false, isDone: false, mutated: false);
                 }
 
@@ -2920,6 +2982,9 @@ public sealed class AgentController : IAgentController
                 "arrow" => AnnotationStyle.Arrow,
                 "callout" => AnnotationStyle.Callout,
                 "spotlight" => AnnotationStyle.Spotlight,
+                "margin_note" or "marginnote" or "note" => AnnotationStyle.MarginNote,
+                "underline" => AnnotationStyle.Underline,
+                "bracket" => AnnotationStyle.Bracket,
                 "target" => AnnotationStyle.Target,
                 _ => hasBody ? AnnotationStyle.Callout : hasSize ? AnnotationStyle.Box : AnnotationStyle.Target
             };
