@@ -120,7 +120,7 @@ public sealed partial class InjectionGuardTests
     {
         var run = await RunScenarioAsync(
             [ToolUse("t", "press_key", $$"""{ "key": "{{key}}" }""")],
-            new FakeWindowProbe(Discord), approve: false, uia: new FakeUia(process, title), settings: SendGuardOn);
+            new FakeWindowProbe(process == "chrome" ? Browser : Discord), approve: false, uia: new FakeUia(process, title), settings: SendGuardOn);
 
         ApprovalRequest request = Assert.Single(run.Approvals);
         AssertSendCard(request, app, "KEY TO PRESS", shownKey, why + CantShowMessage, where);
