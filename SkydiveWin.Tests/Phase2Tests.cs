@@ -85,7 +85,7 @@ public sealed class Phase2Tests
     public async Task AgentController_FastPath_ShowsToastAndUsesZeroApiCalls()
     {
         int apiCalls = 0;
-        var handler = new StubHttpHandler(_ =>
+        var handler = new StubJsonHandler(_ =>
         {
             apiCalls++;
             return "{}";
@@ -193,14 +193,4 @@ public sealed class Phase2Tests
         public IntPtr ResolveTargetWindow(IntPtr preferredFallbackWindow) => preferredFallbackWindow;
     }
 
-    private sealed class StubHttpHandler : HttpMessageHandler
-    {
-        private readonly Func<string, string> _fn;
-        public StubHttpHandler(Func<string, string> fn) => _fn = fn;
-        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-        {
-            string body = request.Content is not null ? await request.Content.ReadAsStringAsync(cancellationToken) : "";
-            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(_fn(body), Encoding.UTF8, "application/json") };
-        }
-    }
 }

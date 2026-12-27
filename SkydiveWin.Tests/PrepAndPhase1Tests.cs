@@ -313,7 +313,7 @@ public sealed class PrepAndPhase1Tests
             capture,
             new FakeUiAutomationService(),
             new InputService(),
-            new StubOverlayPresenter(),
+            new SilentOverlay(),
             client,
             apiKeyProvider: () => "sk-ant-test");
 
@@ -394,7 +394,7 @@ public sealed class PrepAndPhase1Tests
             capture,
             new FakeUiAutomationService(),
             new InputService(),
-            new StubOverlayPresenter(),
+            new SilentOverlay(),
             client,
             approvalService: approval,
             apiKeyProvider: () => "sk-ant-test");
@@ -483,7 +483,7 @@ public sealed class PrepAndPhase1Tests
             capture,
             new FakeUiAutomationService(),
             new InputService(),
-            new StubOverlayPresenter(),
+            new SilentOverlay(),
             client,
             apiKeyProvider: () => "sk-ant-test");
 
@@ -553,7 +553,7 @@ public sealed class PrepAndPhase1Tests
             new FakeScreenCaptureService(),
             new FakeUiAutomationService(),
             new InputService(),
-            new StubOverlayPresenter(),
+            new SilentOverlay(),
             client,
             apiKeyProvider: () => "sk-ant-test");
 
@@ -699,25 +699,6 @@ public sealed class PrepAndPhase1Tests
             Task.FromResult(new PointHitTestSummary(false, null, string.Empty, string.Empty, Rect.Empty, false));
 
         public IntPtr ResolveTargetWindow(IntPtr preferredFallbackWindow) => preferredFallbackWindow;
-    }
-
-    private sealed class StubOverlayPresenter : IOverlayPresenter
-    {
-        public int PersistentAnnotationCount => 0;
-        public event Action<int>? PersistentAnnotationCountChanged { add { } remove { } }
-        public void UpdateStatus(AgentRunState state, double sessionCostUsd, bool isDryRun = false) { }
-        public void UpdateListeningLevel(double level) { }
-        public void ClearAnnotations() { }
-        public void ClearPersistentAnnotations() { }
-        public void ShowActionHud(string actionText, OverlayAccent accent = OverlayAccent.Annotation) { }
-        public void HideActionHud() { }
-        public void ShowToast(string title, string message, OverlayAccent accent = OverlayAccent.Annotation, int durationMs = 4500) { }
-        public void ShowAnnotation(AnnotationSpec spec) { }
-        public void ShowSelectedRegionFrame(int physicalLeft, int physicalTop, int physicalWidth, int physicalHeight) { }
-        public void ClearSelectedRegionFrame() { }
-        public void ShowCursorTrail(int startPhysicalX, int startPhysicalY, int endPhysicalX, int endPhysicalY, int durationMs = 350) { }
-        public void ShowTargetHighlight(int physicalX, int physicalY, string? label, OverlayAccent accent, int durationMs = 900) { }
-        public void ShowBoundingBox(int physicalX, int physicalY, int physicalWidth, int physicalHeight, string? label, OverlayAccent accent, int durationMs = 1500) { }
     }
 
     private sealed class StubApprovalService : IApprovalService
