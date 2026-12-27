@@ -24,18 +24,24 @@ public sealed class Win32WindowProbe : IWindowProbe
             return WindowProbeInfo.None;
         }
 
+        IntPtr root = hwnd;
         try
         {
-            IntPtr root = NativeMethods.GetRootWindow(hwnd);
-            if (root == IntPtr.Zero)
+            IntPtr ancestor = NativeMethods.GetRootWindow(hwnd);
+            if (ancestor != IntPtr.Zero)
             {
-                root = hwnd;
+                root = ancestor;
             }
 
             NativeMethods.GetWindowThreadProcessId(root, out uint pid);
-            if (pid == 0 || pid == (uint)Environment.ProcessId)
+            if (pid == (uint)Environment.ProcessId)
             {
                 return WindowProbeInfo.None;
+            }
+
+            if (pid == 0)
+            {
+                return WindowProbeInfo.Unidentified(root);
             }
 
             string processName = string.Empty;
@@ -61,7 +67,8 @@ public sealed class Win32WindowProbe : IWindowProbe
         }
         catch
         {
-            return WindowProbeInfo.None;
+            // Fail towards asking: an unidentified window is treated as a command surface.
+            return WindowProbeInfo.Unidentified(root);
         }
     }
 }

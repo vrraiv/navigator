@@ -185,6 +185,15 @@ public sealed class EscalationAndVoiceTests
         Assert.DoesNotContain("sig_haiku_", capturedPayloads[2].ToJsonString());
         Assert.Contains("Escalation handoff", sonnetMsgs[0]!.ToJsonString());
 
+        // Navigator's hand-off line stays above the screen-content header; what earlier tools reported goes under it.
+        string handoffBlock = sonnetMsgs[0]!["content"]!.AsArray()
+            .Where(b => b?["type"]?.GetValue<string>() == "text")
+            .Select(b => b!["text"]!.GetValue<string>())
+            .Single(t => t.Contains(TrustBoundary.ScreenContentHeader));
+        int headerAt = handoffBlock.IndexOf(TrustBoundary.ScreenContentHeader, StringComparison.Ordinal);
+        Assert.True(handoffBlock.IndexOf("Escalation handoff", StringComparison.Ordinal) < headerAt);
+        Assert.True(handoffBlock.IndexOf("Blockers reported", StringComparison.Ordinal) > headerAt);
+
         // Verify Sonnet turn was billed at Sonnet rate ($3/M in + $15/M out = $0.0045), much higher than Haiku ($0.00015)
         Assert.True(controller.SessionUsage.EstimatedCostUsd > 0.004);
     }

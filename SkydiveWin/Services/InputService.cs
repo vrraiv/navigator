@@ -13,6 +13,7 @@ public sealed class InputService
 
     private readonly bool _suppressed;
     private int _suppressedEventCount;
+    private int _suppressedKeyDownCount;
 
     public static int NativeInputStructByteSize => InputStructSize;
 
@@ -30,6 +31,9 @@ public sealed class InputService
 
     /// <summary>Mouse and keyboard events withheld by a suppressed service. Always 0 on a real one.</summary>
     public int SuppressedEventCount => Volatile.Read(ref _suppressedEventCount);
+
+    /// <summary>Key presses withheld by a suppressed service (key-down events only, so releasing modifiers is not counted).</summary>
+    public int SuppressedKeyDownCount => Volatile.Read(ref _suppressedKeyDownCount);
 
     public void MoveMouse(int physicalX, int physicalY)
     {
@@ -684,6 +688,9 @@ public sealed class InputService
         if (_suppressed)
         {
             Interlocked.Add(ref _suppressedEventCount, inputs.Length);
+            Interlocked.Add(
+                ref _suppressedKeyDownCount,
+                inputs.Count(i => i.type == NativeMethods.INPUT_KEYBOARD && (i.U.ki.dwFlags & NativeMethods.KEYEVENTF_KEYUP) == 0));
             return;
         }
 

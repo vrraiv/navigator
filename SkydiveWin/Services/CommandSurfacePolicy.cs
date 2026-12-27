@@ -5,7 +5,8 @@ public enum CommandSurfaceKind
     None,
     Terminal,
     RunDialog,
-    ElevatedWindow
+    ElevatedWindow,
+    Unidentified
 }
 
 /// <summary>What Windows reports about a top-level window. None of it comes from the page or app content.</summary>
@@ -15,9 +16,15 @@ public sealed record WindowProbeInfo(
     string WindowClass,
     string Title,
     bool IsElevated,
-    bool HasRunDialogControl)
+    bool HasRunDialogControl,
+    bool ProbeFailed = false)
 {
+    /// <summary>No window at all, or one of Navigator's own.</summary>
     public static readonly WindowProbeInfo None = new(IntPtr.Zero, string.Empty, string.Empty, string.Empty, false, false);
+
+    /// <summary>A window exists, but Windows would not say what it is. Treated as needing approval.</summary>
+    public static WindowProbeInfo Unidentified(IntPtr rootHwnd) =>
+        new(rootHwnd, string.Empty, string.Empty, string.Empty, false, false, ProbeFailed: true);
 }
 
 public sealed record CommandSurface(CommandSurfaceKind Kind, string DisplayName)
@@ -29,6 +36,7 @@ public sealed record CommandSurface(CommandSurfaceKind Kind, string DisplayName)
 /// <summary>
 /// Decides when keyboard or mouse input could run a command without going through run_powershell_mutate:
 /// terminals, the Run dialog and windows running as administrator. Input there needs the user's approval.
+/// Terminals are recognized from a list of known processes and window classes, so an unlisted one is not covered.
 /// </summary>
 public static class CommandSurfacePolicy
 {
@@ -76,6 +84,11 @@ public static class CommandSurfacePolicy
     /// </summary>
     public static CommandSurface Classify(WindowProbeInfo window, string? focusedElementName = null)
     {
+        if (window.ProbeFailed)
+        {
+            return new CommandSurface(CommandSurfaceKind.Unidentified, "a window Navigator could not identify");
+        }
+
         string process = NormalizeProcessName(window.ProcessName);
 
         if (window.HasRunDialogControl
@@ -117,7 +130,7 @@ public static class CommandSurfacePolicy
         // Clicking OK runs whatever is in the box.
         CommandSurfaceKind.RunDialog => true,
         // Right-click pastes the clipboard into a console, and a pasted line break runs it.
-        CommandSurfaceKind.Terminal => button.Equals("right", StringComparison.OrdinalIgnoreCase),
+        CommandSurfaceKind.Terminal or CommandSurfaceKind.Unidentified => button.Equals("right", StringComparison.OrdinalIgnoreCase),
         _ => false
     };
 

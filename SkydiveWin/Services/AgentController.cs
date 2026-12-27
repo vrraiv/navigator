@@ -435,6 +435,7 @@ public sealed class AgentController : IAgentController
                 : _settings.Model;
             var escalationTracker = new ModelEscalationTracker(activeModel);
             string? pendingEscalationHandoff = null;
+            string? pendingEscalationBlockers = null;
 
             for (int turn = startTurnOffset + 1; turn <= totalTurnBudget; turn++)
             {
@@ -517,10 +518,19 @@ public sealed class AgentController : IAgentController
                     lastImageTurn,
                     isFollowUpFirstTurn: isFollowUpPrompt && isFirstTurnOfPrompt);
 
+                // Notes that quote window titles, element names or earlier tool output go under the screen-content
+                // header with the UIA snapshot. statePrompt holds only what Navigator itself states.
+                var contentNotes = new List<string>();
                 if (!string.IsNullOrWhiteSpace(pendingEscalationHandoff))
                 {
                     statePrompt = pendingEscalationHandoff + "\n\n" + statePrompt;
                     pendingEscalationHandoff = null;
+                }
+
+                if (!string.IsNullOrWhiteSpace(pendingEscalationBlockers))
+                {
+                    contentNotes.Add(pendingEscalationBlockers);
+                    pendingEscalationBlockers = null;
                 }
 
                 var extraImages = new List<string>();
@@ -589,7 +599,8 @@ public sealed class AgentController : IAgentController
                         ? pendingCursorContext.ProcessName
                         : pendingCursorContext.WindowTitle;
 
-                    statePrompt += $"\n\nPoint & Ask cursor context: while speaking, the user's mouse cursor was at model ({cmx}, {cmy}) over \"{Truncate(winName, 60)}\" ({hitDesc}). A 1:1 480x320 crop centered on the cursor is attached (full-screen model bounds x=[{cursorCrop.ModelLeft}..{cursorCrop.ModelRight}], y=[{cursorCrop.ModelTop}..{cursorCrop.ModelBottom}]). If the user refers to 'this', 'here', or what they are pointing at, use this spot.";
+                    statePrompt += $"\n\nPoint & Ask cursor context: while speaking, the user's mouse cursor was at model ({cmx}, {cmy}). A 1:1 480x320 crop centered on the cursor is attached (full-screen model bounds x=[{cursorCrop.ModelLeft}..{cursorCrop.ModelRight}], y=[{cursorCrop.ModelTop}..{cursorCrop.ModelBottom}]). If the user refers to 'this', 'here', or what they are pointing at, use this spot.";
+                    contentNotes.Add($"Under the cursor: window \"{Truncate(winName, 60)}\" ({hitDesc}).");
                     Log($"Attached Point & Ask 480x320 cursor crop at model ({cmx}, {cmy}) over \"{Truncate(winName, 36)}\" ({hitDesc}).");
                     pendingCursorContext = null;
                 }
@@ -600,7 +611,9 @@ public sealed class AgentController : IAgentController
 
                 // Navigator's own status and the screen content share one block. The user's request is always a separate
                 // block at the end of the message, so content from the screen or a tool can never sit beside it.
-                string observationText = TrustBoundary.ComposeObservation(statePrompt, screenContent);
+                string observationText = TrustBoundary.ComposeObservation(
+                    statePrompt,
+                    contentNotes.Count > 0 ? string.Join("\n", contentNotes) + "\n" + screenContent : screenContent);
                 var userContent = new JsonArray();
                 if (pendingToolResults.Count > 0)
                 {
@@ -968,7 +981,8 @@ public sealed class AgentController : IAgentController
 
                     if (approveEscalation)
                     {
-                        pendingEscalationHandoff = escalationTracker.BuildHandoffNote(instruction, activeModel);
+                        pendingEscalationHandoff = escalationTracker.BuildHandoffSummary(activeModel);
+                        pendingEscalationBlockers = escalationTracker.BuildBlockerNotes();
                         escalationTracker.SwitchModel(_settings.EscalationModel);
                         activeModel = escalationTracker.ActiveModel;
 
@@ -2628,7 +2642,8 @@ public sealed class AgentController : IAgentController
     /// <summary>
     /// Asks the user before input reaches a terminal, the Run dialog or a window running as administrator. Text typed
     /// there can run as a command, which would otherwise skip the approval that run_powershell_mutate always asks for.
-    /// There is no setting to turn this off, and it refuses when no approval prompt is available.
+    /// There is no setting to turn this off. It refuses when no approval prompt is available, and it asks when
+    /// Windows will not identify the window.
     /// </summary>
     private async Task<CommandSurfaceDecision> CheckCommandSurfaceGuardAsync(
         Func<WindowProbeInfo> probe,
@@ -2675,8 +2690,20 @@ public sealed class AgentController : IAgentController
                 $"The user declined input to {surface.DisplayName} ({decision.Source}). Do not retry it or reach the same result another way; ask the user or finish without it.");
         }
 
-        // The card has no timeout by default, so the window can change while the user decides.
-        if (probe().RootHwnd != window.RootHwnd)
+        // The card has no timeout by default, so the window can change while the user decides. The card itself may
+        // still be closing over the target, so allow it a moment before concluding that the window changed.
+        bool sameWindow = false;
+        for (int attempt = 0; attempt < 6 && !sameWindow; attempt++)
+        {
+            if (attempt > 0)
+            {
+                await Task.Delay(100, ct);
+            }
+
+            sameWindow = probe().RootHwnd == window.RootHwnd;
+        }
+
+        if (!sameWindow)
         {
             Log($"Command-surface guard: target window changed after approval for {surface.DisplayName}; nothing sent.");
             return CommandSurfaceDecision.Refused(
