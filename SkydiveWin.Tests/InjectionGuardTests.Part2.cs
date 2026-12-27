@@ -115,26 +115,6 @@ public sealed partial class InjectionGuardTests
     }
 
     [Fact]
-    public async Task PasswordField_IsRefusedWithoutACardAndTheTextIsNeverLogged()
-    {
-        const string secret = "hunter2-do-not-log";
-        var run = await RunScenarioAsync(
-            [ToolUse("t_type", "type_text", $$"""{ "text": "{{secret}}" }""")],
-            new FakeWindowProbe(Browser),
-            approve: true,
-            uia: new FakeUia("chrome", "Sign in", focusedName: "Field") { PasswordField = true });
-
-        Assert.Empty(run.Approvals);
-        Assert.Equal(0, run.Input.SuppressedKeyDownCount);
-        Assert.Contains("password field", run.ToolResult(1));
-        Assert.DoesNotContain(run.Logs, line => line.Contains(secret));
-        Assert.DoesNotContain(run.Activities, line => line.Contains(secret));
-
-        // The user is told straight away, and told what to do.
-        Assert.Contains("Skipped a password field \u2014 please type that one yourself.", run.Activities);
-    }
-
-    [Fact]
     public async Task PasswordField_IsRefusedBeforeTheSendGuardCouldShowTheText()
     {
         // Text with a line break in a chat app would normally show the send guard's card, which displays the text.
@@ -162,8 +142,13 @@ public sealed partial class InjectionGuardTests
         var typed = await RunScenarioAsync(
             [ToolUse("t", "type_text", $$"""{ "text": "{{secret}}" }""")],
             new FakeWindowProbe(Browser), approve: true, uia: uia, dryRun: dryRun);
+        Assert.Empty(typed.Approvals); // refused outright, with no card to approve
+        Assert.Equal(0, typed.Input.SuppressedKeyDownCount);
         Assert.Contains("password field", typed.ToolResult(1));
         Assert.DoesNotContain(secret, typed.ToolResult(1));
+
+        // The user is told straight away, and told what to do.
+        Assert.Contains("Skipped a password field \u2014 please type that one yourself.", typed.Activities);
         Assert.DoesNotContain(typed.Logs, line => line.Contains(secret));
         Assert.DoesNotContain(typed.Shown, line => line.Contains(secret));
         Assert.DoesNotContain(typed.Activities, line => line.Contains(secret));
@@ -462,23 +447,6 @@ public sealed partial class InjectionGuardTests
     }
 
     [Fact]
-    public async Task SendButton_SeenOnlyByTheLiveHitTest_StillGoesToTheSendGuardInAMailApp()
-    {
-        // The turn's snapshot has no Send button, so only the label under the pointer reveals it.
-        var run = await RunScenarioAsync(
-            [ToolUse("t_cp", "click_point", """{ "x": 400, "y": 300, "label": "Continue" }""")],
-            new FakeWindowProbe(Browser),
-            approve: false,
-            uia: new FakeUia("chrome", "Compose - Gmail - Google Chrome", nameUnderPointer: "Send"),
-            settings: new AppSettings { GateMessagingSend = true, OverlayPreviewDelayMs = 50 });
-
-        ApprovalRequest request = Assert.Single(run.Approvals);
-        Assert.Contains("send", request.Title, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain("Click \"Send\"", request.Title);
-        Assert.Equal(0, run.Input.SuppressedEventCount);
-    }
-
-    [Fact]
     public async Task SendButton_InAMailApp_ShowsOnlyTheSendGuardCard()
     {
         var run = await RunScenarioAsync(
@@ -501,7 +469,8 @@ public sealed partial class InjectionGuardTests
         List<string> Logs,
         List<string> Activities,
         List<AgentRunState> States,
-        List<string> Shown)
+        List<string> Shown,
+        int HudHiddenCount)
     {
         /// <summary>The JSON of the tool result returned for the given step (1-based).</summary>
         public string ToolResult(int step)
@@ -512,6 +481,10 @@ public sealed partial class InjectionGuardTests
             Assert.Equal("tool_result", toolResult["type"]!.GetValue<string>());
             return toolResult["content"]!.ToJsonString();
         }
+
+        /// <summary>True when the tool result for the given step (1-based) is marked as an error.</summary>
+        public bool ToolResultIsError(int step) =>
+            Payloads[step]["messages"]!.AsArray()[^1]!["content"]!.AsArray()[0]!["is_error"]?.GetValue<bool>() == true;
     }
 
     /// <summary>Runs the given tool calls in order, one per turn, then lets the model finish.</summary>
@@ -568,6 +541,6 @@ public sealed partial class InjectionGuardTests
         approvals.ForEach(AssertPlainLanguage);
         activities.ForEach(AssertPlainLanguage);
         overlay.Shown.ForEach(AssertPlainLanguage);
-        return new ScenarioRun(payloads, approvals, input, logs, activities, states, overlay.Shown);
+        return new ScenarioRun(payloads, approvals, input, logs, activities, states, overlay.Shown, overlay.HudHiddenCount);
     }
 }

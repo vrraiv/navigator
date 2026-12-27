@@ -184,6 +184,27 @@ public sealed class Phase7Tests
     }
 
     [Fact]
+    public void RoutineService_SanitizesADraftBeforeItIsSaved()
+    {
+        var steps = new List<string> { "  open the report  ", "", "export\nas PDF", new string('x', 500) };
+        steps.AddRange(Enumerable.Repeat("extra step", 20));
+        var draft = new RoutineDraft("  Weekly\n report  ", "", "  Open the report\tand export it  ", steps);
+
+        RoutineDraft clean = RoutineService.ValidateAndSanitizeDraft(draft);
+
+        Assert.Equal("Weekly report", clean.Name);           // one line, trimmed
+        Assert.Equal("Weekly report", clean.TriggerPhrase);  // an empty trigger falls back to the name
+        Assert.Equal("Open the report and export it", clean.Goal);
+        Assert.Equal("open the report", clean.Steps[0]);
+        Assert.Equal("export as PDF", clean.Steps[1]);       // the empty step is dropped, the line break removed
+        Assert.Equal(RoutineService.MaxStepLength, clean.Steps[2].Length);
+        Assert.Equal(RoutineService.MaxStepsCount, clean.Steps.Count);
+
+        Assert.Throws<ArgumentException>(() => RoutineService.ValidateAndSanitizeDraft(draft with { Name = "  \n " }));
+        Assert.Throws<ArgumentException>(() => RoutineService.ValidateAndSanitizeDraft(draft with { Goal = "" }));
+    }
+
+    [Fact]
     public async Task AgentController_SaveRoutineRequiresExplicitUserConfirmationAndRespectsEdits()
     {
         string tmpFile = Path.Combine(Path.GetTempPath(), $"nav-routines-ctrl-{Guid.NewGuid():N}.json");

@@ -25,18 +25,33 @@ public sealed class PrepAndPhase1Tests
         Assert.Equal(1.00 + 5.00 + 1.25 + 0.10, cost45, precision: 6);
     }
 
+    // This replaces a table for ScreenScaleMap.ComputeTargetDimensions, which the app no longer calls. The function
+    // below is the one that sizes every screenshot sent to the model, and it had no unit test.
     [Theory]
-    [InlineData(3840, 2160, 1568, 1568, 882)] // 4K 16:9
-    [InlineData(1920, 1080, 1568, 1568, 882)] // 1080p 16:9
-    [InlineData(2560, 1600, 1568, 1568, 980)] // 16:10 laptop
-    [InlineData(3000, 2000, 1568, 1568, 1044)] // 3:2 laptop
-    [InlineData(600, 400, 1568, 600, 400)] // small lasso crop stays native
-    public void ScaleMap_ComputeTargetDimensions_PreservesAspectAndCapsLongEdge(
-        int physW, int physH, int maxLongEdge, int expectedW, int expectedH)
+    [InlineData(1280, 720)]    // already within budget: stays native
+    [InlineData(600, 400)]     // small lasso crop: stays native
+    [InlineData(1920, 1080)]   // 1080p
+    [InlineData(2560, 1600)]   // 16:10 laptop
+    [InlineData(3840, 2160)]   // 4K
+    [InlineData(1004, 1873)]   // portrait
+    [InlineData(5120, 1440)]   // ultrawide
+    public void ScreenCapture_ModelImageStaysWithinTheSizeBudgetAndKeepsItsShape(int physW, int physH)
     {
-        var (w, h) = ScreenScaleMap.ComputeTargetDimensions(physW, physH, maxLongEdge);
-        Assert.Equal(expectedW, w);
-        Assert.Equal(expectedH, h);
+        var (w, h) = ScreenCaptureService.ComputeOptimalModelDimensions(physW, physH);
+
+        Assert.InRange(w, 64, ScreenCaptureService.MaxModelLongEdge);
+        Assert.InRange(h, 64, ScreenCaptureService.MaxModelLongEdge);
+        Assert.True((long)w * h <= ScreenCaptureService.MaxModelPixelArea, $"{w}x{h} exceeds the pixel budget.");
+        Assert.True(w <= physW && h <= physH, "The image must never be scaled up.");
+        Assert.InRange(((double)w / h) / ((double)physW / physH), 0.98, 1.02);
+
+        bool fitsNatively = physW <= ScreenCaptureService.MaxModelLongEdge
+                         && physH <= ScreenCaptureService.MaxModelLongEdge
+                         && (long)physW * physH <= ScreenCaptureService.MaxModelPixelArea;
+        if (fitsNatively)
+        {
+            Assert.Equal((physW, physH), (w, h));
+        }
     }
 
     [Fact]

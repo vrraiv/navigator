@@ -692,6 +692,7 @@ public sealed partial class InjectionGuardTests
     private sealed class QuietOverlay : IOverlayPresenter
     {
         public List<string> Shown { get; } = [];
+        public int HudHiddenCount { get; private set; }
         public int PersistentAnnotationCount => 0;
         public event Action<int>? PersistentAnnotationCountChanged { add { } remove { } }
         public void UpdateStatus(AgentRunState state, double sessionCostUsd, bool isDryRun = false) { }
@@ -699,7 +700,7 @@ public sealed partial class InjectionGuardTests
         public void ClearAnnotations() { }
         public void ClearPersistentAnnotations() { }
         public void ShowActionHud(string actionText, OverlayAccent accent = OverlayAccent.Annotation) => Shown.Add(actionText);
-        public void HideActionHud() { }
+        public void HideActionHud() => HudHiddenCount++;
         public void ShowToast(string title, string message, OverlayAccent accent = OverlayAccent.Annotation, int durationMs = 4500) => Shown.Add(title);
         public void ShowAnnotation(AnnotationSpec spec) { }
         public void ShowSelectedRegionFrame(int physicalLeft, int physicalTop, int physicalWidth, int physicalHeight) { }
