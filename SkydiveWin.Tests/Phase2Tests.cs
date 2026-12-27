@@ -174,7 +174,8 @@ public sealed class Phase2Tests
         Assert.NotNull(seenApproval);
         Assert.Contains("send", seenApproval!.Title, StringComparison.OrdinalIgnoreCase);
         Assert.False(seenApproval.IsReversible);
-        Assert.Contains("discord", seenApproval.RawCommand, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal("Send this in Discord?", seenApproval.Title);
+        Assert.Equal("Enter", seenApproval.RawCommand);
 
         // Tool result reports denial back to Claude, and overlay received HUD + Done toast + HideActionHud
         var tr = capturedPayloads[1]["messages"]!.AsArray()[2]!["content"]!.AsArray()[0]!.AsObject();
@@ -244,7 +245,7 @@ public sealed class Phase2Tests
         await controller.RunAsync("Send email", dryRun: false, IntPtr.Zero, CancellationToken.None);
 
         Assert.NotNull(seenApproval);
-        Assert.Contains("Gmail", seenApproval!.RawCommand, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Gmail", seenApproval!.Reason, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -306,7 +307,8 @@ public sealed class Phase2Tests
         await controller.RunAsync("Message Slack", dryRun: false, IntPtr.Zero, CancellationToken.None);
 
         Assert.NotNull(seenApproval);
-        Assert.Contains("newline", seenApproval!.RawCommand, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Hello team", seenApproval!.RawCommand);
+        Assert.Contains("Line breaks", seenApproval.Reason);
     }
 
     [Fact]
@@ -437,7 +439,7 @@ public sealed class Phase2Tests
 
         Assert.NotNull(seenApproval);
         Assert.Contains("Send", seenApproval!.RawCommand, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("Gmail", seenApproval.RawCommand, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Gmail", seenApproval.Reason, StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>

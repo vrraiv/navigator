@@ -646,8 +646,10 @@ public sealed partial class InjectionGuardTests
         }
 
         Assert.DoesNotMatch(@"\(\s*\d+\s*,\s*\d+\s*\)", text);
+        Assert.DoesNotMatch(@"#\d+", text);
         foreach (string jargon in new[]
                  {
+                     "[DRY]", "-click:", "Key:", "item(s)", "Awaiting approval", "element #", " tab \"", "Reported as",
                      "windowsterminal", "msedge", ".exe", "Chrome_WidgetWin", "CASCADIA", "ConsoleWindowClass", "#32770", "hwnd",
                      "type_text", "type_into_element", "press_key", "click_point", "click_element", "query_powershell",
                      "UIA", "SendInput", "command surface", "input guard"
