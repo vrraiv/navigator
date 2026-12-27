@@ -166,7 +166,8 @@ public sealed class Phase2Tests
             overlay,
             client,
             approvalService: approval,
-            apiKeyProvider: () => "sk-ant-test");
+            apiKeyProvider: () => "sk-ant-test",
+            windowProbe: new NoWindowInFront());
 
         await controller.RunAsync("Send message", dryRun: false, IntPtr.Zero, CancellationToken.None);
 
@@ -238,7 +239,8 @@ public sealed class Phase2Tests
             new RecordingOverlayPresenter(),
             client,
             approvalService: approval,
-            apiKeyProvider: () => "sk-ant-test");
+            apiKeyProvider: () => "sk-ant-test",
+            windowProbe: new NoWindowInFront());
 
         await controller.RunAsync("Send email", dryRun: false, IntPtr.Zero, CancellationToken.None);
 
@@ -299,7 +301,8 @@ public sealed class Phase2Tests
             new RecordingOverlayPresenter(),
             client,
             approvalService: approval,
-            apiKeyProvider: () => "sk-ant-test");
+            apiKeyProvider: () => "sk-ant-test",
+            windowProbe: new NoWindowInFront());
 
         await controller.RunAsync("Message Slack", dryRun: false, IntPtr.Zero, CancellationToken.None);
 
@@ -364,7 +367,8 @@ public sealed class Phase2Tests
             new RecordingOverlayPresenter(),
             client,
             approvalService: approval,
-            apiKeyProvider: () => "sk-ant-test");
+            apiKeyProvider: () => "sk-ant-test",
+            windowProbe: new NoWindowInFront());
 
         await controller.RunAsync("Click Send", dryRun: false, IntPtr.Zero, CancellationToken.None);
 
@@ -428,13 +432,24 @@ public sealed class Phase2Tests
             new RecordingOverlayPresenter(),
             client,
             approvalService: approval,
-            apiKeyProvider: () => "sk-ant-test");
+            apiKeyProvider: () => "sk-ant-test",
+            windowProbe: new NoWindowInFront());
 
         await controller.RunAsync("Send email via element", dryRun: false, IntPtr.Zero, CancellationToken.None);
 
         Assert.NotNull(seenApproval);
         Assert.Contains("Send", seenApproval!.RawCommand, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("Gmail", seenApproval.Reason, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Keeps these tests independent of the machine they run on. Without it the controller reads the real desktop,
+    /// and on a build server the window in front is a console, which raises the terminal card before the send card.
+    /// </summary>
+    private sealed class NoWindowInFront : IWindowProbe
+    {
+        public WindowProbeInfo GetForeground() => WindowProbeInfo.None;
+        public WindowProbeInfo GetAtPoint(int physicalX, int physicalY) => WindowProbeInfo.None;
     }
 
     private sealed class RecordingOverlayPresenter : IOverlayPresenter
