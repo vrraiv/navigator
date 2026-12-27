@@ -354,7 +354,7 @@ public sealed class Phase4Tests
         int callNum = 0;
         var capturedPayloads = new List<JsonObject>();
 
-        var handler = new StubJsonHandler(reqBody =>
+        var handler = new StubResponseHandler(reqBody =>
         {
             callNum++;
             capturedPayloads.Add(JsonNode.Parse(reqBody)!.AsObject());
@@ -459,7 +459,7 @@ public sealed class Phase4Tests
     public async Task AgentController_OmitsArtifactToolsWhenWebView2Unavailable()
     {
         var capturedPayloads = new List<JsonObject>();
-        var handler = new StubJsonHandler(reqBody =>
+        var handler = new StubResponseHandler(reqBody =>
         {
             capturedPayloads.Add(JsonNode.Parse(reqBody)!.AsObject());
             return """
@@ -496,7 +496,7 @@ public sealed class Phase4Tests
     public async Task AgentController_ClickPointAbortDisposesTemporaryWidgetEvasion()
     {
         int callNum = 0;
-        var handler = new StubJsonHandler(_ =>
+        var handler = new StubResponseHandler(_ =>
         {
             callNum++;
             if (callNum == 1)

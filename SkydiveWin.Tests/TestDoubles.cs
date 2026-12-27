@@ -9,7 +9,7 @@ namespace SkydiveWin.Tests;
 
 // Test doubles that several test files used to define separately, each an exact copy of the others.
 
-/// <summary>Answers every HTTP request with the text the test supplies.</summary>
+/// <summary>Answers every HTTP request with the response the test builds from the request body.</summary>
 internal sealed class StubResponseHandler(Func<string, string> fn) : HttpMessageHandler
 {
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
@@ -58,16 +58,4 @@ internal sealed class FixedFrameCapture : IScreenCaptureService
     public Task<UiSettleResult> WaitForUiSettleDetailedAsync(int initialDelayMs, int maxWaitMs, CancellationToken cancellationToken, double settleThreshold = 0.0020) =>
         Task.FromResult(new UiSettleResult(0.0, true, 150));
     public Task<double> WaitForUiSettleAsync(int initialDelayMs, int maxWaitMs, CancellationToken cancellationToken, double settleThreshold = 0.0020) => Task.FromResult(0.0);
-}
-
-/// <summary>Answers every HTTP request with JSON built from the request body.</summary>
-internal sealed class StubJsonHandler : HttpMessageHandler
-{
-    private readonly Func<string, string> _fn;
-    public StubJsonHandler(Func<string, string> fn) => _fn = fn;
-    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-    {
-        string body = request.Content is not null ? await request.Content.ReadAsStringAsync(cancellationToken) : "";
-        return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(_fn(body), Encoding.UTF8, "application/json") };
-    }
 }

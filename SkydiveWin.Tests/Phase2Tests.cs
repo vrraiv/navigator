@@ -85,7 +85,7 @@ public sealed class Phase2Tests
     public async Task AgentController_FastPath_ShowsToastAndUsesZeroApiCalls()
     {
         int apiCalls = 0;
-        var handler = new StubJsonHandler(_ =>
+        var handler = new StubResponseHandler(_ =>
         {
             apiCalls++;
             return "{}";
