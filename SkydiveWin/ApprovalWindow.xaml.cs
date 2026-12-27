@@ -32,7 +32,10 @@ public partial class ApprovalWindow : Window
         int lineCount = string.IsNullOrEmpty(request.RawCommand)
             ? 0
             : request.RawCommand.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n').Length;
-        RawCommandHeaderText.Text = $"ACTION TO RUN · {lineCount} {(lineCount == 1 ? "line" : "lines")}";
+        string contentLabel = string.IsNullOrWhiteSpace(request.ContentLabel) ? "ACTION TO RUN" : request.ContentLabel;
+        RawCommandHeaderText.Text = lineCount == 1 && request.ContentLabel is not null
+            ? contentLabel
+            : $"{contentLabel} · {lineCount} {(lineCount == 1 ? "line" : "lines")}";
         ReasonText.Text = request.Reason;
 
         if (request.TargetPaths is { Count: > 0 })
@@ -56,6 +59,11 @@ public partial class ApprovalWindow : Window
         else
         {
             ReversibilityText.Text = "Reported as not reversible";
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.UndoNote))
+        {
+            ReversibilityText.Text = request.UndoNote;
         }
 
         _remainingSeconds = request.TimeoutSeconds <= 0

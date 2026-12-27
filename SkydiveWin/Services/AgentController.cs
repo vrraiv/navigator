@@ -52,6 +52,7 @@ public sealed class AgentController : IAgentController
     private readonly ClaudeAgentClient _claudeClient;
     private readonly IApprovalService? _approvalService;
     private readonly IWindowProbe _windowProbe;
+    private (AgentRunState State, bool DryRun) _lastEmittedState = (AgentRunState.Idle, false);
     private readonly WindowFocusService _windowFocus;
     private readonly LocalFastPathService _fastPath;
     private readonly Func<string?> _apiKeyProvider;
@@ -960,7 +961,7 @@ public sealed class AgentController : IAgentController
                         {
                             _overlay.ShowActionHud($"Switch to {toFriendly}?", OverlayAccent.Annotation);
                             EmitActivity($"Hit {escalationTracker.ConsecutiveStallTurns} retries — asking to switch to {toFriendly}...");
-                            var escDecision = await _approvalService.RequestApprovalAsync(
+                            var escDecision = await AskUserAsync(
                                 new ApprovalRequest(
                                     Title: $"Switch to {toFriendly}?",
                                     RawCommand: $"Switch from {fromFriendly} to {toFriendly} for the remainder of this task.\nEstimated cost: {ModelEscalationTracker.FormatCostGuidance(_settings.EscalationModel)}.",
@@ -1199,7 +1200,7 @@ public sealed class AgentController : IAgentController
                                 isError: true, isDone: false, mutated: false);
                         }
 
-                        var clickSurface = await CheckClickCommandSurfaceGuardAsync(button, postPreview.PhysicalClickX, postPreview.PhysicalClickY, ct);
+                        var clickSurface = await CheckClickCommandSurfaceGuardAsync(button, postPreview.PhysicalClickX, postPreview.PhysicalClickY, postPreview.ElementLabel, ct);
                         if (!clickSurface.Allowed)
                         {
                             return TextOutcome(clickSurface.Note, isError: true, isDone: false, mutated: false);
@@ -1653,7 +1654,7 @@ public sealed class AgentController : IAgentController
                     // Auto-evade Navigator's own capture-excluded windows (temporarily hiding overlapping widgets without detaching anchors)
                     await using var widgetEvasionScope = await EvadeNavigatorWindowsAsync(px, py);
 
-                    var pointSurface = await CheckClickCommandSurfaceGuardAsync(button, px, py, ct);
+                    var pointSurface = await CheckClickCommandSurfaceGuardAsync(button, px, py, knownLabel: null, ct);
                     if (!pointSurface.Allowed)
                     {
                         return TextOutcome(pointSurface.Note, isError: true, isDone: false, mutated: false);
@@ -2506,7 +2507,7 @@ public sealed class AgentController : IAgentController
 
                     Log($"Awaiting user approval for mutating PowerShell ({reason})...");
                     EmitActivity($"Waiting for your approval: {Truncate(reason, 56)}");
-                    var decision = await _approvalService.RequestApprovalAsync(
+                    var decision = await AskUserAsync(
                         new ApprovalRequest(
                             Title: "Review command before running",
                             RawCommand: command,
@@ -2614,7 +2615,7 @@ public sealed class AgentController : IAgentController
         EmitActivity($"Waiting for your confirmation to send in {Truncate(matchedContext, 40)}...");
         Log($"Send guard triggered for '{keyCombo}' in {matchedContext}; awaiting user approval...");
 
-        var decision = await _approvalService.RequestApprovalAsync(
+        var decision = await AskUserAsync(
             new ApprovalRequest(
                 Title: "Confirm before sending",
                 RawCommand: $"{actionDescription}\nApp: {matchedContext}",
@@ -2642,7 +2643,27 @@ public sealed class AgentController : IAgentController
     }
 
     /// <summary>
-    /// Asks the user before input reaches a terminal, the Run dialog or a window running as administrator. Text typed
+    /// What an approval card says, in the user's terms: no screen coordinates, program file names or tool names.
+    /// </summary>
+    /// <param name="Title">A question the user can answer at a glance, such as "Type this into Windows Terminal?".</param>
+    /// <param name="ContentLabel">Heading over the boxed content, such as "TEXT TO TYPE".</param>
+    /// <param name="Content">The text, key or button itself.</param>
+    /// <param name="Reason">Why Navigator is asking.</param>
+    /// <param name="UndoNote">A plain statement about undoing it.</param>
+    /// <param name="WaitingStatus">The status line while the card is up.</param>
+    /// <param name="TargetName">Where the input would go, as the user would name it.</param>
+    private sealed record GuardCard(
+        string Title,
+        string ContentLabel,
+        string Content,
+        string Reason,
+        string UndoNote,
+        string WaitingStatus,
+        string TargetName,
+        int TimeoutSeconds);
+
+    /// <summary>
+    /// Asks the user before input reaches a terminal, the Run box or a window running as administrator. Text typed
     /// there can run as a command, which would otherwise skip the approval that run_powershell_mutate always asks for.
     /// There is no setting to turn this off. It refuses when no approval prompt is available, and it asks when
     /// Windows will not identify the window.
@@ -2651,9 +2672,7 @@ public sealed class AgentController : IAgentController
         Func<WindowProbeInfo> probe,
         string? focusedElementName,
         Func<CommandSurface, bool> needsApproval,
-        string cardTitle,
-        string cardText,
-        Func<CommandSurface, string> reason,
+        Func<CommandSurface, GuardCard> card,
         CancellationToken ct)
     {
         WindowProbeInfo window = probe();
@@ -2663,33 +2682,54 @@ public sealed class AgentController : IAgentController
             return CommandSurfaceDecision.NotNeeded;
         }
 
+        return await RequestWindowApprovalAsync(probe, window, card(surface), ct);
+    }
+
+    /// <summary>
+    /// The one place that shows an approval card for input aimed at a window. It keeps the user told at every step:
+    /// what it is waiting for, and what happened once they answered. It refuses when no prompt is available, and
+    /// after approval it confirms that the target window is still the same one.
+    /// </summary>
+    private async Task<CommandSurfaceDecision> RequestWindowApprovalAsync(
+        Func<WindowProbeInfo> probe,
+        WindowProbeInfo window,
+        GuardCard card,
+        CancellationToken ct)
+    {
         if (_approvalService is null)
         {
-            Log($"Command-surface guard blocked input to {surface.DisplayName}: no approval service configured.");
+            Log($"Input guard blocked a step for {card.TargetName}: no approval service configured.");
+            EmitActivity("Couldn't ask for your OK, so that step was skipped.");
             return CommandSurfaceDecision.Refused(
-                $"Blocked: input to {surface.DisplayName} needs the user's approval, and no approval prompt is available.");
+                $"Blocked: this step needs the user's approval ({card.TargetName}), and no approval prompt is available.");
         }
 
-        _overlay.ShowActionHud($"Confirm input to {Truncate(surface.DisplayName, 36)}", OverlayAccent.DryRun);
-        EmitActivity($"Waiting for your approval to send input to {Truncate(surface.DisplayName, 44)}...");
-        Log($"Command-surface guard triggered for {surface.DisplayName}; awaiting user approval...");
+        _overlay.ShowActionHud("Waiting for your OK", OverlayAccent.DryRun);
+        EmitActivity(card.WaitingStatus);
+        Log($"Input guard: asking the user ({card.Title})");
 
-        var decision = await _approvalService.RequestApprovalAsync(
+        var decision = await AskUserAsync(
             new ApprovalRequest(
-                Title: cardTitle,
-                RawCommand: cardText,
-                Reason: reason(surface),
-                TargetPaths: [surface.DisplayName],
+                Title: card.Title,
+                RawCommand: card.Content,
+                Reason: card.Reason,
+                TargetPaths: [card.TargetName],
                 IsReversible: false,
-                TimeoutSeconds: _settings.ApprovalTimeoutSeconds),
+                TimeoutSeconds: card.TimeoutSeconds,
+                ContentLabel: card.ContentLabel,
+                UndoNote: card.UndoNote),
             ct);
 
         if (!decision.Approved)
         {
-            Log($"Command-surface guard DENIED input to {surface.DisplayName} ({decision.Source}).");
-            EmitActivity("Action cancelled.");
+            bool timedOut = UserFacingFormatter.IsApprovalTimeout(decision.Source);
+            Log($"Input guard: {(timedOut ? "no answer" : "declined")} for {card.TargetName} ({decision.Source}).");
+            EmitActivity(timedOut ? "No answer, so that step was skipped." : "Okay \u2014 skipped that step.");
+            _overlay.HideActionHud();
             return CommandSurfaceDecision.Refused(
-                $"The user declined input to {surface.DisplayName} ({decision.Source}). Do not retry it or reach the same result another way; ask the user or finish without it.");
+                timedOut
+                    ? $"The user did not answer in time, so this step was skipped ({card.TargetName}). Do not retry it or reach the same result another way; ask the user or finish without it."
+                    : $"The user declined this step ({card.TargetName}). Do not retry it or reach the same result another way; ask the user or finish without it.");
         }
 
         // The card has no timeout by default, so the window can change while the user decides. The card itself may
@@ -2707,12 +2747,16 @@ public sealed class AgentController : IAgentController
 
         if (!sameWindow)
         {
-            Log($"Command-surface guard: target window changed after approval for {surface.DisplayName}; nothing sent.");
+            Log($"Input guard: target window changed after approval for {card.TargetName}; nothing sent.");
+            EmitActivity("That window changed while I was waiting, so nothing was sent.");
+            _overlay.HideActionHud();
             return CommandSurfaceDecision.Refused(
                 "The user approved, but the target window changed while waiting, so nothing was sent. Re-observe the screen.");
         }
 
-        Log($"Command-surface guard APPROVED input to {surface.DisplayName} ({decision.Source}).");
+        Log($"Input guard: approved for {card.TargetName} ({decision.Source}).");
+        EmitActivity("Thanks \u2014 continuing.");
+        _overlay.ShowActionHud("Continuing...", OverlayAccent.Annotation);
         return new CommandSurfaceDecision(true, true, string.Empty, window.RootHwnd);
     }
 
@@ -2723,15 +2767,21 @@ public sealed class AgentController : IAgentController
         string commit,
         CancellationToken ct)
     {
-        string thenEnter = commit == "enter" ? " and press Enter" : string.Empty;
-        string lineBreaks = SendGuardPolicy.TextContainsLineBreak(text) ? " Line breaks in the text act as Enter." : string.Empty;
+        string thenEnter = commit == "enter" ? " Navigator will press Enter afterwards." : string.Empty;
+        string lineBreaks = SendGuardPolicy.TextContainsLineBreak(text) ? " Line breaks in the text also act as Enter." : string.Empty;
         return CheckCommandSurfaceGuardAsync(
             probe,
             focusedElementName,
             _ => true,
-            "Review text before typing",
-            text,
-            surface => $"Navigator wants to type this into {surface.DisplayName}{thenEnter}. Text typed there can run as a command.{lineBreaks}",
+            surface => new GuardCard(
+                Title: $"Type this into {surface.DisplayName}?",
+                ContentLabel: "TEXT TO TYPE",
+                Content: text,
+                Reason: $"{surface.Risk}{thenEnter}{lineBreaks}",
+                UndoNote: "Can't be undone once it runs",
+                WaitingStatus: $"Needs your OK to type into {surface.DisplayName}.",
+                TargetName: surface.DisplayName,
+                TimeoutSeconds: _settings.ApprovalTimeoutSeconds),
             ct);
     }
 
@@ -2751,13 +2801,22 @@ public sealed class AgentController : IAgentController
             focusedName = (await _uiAutomation.QueryLiveFocusSummaryAsync(ct))?.Name;
         }
 
+        string keyName = key.Trim();
         return await CheckCommandSurfaceGuardAsync(
             _windowProbe.GetForeground,
             focusedName,
             _ => true,
-            "Confirm key press",
-            $"Press {key}",
-            surface => $"This key press goes to {surface.DisplayName}. Navigator cannot show the command line it would run or paste, so check that window first.",
+            surface => new GuardCard(
+                Title: $"Press {keyName} in {surface.DisplayName}?",
+                ContentLabel: "KEY TO PRESS",
+                Content: keyName,
+                Reason: surface.Kind is CommandSurfaceKind.Terminal or CommandSurfaceKind.RunDialog
+                    ? "This can run or paste a command, and Navigator can't show the command line here. Check that window first."
+                    : surface.Risk,
+                UndoNote: "Can't be undone once it runs",
+                WaitingStatus: $"Needs your OK to press {keyName} in {surface.DisplayName}.",
+                TargetName: surface.DisplayName,
+                TimeoutSeconds: _settings.ApprovalTimeoutSeconds),
             ct);
     }
 
@@ -2774,25 +2833,52 @@ public sealed class AgentController : IAgentController
             : CommandSurfaceDecision.Refused("The window changed after typing, so Enter was not pressed. Re-observe the screen.");
     }
 
-    private async Task<CommandSurfaceDecision> CheckClickCommandSurfaceGuardAsync(string button, int physicalX, int physicalY, CancellationToken ct)
+    /// <summary>
+    /// <paramref name="knownLabel"/> is the clicked control's name when the caller already has it. Otherwise the
+    /// name under the pointer is read here, both to recognize a terminal pane inside an editor and so that the card
+    /// can name the button instead of showing screen coordinates.
+    /// </summary>
+    private async Task<CommandSurfaceDecision> CheckClickCommandSurfaceGuardAsync(
+        string button,
+        int physicalX,
+        int physicalY,
+        string? knownLabel,
+        CancellationToken ct)
     {
-        // A right-click pastes in an editor's terminal pane too, and only the element under the pointer reveals one.
-        string? nameUnderPointer = null;
-        if (button.Equals("right", StringComparison.OrdinalIgnoreCase)
-            && !CommandSurfacePolicy.Classify(_windowProbe.GetAtPoint(physicalX, physicalY)).IsCommandSurface)
+        bool rightClick = button.Equals("right", StringComparison.OrdinalIgnoreCase);
+        CommandSurface atPoint = CommandSurfacePolicy.Classify(_windowProbe.GetAtPoint(physicalX, physicalY));
+
+        string? nameUnderPointer = knownLabel;
+        if (nameUnderPointer is null
+            && (atPoint.Kind == CommandSurfaceKind.RunDialog || (rightClick && !atPoint.IsCommandSurface)))
         {
             nameUnderPointer = (await _uiAutomation.HitTestPhysicalPointAsync(physicalX, physicalY, ct)).Name;
         }
 
         return await CheckCommandSurfaceGuardAsync(
             () => _windowProbe.GetAtPoint(physicalX, physicalY),
-            nameUnderPointer,
+            // Only a right-click pastes, so only then does a terminal pane inside an editor matter.
+            rightClick ? nameUnderPointer : null,
             surface => CommandSurfacePolicy.ClickNeedsApproval(surface, button),
-            "Confirm click",
-            $"{(button.Length > 0 ? button : "left")}-click at ({physicalX}, {physicalY})",
             surface => surface.Kind == CommandSurfaceKind.RunDialog
-                ? "Clicking OK in the Run dialog runs whatever is in its box. Check the box first."
-                : $"Right-click pastes the clipboard into {surface.DisplayName}, and a pasted line break runs it. Check the clipboard first.",
+                ? new GuardCard(
+                    Title: "Click in the Run box?",
+                    ContentLabel: "ACTION",
+                    Content: string.IsNullOrWhiteSpace(nameUnderPointer) ? "Click in the Run box" : $"Click \"{nameUnderPointer}\"",
+                    Reason: "Clicking OK runs whatever is typed in the box. Check it first.",
+                    UndoNote: "Can't be undone once it runs",
+                    WaitingStatus: "Needs your OK to click in the Run box.",
+                    TargetName: surface.DisplayName,
+                    TimeoutSeconds: _settings.ApprovalTimeoutSeconds)
+                : new GuardCard(
+                    Title: $"Right-click in {surface.DisplayName}?",
+                    ContentLabel: "ACTION",
+                    Content: "Right-click",
+                    Reason: "In a terminal, a right-click pastes whatever was last copied, and pasted text can run as a command.",
+                    UndoNote: "Can't be undone once it runs",
+                    WaitingStatus: $"Needs your OK to right-click in {surface.DisplayName}.",
+                    TargetName: surface.DisplayName,
+                    TimeoutSeconds: _settings.ApprovalTimeoutSeconds),
             ct);
     }
 
@@ -3273,8 +3359,30 @@ public sealed class AgentController : IAgentController
             _ => OverlayAccent.Annotation
         };
 
-    private void EmitState(AgentRunState state, bool dryRun) =>
+    private void EmitState(AgentRunState state, bool dryRun)
+    {
+        _lastEmittedState = (state, dryRun);
         StateChanged?.Invoke(state, _sessionUsage, dryRun);
+    }
+
+    /// <summary>
+    /// Shows an approval card. Every card goes through here, so that the status reads "Needs your OK" for as long as
+    /// Navigator is waiting on the user, and returns to what it showed before once they answer. Without this, the
+    /// status would keep saying "Typing" or "Working..." and the wait would look like lag.
+    /// </summary>
+    private async Task<ApprovalDecision> AskUserAsync(ApprovalRequest request, CancellationToken ct)
+    {
+        var (resumeState, resumeDryRun) = _lastEmittedState;
+        EmitState(AgentRunState.NeedsApproval, resumeDryRun);
+        try
+        {
+            return await _approvalService!.RequestApprovalAsync(request, ct);
+        }
+        finally
+        {
+            EmitState(resumeState, resumeDryRun);
+        }
+    }
 
     private static int GetRequiredInt(JsonObject obj, string key) =>
         GetOptionalInt(obj, key)

@@ -12,7 +12,10 @@ public enum AgentRunState
     Annotating,
     RunningCommand,
     Waiting,
-    Stopped
+    Stopped,
+
+    /// <summary>An approval card is on screen and nothing happens until the user answers it.</summary>
+    NeedsApproval
 }
 
 public enum OverlayAccent

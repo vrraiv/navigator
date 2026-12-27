@@ -27,7 +27,11 @@ public sealed record WindowProbeInfo(
         new(rootHwnd, string.Empty, string.Empty, string.Empty, false, false, ProbeFailed: true);
 }
 
-public sealed record CommandSurface(CommandSurfaceKind Kind, string DisplayName)
+/// <summary>
+/// <paramref name="DisplayName"/> is how the user would name the place ("Windows Terminal", "the Run box"), with no
+/// program file names. <paramref name="Risk"/> is one sentence on why input there needs their OK.
+/// </summary>
+public sealed record CommandSurface(CommandSurfaceKind Kind, string DisplayName, string Risk = "")
 {
     public static readonly CommandSurface None = new(CommandSurfaceKind.None, string.Empty);
     public bool IsCommandSurface => Kind != CommandSurfaceKind.None;
@@ -105,7 +109,10 @@ public static class CommandSurfacePolicy
     {
         if (window.ProbeFailed)
         {
-            return new CommandSurface(CommandSurfaceKind.Unidentified, "a window Navigator could not identify");
+            return new CommandSurface(
+                CommandSurfaceKind.Unidentified,
+                "this window",
+                "Navigator couldn't tell which app this window belongs to, so it's asking first.");
         }
 
         string process = NormalizeProcessName(window.ProcessName);
@@ -113,29 +120,43 @@ public static class CommandSurfacePolicy
         if (window.HasRunDialogControl
             || (process == "explorer" && window.WindowClass == DialogWindowClass && window.Title.Trim().Equals("Run", StringComparison.OrdinalIgnoreCase)))
         {
-            return new CommandSurface(CommandSurfaceKind.RunDialog, "the Run dialog");
+            return new CommandSurface(CommandSurfaceKind.RunDialog, "the Run box", "Whatever is typed into the Run box runs as a command.");
         }
 
         if (TerminalProcesses.Contains(process) || TerminalWindowClasses.Contains(window.WindowClass))
         {
-            string name = process.Length > 0 ? process : window.WindowClass;
-            return new CommandSurface(CommandSurfaceKind.Terminal, $"a terminal ({name})");
+            return new CommandSurface(CommandSurfaceKind.Terminal, TerminalName(process), TerminalRisk);
         }
 
         if (LooksLikeTerminalPane(process, focusedElementName))
         {
-            string host = process.Length > 0 ? process : "this app";
-            return new CommandSurface(CommandSurfaceKind.Terminal, $"what looks like a terminal pane in {host}");
+            string host = UserFacingFormatter.FormatAppName(process);
+            return new CommandSurface(
+                CommandSurfaceKind.Terminal,
+                TerminalPaneHosts.Contains(process) ? $"the terminal in {host}" : $"what looks like a terminal in {host}",
+                TerminalRisk);
         }
 
         if (window.IsElevated)
         {
-            string name = process.Length > 0 ? process : "unknown app";
-            return new CommandSurface(CommandSurfaceKind.ElevatedWindow, $"a window running as administrator ({name})");
+            string app = UserFacingFormatter.FormatAppName(process);
+            return new CommandSurface(
+                CommandSurfaceKind.ElevatedWindow,
+                app,
+                $"{char.ToUpperInvariant(app[0])}{app[1..]} is running as administrator, so input there can change system settings.");
         }
 
         return CommandSurface.None;
     }
+
+    private const string TerminalRisk = "Text typed into a terminal can run as a command.";
+
+    private static string TerminalName(string normalizedProcess) => normalizedProcess switch
+    {
+        "" or "conhost" or "openconsole" => "a terminal window",
+        "wsl" or "wslhost" or "bash" or "sh" or "zsh" or "fish" or "nu" or "ubuntu" or "debian" => "a Linux terminal",
+        _ => UserFacingFormatter.FormatAppName(normalizedProcess)
+    };
 
     public static bool MayHostTerminalPane(string? processName) => TerminalPaneHosts.Contains(NormalizeProcessName(processName));
 

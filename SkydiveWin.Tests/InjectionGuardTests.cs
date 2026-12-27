@@ -274,6 +274,8 @@ public sealed class InjectionGuardTests
             approve: false);
 
         ApprovalRequest request = Assert.Single(approvals);
+        Assert.Equal("Type this into Windows Terminal?", request.Title);
+        Assert.Equal("TEXT TO TYPE", request.ContentLabel);
         Assert.Equal(text, request.RawCommand);
         Assert.Contains("terminal", request.Reason);
         Assert.Contains("press Enter", request.Reason);
@@ -384,7 +386,7 @@ public sealed class InjectionGuardTests
             uiaProcess: "notepad");
 
         ApprovalRequest request = Assert.Single(approvals);
-        Assert.Equal("Confirm key press", request.Title);
+        Assert.Equal("Press Enter in Windows Terminal?", request.Title);
         Assert.Contains("did not press Enter", ToolResultJson(payloads));
         Assert.Equal("hello".Length, input.SuppressedKeyDownCount); // the text, and no Enter
     }
@@ -400,7 +402,7 @@ public sealed class InjectionGuardTests
             focusedName: "Terminal 1, pwsh");
 
         ApprovalRequest request = Assert.Single(approvals);
-        Assert.Contains("terminal pane", request.Reason);
+        Assert.Equal("Press Enter in the terminal in VS Code?", request.Title);
         Assert.Contains("declined", ToolResultJson(payloads));
         Assert.Equal(0, input.SuppressedKeyDownCount);
     }
@@ -414,8 +416,8 @@ public sealed class InjectionGuardTests
             approve: false);
 
         ApprovalRequest request = Assert.Single(approvals);
-        Assert.Equal("Confirm key press", request.Title);
-        Assert.Contains("Run dialog", request.Reason);
+        Assert.Equal("Press Enter in the Run box?", request.Title);
+        Assert.Equal("KEY TO PRESS", request.ContentLabel);
         Assert.Contains("declined", ToolResultJson(payloads));
         Assert.Equal(0, input.SuppressedEventCount);
     }
@@ -429,8 +431,8 @@ public sealed class InjectionGuardTests
             approve: false);
 
         ApprovalRequest request = Assert.Single(approvals);
-        Assert.Equal("Confirm click", request.Title);
-        Assert.Contains("clipboard", request.Reason);
+        Assert.Equal("Right-click in Windows Terminal?", request.Title);
+        Assert.Contains("pastes", request.Reason);
         Assert.Contains("declined", ToolResultJson(payloads));
         Assert.Equal(0, input.SuppressedEventCount);
     }
@@ -446,10 +448,129 @@ public sealed class InjectionGuardTests
             nameUnderPointer: "Terminal 1, pwsh");
 
         ApprovalRequest request = Assert.Single(approvals);
-        Assert.Equal("Confirm click", request.Title);
-        Assert.Contains("terminal pane", request.Reason);
+        Assert.Equal("Right-click in the terminal in VS Code?", request.Title);
         Assert.Contains("declined", ToolResultJson(payloads));
         Assert.Equal(0, input.SuppressedEventCount);
+    }
+
+    [Fact]
+    public async Task ApprovalCard_KeepsTheUserToldWhatIsHappening()
+    {
+        var activities = new List<string>();
+        var states = new List<AgentRunState>();
+        await RunToolAsync(
+            ToolUse("t_type", "type_text", """{ "text": "whoami" }"""),
+            new FakeWindowProbe(Terminal),
+            approve: true,
+            activities: activities,
+            states: states);
+
+        // While the card is up the status says so, and it goes back to what Navigator was doing once answered.
+        int needsYou = states.IndexOf(AgentRunState.NeedsApproval);
+        Assert.True(needsYou > 0, "The status never said that Navigator was waiting for the user.");
+        Assert.Equal(AgentRunState.Typing, states[needsYou - 1]);
+        Assert.Equal(AgentRunState.Typing, states[needsYou + 1]);
+
+        int waiting = activities.IndexOf("Needs your OK to type into Windows Terminal.");
+        Assert.True(waiting >= 0, "No status line said what Navigator was waiting for.");
+        Assert.Equal("Thanks \u2014 continuing.", activities[waiting + 1]);
+    }
+
+    [Theory]
+    [InlineData("Test deny", "Okay \u2014 skipped that step.", "declined")]
+    [InlineData("Timed out (default deny)", "No answer, so that step was skipped.", "did not answer in time")]
+    public async Task ApprovalCard_SaysWhetherTheUserDeclinedOrDidNotAnswer(string source, string expectedStatus, string expectedNote)
+    {
+        var activities = new List<string>();
+        var (payloads, _, _) = await RunToolAsync(
+            ToolUse("t_type", "type_text", """{ "text": "whoami" }"""),
+            new FakeWindowProbe(Terminal),
+            approve: false,
+            activities: activities,
+            denySource: source);
+
+        Assert.Contains(expectedStatus, activities);
+        Assert.Contains(expectedNote, ToolResultJson(payloads));
+    }
+
+    [Fact]
+    public async Task ApprovalCard_WithNoWayToAsk_TellsTheUserTheStepWasSkipped()
+    {
+        var activities = new List<string>();
+        await RunToolAsync(
+            ToolUse("t_type", "type_text", """{ "text": "whoami" }"""),
+            new FakeWindowProbe(Terminal),
+            approve: null,
+            activities: activities);
+
+        Assert.Contains("Couldn't ask for your OK, so that step was skipped.", activities);
+    }
+
+    [Theory]
+    [InlineData("msedge.exe", "Edge")]
+    [InlineData("WindowsTerminal", "Windows Terminal")]
+    [InlineData("Code", "VS Code")]
+    [InlineData("someapp", "Someapp")]
+    [InlineData("", "this app")]
+    [InlineData(null, "this app")]
+    public void AppNames_AreTheOnesPeopleUse(string? process, string expected)
+    {
+        Assert.Equal(expected, UserFacingFormatter.FormatAppName(process));
+    }
+
+    [Theory]
+    [InlineData("WindowsTerminal", "CASCADIA_HOSTING_WINDOW_CLASS", false, false, null, "Windows Terminal")]
+    [InlineData("cmd", "ConsoleWindowClass", false, false, null, "Command Prompt")]
+    [InlineData("python", "ConsoleWindowClass", false, false, null, "Python")]
+    [InlineData("", "ConsoleWindowClass", false, false, null, "a terminal window")]
+    [InlineData("explorer", "#32770", false, true, null, "the Run box")]
+    [InlineData("regedit", "RegEdit_RegEdit", true, false, null, "Registry Editor")]
+    [InlineData("Code", "Chrome_WidgetWin_1", false, false, "Terminal 1, pwsh", "the terminal in VS Code")]
+    [InlineData("chrome", "Chrome_WidgetWin_1", false, false, "Terminal input", "what looks like a terminal in Chrome")]
+    public void CommandSurfaces_AreNamedInTheUsersTerms(
+        string process, string windowClass, bool elevated, bool hasRunControl, string? focusedName, string expectedName)
+    {
+        var window = new WindowProbeInfo(new IntPtr(7), process, windowClass, "Title", elevated, hasRunControl);
+        CommandSurface surface = CommandSurfacePolicy.Classify(window, focusedName);
+
+        Assert.Equal(expectedName, surface.DisplayName);
+        Assert.False(string.IsNullOrWhiteSpace(surface.Risk));
+        AssertPlainLanguage(surface.DisplayName);
+        AssertPlainLanguage(surface.Risk);
+    }
+
+    /// <summary>
+    /// Text the user sees must not carry screen coordinates, program file names, window class names or tool names.
+    /// </summary>
+    private static void AssertPlainLanguage(string? text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return;
+        }
+
+        Assert.DoesNotMatch(@"\(\s*\d+\s*,\s*\d+\s*\)", text);
+        foreach (string jargon in new[]
+                 {
+                     "windowsterminal", "msedge", ".exe", "Chrome_WidgetWin", "CASCADIA", "ConsoleWindowClass", "#32770", "hwnd",
+                     "type_text", "type_into_element", "press_key", "click_point", "click_element", "query_powershell",
+                     "UIA", "SendInput", "command surface", "input guard"
+                 })
+        {
+            Assert.DoesNotContain(jargon, text, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    private static void AssertPlainLanguage(ApprovalRequest request)
+    {
+        AssertPlainLanguage(request.Title);
+        AssertPlainLanguage(request.Reason);
+        AssertPlainLanguage(request.ContentLabel);
+        AssertPlainLanguage(request.UndoNote);
+        foreach (string target in request.TargetPaths)
+        {
+            AssertPlainLanguage(target);
+        }
     }
 
     /// <summary>Runs one tool call, then lets the model finish. approve: null means no approval service at all.</summary>
@@ -460,8 +581,13 @@ public sealed class InjectionGuardTests
         List<UiElementInfo>? elements = null,
         string uiaProcess = "WindowsTerminal",
         string focusedName = "Command line",
-        string nameUnderPointer = "")
+        string nameUnderPointer = "",
+        List<string>? activities = null,
+        List<AgentRunState>? states = null,
+        string denySource = "Test deny")
     {
+        activities ??= [];
+        states ??= [];
         InputService input = InputService.CreateSuppressed();
         var payloads = new List<JsonObject>();
         var handler = new StubHttpHandler(body =>
@@ -476,7 +602,7 @@ public sealed class InjectionGuardTests
             : new StubApproval(request =>
             {
                 approvals.Add(request);
-                return new ApprovalDecision(approve.Value, approve.Value ? "Test approve" : "Test deny");
+                return new ApprovalDecision(approve.Value, approve.Value ? "Test approve" : denySource);
             });
 
         var client = new ClaudeAgentClient(handler);
@@ -492,8 +618,15 @@ public sealed class InjectionGuardTests
             apiKeyProvider: () => "sk-ant-test",
             windowProbe: probe);
 
+        controller.ActivityMessage += activities.Add;
+        controller.StateChanged += (state, _, _) => states.Add(state);
+
         await controller.RunAsync("Check which user I am", dryRun: false, IntPtr.Zero, CancellationToken.None);
         client.Dispose();
+
+        // Every scenario doubles as a wording check: cards and status lines stay in the user's terms.
+        approvals.ForEach(AssertPlainLanguage);
+        activities.ForEach(AssertPlainLanguage);
         return (payloads, approvals, input);
     }
 

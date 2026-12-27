@@ -33,6 +33,51 @@ public static class UserFacingFormatter
         };
     }
 
+    private static readonly Dictionary<string, string> FriendlyAppNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["chrome"] = "Chrome", ["msedge"] = "Edge", ["firefox"] = "Firefox", ["brave"] = "Brave", ["opera"] = "Opera",
+        ["vivaldi"] = "Vivaldi", ["arc"] = "Arc", ["waterfox"] = "Waterfox",
+        ["code"] = "VS Code", ["code - insiders"] = "VS Code Insiders", ["cursor"] = "Cursor", ["windsurf"] = "Windsurf",
+        ["devenv"] = "Visual Studio", ["rider64"] = "Rider", ["idea64"] = "IntelliJ IDEA", ["pycharm64"] = "PyCharm",
+        ["webstorm64"] = "WebStorm", ["clion64"] = "CLion", ["goland64"] = "GoLand", ["rstudio"] = "RStudio", ["zed"] = "Zed",
+        ["explorer"] = "File Explorer", ["notepad"] = "Notepad", ["regedit"] = "Registry Editor", ["taskmgr"] = "Task Manager",
+        ["mmc"] = "a Windows management console", ["excel"] = "Excel", ["winword"] = "Word", ["powerpnt"] = "PowerPoint",
+        ["outlook"] = "Outlook", ["olk"] = "Outlook", ["hxmail"] = "Mail", ["thunderbird"] = "Thunderbird",
+        ["slack"] = "Slack", ["teams"] = "Teams", ["ms-teams"] = "Teams", ["discord"] = "Discord", ["whatsapp"] = "WhatsApp",
+        ["telegram"] = "Telegram", ["signal"] = "Signal", ["zoom"] = "Zoom", ["webex"] = "Webex",
+        ["windowsterminal"] = "Windows Terminal", ["wt"] = "Windows Terminal", ["cmd"] = "Command Prompt",
+        ["powershell"] = "PowerShell", ["pwsh"] = "PowerShell", ["powershell_ise"] = "PowerShell ISE",
+        ["putty"] = "PuTTY", ["mintty"] = "Git Bash", ["git-bash"] = "Git Bash", ["alacritty"] = "Alacritty",
+        ["wezterm"] = "WezTerm", ["wezterm-gui"] = "WezTerm", ["conemu"] = "ConEmu", ["conemu64"] = "ConEmu"
+    };
+
+    /// <summary>
+    /// Turns a program's file name into the name people call it by: "msedge" becomes "Edge". An unknown program
+    /// keeps its own name with a capital letter, and a missing one becomes "this app". The window title is not used,
+    /// because the app or a web page controls it.
+    /// </summary>
+    public static string FormatAppName(string? processName)
+    {
+        string name = (processName ?? string.Empty).Trim();
+        if (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+        {
+            name = name[..^4];
+        }
+
+        if (name.Length == 0)
+        {
+            return "this app";
+        }
+
+        return FriendlyAppNames.TryGetValue(name, out string? friendly)
+            ? friendly
+            : char.ToUpperInvariant(name[0]) + name[1..];
+    }
+
+    /// <summary>True when an approval card closed because its countdown ran out, not because the user chose.</summary>
+    public static bool IsApprovalTimeout(string? decisionSource) =>
+        decisionSource?.StartsWith("Timed out", StringComparison.OrdinalIgnoreCase) == true;
+
     public static string FormatError(Exception ex)
     {
         if (ex is DisplaySurfaceUnavailableException)
