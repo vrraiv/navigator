@@ -45,6 +45,36 @@ public sealed class EscalationAndVoiceTests
         Assert.Equal([RuntimeLibrary.Cpu, RuntimeLibrary.CpuNoAvx], cpuOrder);
     }
 
+    [Theory]
+    [InlineData("AMD Radeon(TM) Graphics|NVIDIA GeForce RTX 3060 Laptop GPU", "NVIDIA GeForce RTX 3060 Laptop GPU", 1)] // hybrid laptop
+    [InlineData("NVIDIA GeForce RTX 3080", "NVIDIA GeForce RTX 3080", 0)]                                             // discrete only
+    [InlineData("AMD Radeon(TM) Graphics", "AMD Radeon Graphics", 0)]                                                 // integrated only
+    [InlineData("AMD Radeon(TM) Graphics|AMD Radeon RX 6800M", "AMD Radeon RX 6800M", 1)]                             // same vendor
+    [InlineData("NVIDIA GeForce RTX 3080|NVIDIA GeForce RTX 3080 Ti", "NVIDIA GeForce RTX 3080 Ti", 1)]               // exact beats partial
+    [InlineData("Intel(R) UHD Graphics|NVIDIA GeForce RTX 3060", "NVIDIA GeForce RTX 3060 Laptop GPU", 1)]            // partial name
+    [InlineData("Intel(R) UHD Graphics|NVIDIA RTX A2000", "NVIDIA GPU", 1)]                                           // only NVIDIA device
+    [InlineData("Intel(R) UHD Graphics|AMD Radeon RX 6800M", "NVIDIA GeForce RTX 3060", 0)]                           // no match
+    [InlineData("AMD Radeon(TM) Graphics|NVIDIA GeForce RTX 3060", null, 0)]                                          // nothing detected
+    [InlineData("", "NVIDIA GeForce RTX 3080", 0)]                                                                    // backend not queryable
+    public void VulkanDeviceSelector_PicksTheDetectedGpu(string devices, string? gpuName, int expected)
+    {
+        string[] names = devices.Split('|', StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal(expected, VulkanDeviceSelector.SelectIndex(names, gpuName));
+    }
+
+    [Fact]
+    public void VulkanDeviceSelector_KeepsDeviceZeroWhenCudaIsPreferred()
+    {
+        var order = VoiceService.BuildRuntimeLibraryOrder(hasCuda13: true, hasCuda12: false, hasVulkan: true, gpuVramMb: 6144);
+        Assert.Equal((0, null), VulkanDeviceSelector.Resolve(order, "NVIDIA GeForce RTX 3060 Laptop GPU"));
+    }
+
+    [Fact]
+    public void VulkanDeviceSelector_ReturnsNoDevicesWhenTheBackendIsMissing()
+    {
+        Assert.Empty(VulkanDeviceSelector.ListDevices(@"C:\does-not-exist\ggml-vulkan-whisper.dll"));
+    }
+
     [Fact]
     public void ModelEscalationTracker_TriggersOnceAtThresholdAndResetsOnProgress()
     {
