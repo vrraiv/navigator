@@ -79,6 +79,25 @@ public static class CommandSurfacePolicy
     };
 
     /// <summary>
+    /// Builds probe info from raw facts. When Windows will not report the process name or its elevation, the window
+    /// is marked unidentified, unless its class or Run dialog control already makes it a command surface.
+    /// </summary>
+    public static WindowProbeInfo FromFacts(
+        IntPtr rootHwnd,
+        string? processName,
+        string windowClass,
+        string title,
+        bool? isElevated,
+        bool hasRunDialogControl)
+    {
+        var info = new WindowProbeInfo(rootHwnd, processName ?? string.Empty, windowClass, title, isElevated == true, hasRunDialogControl);
+        bool factsMissing = isElevated is null || string.IsNullOrWhiteSpace(processName);
+        return factsMissing && !Classify(info).IsCommandSurface
+            ? WindowProbeInfo.Unidentified(rootHwnd)
+            : info;
+    }
+
+    /// <summary>
     /// Classifies a window from what Windows reports about it. <paramref name="focusedElementName"/> comes from the
     /// app, so it can only add a prompt (for example a terminal pane inside an editor), never remove one.
     /// </summary>
@@ -103,11 +122,10 @@ public static class CommandSurfacePolicy
             return new CommandSurface(CommandSurfaceKind.Terminal, $"a terminal ({name})");
         }
 
-        if (!string.IsNullOrWhiteSpace(focusedElementName)
-            && focusedElementName.TrimStart().StartsWith("terminal", StringComparison.OrdinalIgnoreCase))
+        if (LooksLikeTerminalPane(process, focusedElementName))
         {
             string host = process.Length > 0 ? process : "this app";
-            return new CommandSurface(CommandSurfaceKind.Terminal, $"a terminal pane in {host}");
+            return new CommandSurface(CommandSurfaceKind.Terminal, $"what looks like a terminal pane in {host}");
         }
 
         if (window.IsElevated)
@@ -120,6 +138,29 @@ public static class CommandSurfacePolicy
     }
 
     public static bool MayHostTerminalPane(string? processName) => TerminalPaneHosts.Contains(NormalizeProcessName(processName));
+
+    /// <summary>
+    /// A name-based guess, used only to add a prompt. In any app, a name that starts with "terminal" is taken as one,
+    /// which also covers web shells in a browser. Inside editors the match is wider, because their panes are named
+    /// in several ways ("Terminal 1, pwsh", "Developer PowerShell", "Debug Console").
+    /// </summary>
+    private static bool LooksLikeTerminalPane(string normalizedProcess, string? elementName)
+    {
+        if (string.IsNullOrWhiteSpace(elementName))
+        {
+            return false;
+        }
+
+        if (elementName.TrimStart().StartsWith("terminal", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return TerminalPaneHosts.Contains(normalizedProcess)
+            && (elementName.Contains("terminal", StringComparison.OrdinalIgnoreCase)
+                || elementName.Contains("powershell", StringComparison.OrdinalIgnoreCase)
+                || elementName.Contains("console", StringComparison.OrdinalIgnoreCase));
+    }
 
     /// <summary>True when a key press on a command surface must be approved first.</summary>
     public static bool KeyNeedsApproval(string? keyCombo) => !FreeKeyChords.Contains(NormalizeChord(keyCombo));

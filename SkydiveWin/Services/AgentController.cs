@@ -1293,19 +1293,8 @@ public sealed class AgentController : IAgentController
                             isError: true, isDone: false, mutated: true, requestFreshScreenshot: true);
                     }
 
-                    // Ask before the focusing click when the target is a terminal, the Run dialog or an administrator window.
-                    var typeSurface = await CheckTypingCommandSurfaceGuardAsync(
-                        () => _windowProbe.GetAtPoint(postPreview.PhysicalClickX, postPreview.PhysicalClickY),
-                        resolved.ElementLabel,
-                        text,
-                        commit,
-                        ct);
-                    if (!typeSurface.Allowed)
-                    {
-                        return TextOutcome($"{typeSurface.Note} Zero characters were typed.", isError: true, isDone: false, mutated: false);
-                    }
-
                     // 1. Physical click to focus target element (temporarily hiding overlapping widgets with anchors preserved)
+                    CommandSurfaceDecision typeSurface;
                     await using (await EvadeNavigatorWindowsAsync(postPreview.PhysicalClickX, postPreview.PhysicalClickY))
                     {
                         if (HitsSelfProcessWindow(postPreview.PhysicalClickX, postPreview.PhysicalClickY))
@@ -1313,6 +1302,19 @@ public sealed class AgentController : IAgentController
                             return TextOutcome(
                                 $"Focus click aborted: target ({postPreview.PhysicalClickX}, {postPreview.PhysicalClickY}) is covered by Navigator's own control window. Zero characters were typed.",
                                 isError: true, isDone: false, mutated: false);
+                        }
+
+                        // Ask before the focusing click when the target is a terminal, the Run dialog or an administrator
+                        // window. This runs after Navigator's own windows have moved aside, so the point shows the real target.
+                        typeSurface = await CheckTypingCommandSurfaceGuardAsync(
+                            () => _windowProbe.GetAtPoint(postPreview.PhysicalClickX, postPreview.PhysicalClickY),
+                            resolved.ElementLabel,
+                            text,
+                            commit,
+                            ct);
+                        if (!typeSurface.Allowed)
+                        {
+                            return TextOutcome($"{typeSurface.Note} Zero characters were typed.", isError: true, isDone: false, mutated: false);
                         }
 
                         _inputService.ReleaseCommonModifiers();
@@ -2772,10 +2774,19 @@ public sealed class AgentController : IAgentController
             : CommandSurfaceDecision.Refused("The window changed after typing, so Enter was not pressed. Re-observe the screen.");
     }
 
-    private Task<CommandSurfaceDecision> CheckClickCommandSurfaceGuardAsync(string button, int physicalX, int physicalY, CancellationToken ct) =>
-        CheckCommandSurfaceGuardAsync(
+    private async Task<CommandSurfaceDecision> CheckClickCommandSurfaceGuardAsync(string button, int physicalX, int physicalY, CancellationToken ct)
+    {
+        // A right-click pastes in an editor's terminal pane too, and only the element under the pointer reveals one.
+        string? nameUnderPointer = null;
+        if (button.Equals("right", StringComparison.OrdinalIgnoreCase)
+            && !CommandSurfacePolicy.Classify(_windowProbe.GetAtPoint(physicalX, physicalY)).IsCommandSurface)
+        {
+            nameUnderPointer = (await _uiAutomation.HitTestPhysicalPointAsync(physicalX, physicalY, ct)).Name;
+        }
+
+        return await CheckCommandSurfaceGuardAsync(
             () => _windowProbe.GetAtPoint(physicalX, physicalY),
-            focusedElementName: null,
+            nameUnderPointer,
             surface => CommandSurfacePolicy.ClickNeedsApproval(surface, button),
             "Confirm click",
             $"{(button.Length > 0 ? button : "left")}-click at ({physicalX}, {physicalY})",
@@ -2783,6 +2794,7 @@ public sealed class AgentController : IAgentController
                 ? "Clicking OK in the Run dialog runs whatever is in its box. Check the box first."
                 : $"Right-click pastes the clipboard into {surface.DisplayName}, and a pasted line break runs it. Check the clipboard first.",
             ct);
+    }
 
     private async Task<IAsyncDisposable?> EvadeNavigatorWindowsAsync(int physicalX, int physicalY)
     {

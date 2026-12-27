@@ -32,6 +32,11 @@ public sealed class InjectionGuardTests
     [InlineData("Code", "Chrome_WidgetWin_1", "main.py", false, false, "Terminal 1, pwsh", CommandSurfaceKind.Terminal)]
     [InlineData("Code", "Chrome_WidgetWin_1", "main.py", false, false, "main.py", CommandSurfaceKind.None)]
     [InlineData("WindowsTerminal", "CASCADIA_HOSTING_WINDOW_CLASS", "x", false, false, "Notes", CommandSurfaceKind.Terminal)] // a name cannot remove it
+    [InlineData("chrome", "Chrome_WidgetWin_1", "Cloud Shell", false, false, "Terminal input", CommandSurfaceKind.Terminal)]   // web shell
+    [InlineData("chrome", "Chrome_WidgetWin_1", "Checkout", false, false, "Payment terminal", CommandSurfaceKind.None)]
+    [InlineData("chrome", "Chrome_WidgetWin_1", "Docs", false, false, "Developer PowerShell", CommandSurfaceKind.None)]        // wider match is for editors only
+    [InlineData("devenv", "HwndWrapper", "Solution", false, false, "Developer PowerShell", CommandSurfaceKind.Terminal)]
+    [InlineData("Code", "Chrome_WidgetWin_1", "main.py", false, false, "Debug Console", CommandSurfaceKind.Terminal)]
     [InlineData("regedit", "RegEdit_RegEdit", "Registry Editor", true, false, null, CommandSurfaceKind.ElevatedWindow)]
     [InlineData("notepad", "Notepad", "Untitled", false, false, null, CommandSurfaceKind.None)]
     public void CommandSurfacePolicy_ClassifiesFromWhatWindowsReports(
@@ -50,6 +55,20 @@ public sealed class InjectionGuardTests
         Assert.True(surface.IsCommandSurface);
         Assert.True(CommandSurfacePolicy.ClickNeedsApproval(surface, "right"));
         Assert.False(CommandSurfacePolicy.Classify(WindowProbeInfo.None).IsCommandSurface);
+    }
+
+    [Theory]
+    [InlineData("notepad", "Notepad", false, false, CommandSurfaceKind.None)]
+    [InlineData("regedit", "RegEdit_RegEdit", true, false, CommandSurfaceKind.ElevatedWindow)]
+    [InlineData("taskmgr", "TaskManagerWindow", null, false, CommandSurfaceKind.Unidentified)]   // elevation not readable
+    [InlineData(null, "SomeAppWindow", false, false, CommandSurfaceKind.Unidentified)]           // process name not readable
+    [InlineData(null, "ConsoleWindowClass", null, false, CommandSurfaceKind.Terminal)]           // the class still identifies it
+    [InlineData("explorer", "#32770", null, true, CommandSurfaceKind.RunDialog)]
+    public void CommandSurfacePolicy_FailsTowardsAskingWhenFactsAreMissing(
+        string? process, string windowClass, bool? elevated, bool hasRunControl, CommandSurfaceKind expected)
+    {
+        WindowProbeInfo info = CommandSurfacePolicy.FromFacts(new IntPtr(7), process, windowClass, "Title", elevated, hasRunControl);
+        Assert.Equal(expected, CommandSurfacePolicy.Classify(info).Kind);
     }
 
     [Theory]
@@ -416,6 +435,23 @@ public sealed class InjectionGuardTests
         Assert.Equal(0, input.SuppressedEventCount);
     }
 
+    [Fact]
+    public async Task RightClick_OnAnEditorTerminalPane_AsksBecauseOfTheNameUnderThePointer()
+    {
+        var (payloads, approvals, input) = await RunToolAsync(
+            ToolUse("t_rc", "right_click", """{ "x": 400, "y": 300, "label": "Paste" }"""),
+            new FakeWindowProbe(Editor),
+            approve: false,
+            uiaProcess: "Code",
+            nameUnderPointer: "Terminal 1, pwsh");
+
+        ApprovalRequest request = Assert.Single(approvals);
+        Assert.Equal("Confirm click", request.Title);
+        Assert.Contains("terminal pane", request.Reason);
+        Assert.Contains("declined", ToolResultJson(payloads));
+        Assert.Equal(0, input.SuppressedEventCount);
+    }
+
     /// <summary>Runs one tool call, then lets the model finish. approve: null means no approval service at all.</summary>
     private static async Task<(List<JsonObject> Payloads, List<ApprovalRequest> Approvals, InputService Input)> RunToolAsync(
         string toolUseResponse,
@@ -423,7 +459,8 @@ public sealed class InjectionGuardTests
         bool? approve,
         List<UiElementInfo>? elements = null,
         string uiaProcess = "WindowsTerminal",
-        string focusedName = "Command line")
+        string focusedName = "Command line",
+        string nameUnderPointer = "")
     {
         InputService input = InputService.CreateSuppressed();
         var payloads = new List<JsonObject>();
@@ -447,7 +484,7 @@ public sealed class InjectionGuardTests
             // The send guard is off to show that this gate does not depend on it.
             new AppSettings { GateMessagingSend = false, OverlayPreviewDelayMs = 50 },
             new FakeCapture(),
-            new FakeUia(uiaProcess, "Window", elements, focusedName),
+            new FakeUia(uiaProcess, "Window", elements, focusedName, nameUnderPointer),
             input,
             new QuietOverlay(),
             client,
@@ -561,7 +598,12 @@ public sealed class InjectionGuardTests
     }
 
     /// <summary>Reports an editable focused control, so type_text reaches the command-surface gate.</summary>
-    private sealed class FakeUia(string process, string title, List<UiElementInfo>? elements = null, string focusedName = "Command line") : IUiAutomationService
+    private sealed class FakeUia(
+        string process,
+        string title,
+        List<UiElementInfo>? elements = null,
+        string focusedName = "Command line",
+        string nameUnderPointer = "") : IUiAutomationService
     {
         private readonly List<UiElementInfo> _elements = elements ?? [];
 
@@ -582,7 +624,7 @@ public sealed class InjectionGuardTests
             Task.FromResult<FocusedUiSummary?>(new FocusedUiSummary { ControlType = "Edit", Name = focusedName, IsEditable = true });
         public Task<string?> TryReadElementValueAsync(int snapshotId, int elementId, CancellationToken ct) => Task.FromResult<string?>(null);
         public Task<PointHitTestSummary> HitTestPhysicalPointAsync(int physicalX, int physicalY, CancellationToken ct) =>
-            Task.FromResult(new PointHitTestSummary(false, null, string.Empty, string.Empty, Rect.Empty, false));
+            Task.FromResult(new PointHitTestSummary(false, null, string.Empty, nameUnderPointer, Rect.Empty, false));
         public IntPtr ResolveTargetWindow(IntPtr preferredFallbackWindow) => preferredFallbackWindow;
     }
 }

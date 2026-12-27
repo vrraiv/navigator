@@ -44,7 +44,7 @@ public sealed class Win32WindowProbe : IWindowProbe
                 return WindowProbeInfo.Unidentified(root);
             }
 
-            string processName = string.Empty;
+            string? processName = null;
             try
             {
                 using var process = Process.GetProcessById((int)pid);
@@ -52,17 +52,18 @@ public sealed class Win32WindowProbe : IWindowProbe
             }
             catch
             {
-                // The process exited or cannot be opened. The window class still identifies consoles.
+                // The process exited or cannot be opened. FromFacts treats a missing name as unidentified.
             }
 
             string windowClass = NativeMethods.GetWindowClassName(root);
-            return new WindowProbeInfo(
+            return CommandSurfacePolicy.FromFacts(
                 root,
                 processName,
                 windowClass,
                 NativeMethods.GetWindowTitle(root),
-                IsElevated: NativeMethods.IsProcessElevated(pid) == true,
-                HasRunDialogControl: windowClass == "#32770"
+                // null when Windows will not open the process or its token
+                isElevated: NativeMethods.IsProcessElevated(pid),
+                hasRunDialogControl: windowClass == "#32770"
                     && NativeMethods.GetDlgItem(root, CommandSurfacePolicy.RunDialogComboBoxId) != IntPtr.Zero);
         }
         catch
