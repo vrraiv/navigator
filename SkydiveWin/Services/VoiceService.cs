@@ -519,7 +519,14 @@ public sealed class VoiceService : IDisposable
             ConfigureWhisperRuntimeOrder(_hardware);
 
             Log($"Loading Whisper model ({_modelFileName})...");
-            _whisperFactory = CreateOptimizedFactory(_modelPath, _hardware);
+            var (gpuDevice, gpuDeviceName) = _hardware.UseGpu
+                ? VulkanDeviceSelector.Resolve(RuntimeOptions.RuntimeLibraryOrder, _hardware.GpuName)
+                : (0, null);
+            if (gpuDeviceName is not null)
+            {
+                Log($"Vulkan GPU for voice: {gpuDeviceName} (device {gpuDevice}).");
+            }
+            _whisperFactory = CreateOptimizedFactory(_modelPath, _hardware, gpuDevice);
             string backend = RuntimeOptions.LoadedLibrary?.ToString() ?? "Unknown";
             string accel = _hardware.UseGpu
                 ? (_hardware.UseFlashAttention ? "GPU + FlashAttention" : "GPU")
@@ -583,12 +590,12 @@ public sealed class VoiceService : IDisposable
         return logicalCores >= 8 ? ModelSmallEn : ModelBaseEn;
     }
 
-    private static WhisperFactory CreateOptimizedFactory(string modelPath, VoiceHardwareProfile hw)
+    private static WhisperFactory CreateOptimizedFactory(string modelPath, VoiceHardwareProfile hw, int gpuDevice)
     {
         var options = new WhisperFactoryOptions
         {
             UseGpu = hw.UseGpu,
-            GpuDevice = 0,
+            GpuDevice = gpuDevice,
             UseFlashAttention = hw.UseFlashAttention
         };
 
