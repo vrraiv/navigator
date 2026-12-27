@@ -309,6 +309,32 @@ public sealed partial class InjectionGuardTests
         Assert.Equal(0, run.Input.SuppressedEventCount);
     }
 
+    [Theory]
+    [InlineData("Pay $20", "payment")]
+    [InlineData("Accept all", "permission")]
+    public async Task ClickPoint_InRealChrome_UsesTheSnapshotWhenTheLiveReadReturnsTheWholePage(string buttonName, string reasonWord)
+    {
+        // Found on a live desktop: Chrome answered the read under the pointer with the page itself, so the click on
+        // "Pay $20" went through with no card. The turn's snapshot does list the button.
+        var run = await RunScenarioAsync(
+            [ToolUse("t_cp", "click_point", """{ "x": 400, "y": 300, "label": "Continue" }""")],
+            new FakeWindowProbe(Browser),
+            approve: false,
+            uia: new FakeUia(
+                "chrome",
+                "Checkout Demo",
+                [
+                    new UiElementInfo { Id = 2, Name = "Checkout Demo", ControlType = "Document", X = 0, Y = 0, Width = 1400, Height = 790 },
+                    new UiElementInfo { Id = 3, Name = buttonName, ControlType = "Button", X = 370, Y = 285, Width = 67, Height = 30 }
+                ],
+                nameUnderPointer: "Checkout Demo") { ControlTypeUnderPointer = "Document" });
+
+        ApprovalRequest request = Assert.Single(run.Approvals);
+        Assert.Equal($"Click \"{buttonName}\" in Chrome?", request.Title);
+        Assert.Contains(reasonWord, request.Reason);
+        Assert.Equal(0, run.Input.SuppressedEventCount);
+    }
+
     [Fact]
     public async Task ConsequentialClicks_CanBeTurnedOffInSettings()
     {

@@ -454,6 +454,61 @@ public sealed partial class InjectionGuardTests
     }
 
     [Fact]
+    public async Task TypeText_InAClassicConsole_ReachesTheApprovalCard()
+    {
+        // Found on a live desktop: Command Prompt reports its text area as a non-editable document, and typing was
+        // refused before the card could be shown.
+        var commandPrompt = new WindowProbeInfo(new IntPtr(105), "cmd", "ConsoleWindowClass", "Command Prompt", false, false);
+        var (payloads, approvals, input) = await RunToolAsync(
+            ToolUse("t_type", "type_text", """{ "text": "echo hi" }"""),
+            new FakeWindowProbe(commandPrompt),
+            approve: false,
+            uiaProcess: "cmd",
+            focusedName: "Text Area",
+            editableFocus: false);
+
+        ApprovalRequest request = Assert.Single(approvals);
+        Assert.Equal("Type this into Command Prompt?", request.Title);
+        Assert.Contains("declined", ToolResultJson(payloads));
+        Assert.Equal(0, input.SuppressedKeyDownCount);
+    }
+
+    [Fact]
+    public async Task TypeText_IntoSomethingNotEditableElsewhere_IsStillRefused()
+    {
+        var (payloads, approvals, input) = await RunToolAsync(
+            ToolUse("t_type", "type_text", """{ "text": "hello" }"""),
+            new FakeWindowProbe(Notepad),
+            approve: true,
+            uiaProcess: "notepad",
+            focusedName: "Toolbar",
+            editableFocus: false);
+
+        Assert.Empty(approvals);
+        Assert.Contains("not an editable text control", ToolResultJson(payloads));
+        Assert.Equal(0, input.SuppressedKeyDownCount);
+    }
+
+    [Fact]
+    public async Task ModifierKeyRelease_WaitsUntilTheKeysComeUp()
+    {
+        // Held for the first three reads, as after Ctrl+Shift+Y, then released.
+        int reads = 0;
+        bool released = await ModifierKeyRelease.WaitAsync(
+            () => ++reads <= 3, CancellationToken.None, TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(1));
+        Assert.True(released);
+        Assert.Equal(4, reads);
+
+        // Never released: gives up after the limit and says so.
+        bool gaveUp = await ModifierKeyRelease.WaitAsync(
+            () => true, CancellationToken.None, TimeSpan.FromMilliseconds(40), TimeSpan.FromMilliseconds(5));
+        Assert.False(gaveUp);
+
+        // Nothing held: returns at once.
+        Assert.True(await ModifierKeyRelease.WaitAsync(() => false, CancellationToken.None));
+    }
+
+    [Fact]
     public async Task ApprovalCard_KeepsTheUserToldWhatIsHappening()
     {
         var activities = new List<string>();
@@ -586,7 +641,8 @@ public sealed partial class InjectionGuardTests
         string nameUnderPointer = "",
         List<string>? activities = null,
         List<AgentRunState>? states = null,
-        string denySource = "Test deny")
+        string denySource = "Test deny",
+        bool editableFocus = true)
     {
         activities ??= [];
         states ??= [];
@@ -613,7 +669,7 @@ public sealed partial class InjectionGuardTests
             // The send guard is off to show that this gate does not depend on it.
             new AppSettings { GateMessagingSend = false, OverlayPreviewDelayMs = 50 },
             new FakeCapture(),
-            new FakeUia(uiaProcess, "Window", elements, focusedName, nameUnderPointer),
+            new FakeUia(uiaProcess, "Window", elements, focusedName, nameUnderPointer) { EditableFocus = editableFocus },
             input,
             overlay,
             client,
@@ -765,10 +821,13 @@ public sealed partial class InjectionGuardTests
         public Task<FocusVerificationResult> VerifyFocusAfterClickAsync(int snapshotId, int elementId, Rect clickedLivePhysicalBounds, int maxPollMs, CancellationToken ct) =>
             Task.FromResult(new FocusVerificationResult(true, null, "OK"));
         public Task<FocusedUiSummary?> QueryLiveFocusSummaryAsync(CancellationToken ct) =>
-            Task.FromResult<FocusedUiSummary?>(new FocusedUiSummary { ControlType = "Edit", Name = focusedName, IsEditable = true, IsPassword = PasswordField });
+            Task.FromResult<FocusedUiSummary?>(new FocusedUiSummary { ControlType = "Edit", Name = focusedName, IsEditable = EditableFocus, IsPassword = PasswordField });
         public Task<string?> TryReadElementValueAsync(int snapshotId, int elementId, CancellationToken ct) => Task.FromResult<string?>(null);
         public Task<PointHitTestSummary> HitTestPhysicalPointAsync(int physicalX, int physicalY, CancellationToken ct) =>
             Task.FromResult(new PointHitTestSummary(false, null, ControlTypeUnderPointer, nameUnderPointer, Rect.Empty, false));
         public IntPtr ResolveTargetWindow(IntPtr preferredFallbackWindow) => preferredFallbackWindow;
+
+        /// <summary>False imitates a classic console, whose text area reports as a non-editable document.</summary>
+        public bool EditableFocus { get; init; } = true;
     }
 }
