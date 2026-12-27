@@ -1657,7 +1657,8 @@ public sealed class AgentController : IAgentController
                     // Auto-evade Navigator's own capture-excluded windows (temporarily hiding overlapping widgets without detaching anchors)
                     await using var widgetEvasionScope = await EvadeNavigatorWindowsAsync(px, py);
 
-                    var pointSurface = await CheckClickCommandSurfaceGuardAsync(button, px, py, knownLabel: null, ct);
+                    var pointSurface = await CheckClickCommandSurfaceGuardAsync(
+                        button, px, py, knownLabel: null, ct, FindSnapshotElementsAt(uiContext, mx, my).Select(e => e.Name).ToList());
                     if (!pointSurface.Allowed)
                     {
                         return TextOutcome(pointSurface.Note, isError: true, isDone: false, mutated: false);
@@ -2847,10 +2848,12 @@ public sealed class AgentController : IAgentController
         int physicalX,
         int physicalY,
         string? knownLabel,
-        CancellationToken ct)
+        CancellationToken ct,
+        IReadOnlyList<string>? snapshotNames = null)
     {
         bool rightClick = button.Equals("right", StringComparison.OrdinalIgnoreCase);
-        CommandSurface atPoint = CommandSurfacePolicy.Classify(_windowProbe.GetAtPoint(physicalX, physicalY));
+        WindowProbeInfo windowAtPoint = _windowProbe.GetAtPoint(physicalX, physicalY);
+        CommandSurface atPoint = CommandSurfacePolicy.Classify(windowAtPoint);
 
         string? nameUnderPointer = knownLabel;
         if (nameUnderPointer is null
@@ -2859,10 +2862,22 @@ public sealed class AgentController : IAgentController
             nameUnderPointer = (await _uiAutomation.HitTestPhysicalPointAsync(physicalX, physicalY, ct)).Name;
         }
 
+        // A terminal pane inside an editor shows only through an element's name. Editors are built on a browser
+        // engine, where the live read may return the whole window, so the snapshot and the focused element are
+        // asked as well. Any one of them is enough to ask first.
+        string? terminalHint = null;
+        if (rightClick && !atPoint.IsCommandSurface)
+        {
+            var names = new List<string?> { nameUnderPointer };
+            names.AddRange(snapshotNames ?? []);
+            names.Add((await _uiAutomation.QueryLiveFocusSummaryAsync(ct))?.Name);
+            terminalHint = names.FirstOrDefault(n => CommandSurfacePolicy.Classify(windowAtPoint, n).IsCommandSurface);
+        }
+
         return await CheckCommandSurfaceGuardAsync(
             () => _windowProbe.GetAtPoint(physicalX, physicalY),
             // Only a right-click pastes, so only then does a terminal pane inside an editor matter.
-            rightClick ? nameUnderPointer : null,
+            terminalHint,
             surface => CommandSurfacePolicy.ClickNeedsApproval(surface, button),
             surface => surface.Kind == CommandSurfaceKind.RunDialog
                 ? new GuardCard(
@@ -3380,13 +3395,33 @@ public sealed class AgentController : IAgentController
         EmitState(AgentRunState.NeedsApproval, resumeDryRun);
         try
         {
-            return await _approvalService!.RequestApprovalAsync(request, ct);
+            ApprovalDecision decision = await _approvalService!.RequestApprovalAsync(request, ct);
+            if (decision.Source == ModifierKeyRelease.StillHeldSource)
+            {
+                // The user did say yes, so tell them why nothing happened. Every card passes through here.
+                const string note = "Ctrl or Shift was still held down, so that step was skipped. Let go, then ask again.";
+                EmitActivity(note);
+                _overlay.ShowToast("Step skipped", note, OverlayAccent.DryRun, durationMs: 6000);
+            }
+
+            return decision;
         }
         finally
         {
             EmitState(resumeState, resumeDryRun);
         }
     }
+
+    /// <summary>
+    /// Every element of the turn's snapshot that contains the given point, in model coordinates, smallest first.
+    /// A browser answers a live read under the pointer with the whole page, so the snapshot is the better source
+    /// for what a click by position would hit.
+    /// </summary>
+    private static List<UiElementInfo> FindSnapshotElementsAt(ForegroundUiContext uiContext, int modelX, int modelY) =>
+        (uiContext.Elements ?? [])
+            .Where(e => modelX >= e.X && modelX <= e.X + e.Width && modelY >= e.Y && modelY <= e.Y + e.Height)
+            .OrderBy(e => (long)e.Width * e.Height)
+            .ToList();
 
     private static int GetRequiredInt(JsonObject obj, string key) =>
         GetOptionalInt(obj, key)

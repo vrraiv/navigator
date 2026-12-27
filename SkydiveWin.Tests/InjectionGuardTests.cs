@@ -490,6 +490,47 @@ public sealed class InjectionGuardTests
     }
 
     [Fact]
+    public async Task ApprovalWithKeysStillHeld_SendsNothingAndTellsTheUserWhy()
+    {
+        // The approval service reports this when Ctrl or Shift never came up after Ctrl+Shift+Y.
+        var activities = new List<string>();
+        var (payloads, approvals, input) = await RunToolAsync(
+            ToolUse("t_type", "type_text", """{ "text": "echo hi", "commit": "enter" }"""),
+            new FakeWindowProbe(Terminal),
+            approve: false,
+            activities: activities,
+            denySource: ModifierKeyRelease.StillHeldSource);
+
+        Assert.Single(approvals);
+        Assert.Equal(0, input.SuppressedEventCount);
+        Assert.Contains(activities, line => line.Contains("still held down") && line.Contains("Let go"));
+        Assert.Contains("Zero characters were typed", ToolResultJson(payloads));
+    }
+
+    [Fact]
+    public async Task RightClick_OnAnEditorTerminalPane_IsRecognizedFromTheSnapshotWhenTheLiveReadReturnsThePage()
+    {
+        // Editors are built on a browser engine, where the read under the pointer can return the whole window.
+        var (payloads, approvals, input) = await RunToolAsync(
+            ToolUse("t_rc", "right_click", """{ "x": 400, "y": 300, "label": "Paste" }"""),
+            new FakeWindowProbe(Editor),
+            approve: false,
+            uiaProcess: "Code",
+            focusedName: "main.py",
+            nameUnderPointer: "main.py - project - Visual Studio Code",
+            elements:
+            [
+                new UiElementInfo { Id = 1, Name = "main.py - project - Visual Studio Code", ControlType = "Document", X = 0, Y = 0, Width = 1400, Height = 790 },
+                new UiElementInfo { Id = 2, Name = "Terminal 1, pwsh", ControlType = "Edit", X = 100, Y = 250, Width = 900, Height = 200 }
+            ]);
+
+        ApprovalRequest request = Assert.Single(approvals);
+        Assert.Equal("Right-click in the terminal in VS Code?", request.Title);
+        Assert.Contains("declined", ToolResultJson(payloads));
+        Assert.Equal(0, input.SuppressedEventCount);
+    }
+
+    [Fact]
     public async Task ModifierKeyRelease_WaitsUntilTheKeysComeUp()
     {
         // Held for the first three reads, as after Ctrl+Shift+Y, then released.

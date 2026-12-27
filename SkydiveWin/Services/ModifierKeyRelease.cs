@@ -9,7 +9,14 @@ namespace SkydiveWin.Services;
 /// </summary>
 public static class ModifierKeyRelease
 {
-    public static readonly TimeSpan DefaultMaxWait = TimeSpan.FromSeconds(2);
+    public static readonly TimeSpan DefaultMaxWait = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// The decision source used when the keys never came up. The approval is then treated as not given, because
+    /// input sent with Ctrl and Shift held can do something else entirely: Enter in the Run box starts the command
+    /// as administrator.
+    /// </summary>
+    public const string StillHeldSource = "Keys still held (default deny)";
     public static readonly TimeSpan DefaultPollInterval = TimeSpan.FromMilliseconds(15);
 
     /// <summary>
