@@ -11,10 +11,14 @@ Navigator is a native Windows 11 desktop assistant built with .NET 8 and WPF, in
 - **Structure-normalized drift guard & self-window evasion:** Aborts clicks safely if the target window shifts or changes underneath the cursor (while filtering out blinking text carets), and automatically hides/evades Navigator's own windows so `SendInput` hits the underlying app cleanly.
 - **Hardened PowerShell & Recycle Bin floor:**
   - `query_powershell`: AST-validated read-only queries with FileSystem-only runtime proxies, credential/token path denylist, and scrubbed child environment variables.
-  - `recycle_files`: Moves unwanted files/shortcuts safely to the Windows Recycle Bin (fixed drives only, protected system/AppData roots, size/count caps).
+  - `recycle_files`: Moves unwanted files/shortcuts safely to the Windows Recycle Bin (fixed drives only, protected system/AppData roots, size/count caps). It asks first for a folder, or once more than 3 items have been passed to it in one request, and the card lists every resolved path.
   - `run_powershell_mutate`: Always requires explicit confirmation via a capture-excluded `ApprovalWindow` (`Ctrl+Shift+Y` / `Ctrl+Shift+N`, no timeout by default for scripts).
 - **Command-surface approval:** Typed text, key presses other than plain navigation, and clicks that run or paste are held for approval when they target a terminal, the Run dialog or a window running as administrator. The approval card shows the full text. The check reads the live window at the moment of input, has no setting to turn it off, and refuses when no approval prompt is available. Terminals are recognized from a list of known programs and window classes, with a best-effort check for terminal panes in editors. The check does not yet cover Start search, the Explorer address bar or a terminal that is not on the list.
 - **Request and content separation:** The user's request is sent as its own last block on every turn, apart from the screenshot, the UI Automation snapshot and tool output. The system prompt treats everything else as content that can never set a new goal, and it tells the model to rely on the position of the request block. As a second layer, text that imitates the request marker is rewritten on a best-effort basis. These measures lower the chance that on-screen text steers the agent, but they cannot rule it out.
+- **Sensitive fields:** Navigator refuses to type into password fields and into fields for card or bank details. It relies on what UI Automation reports for the control, with whole-word labels as a second signal, and it never shows or logs the text. There is no approval option for these fields; the user fills them in.
+- **Local data leaving:** After `query_powershell` or an approved script has returned anything in a conversation, typing or pasting into a browser or a mail or chat app is held for approval, and the card shows the full text. One approval covers the same page for the rest of that request: the same window showing the same title. Later text into that page is not shown, and a different tab or site asks again. This check covers the file-query route only: text read off the screen or copied between apps is not tracked.
+- **Consequential clicks:** A click on a button whose label says that it pays, grants a permission, deletes or submits is held for approval (`GateConsequentialClicks`). The labels are English and come from the app itself, so the check helps on honest sites only. For a click by position, the label comes from the elements Navigator listed at the start of the turn and from a live read under the pointer. In a browser the live read returns the whole page, so a button that appeared after the turn began is not caught there. Pressing `Enter` to submit an ordinary web form is not covered, and neither are labels outside the list, such as Run or Install. Cookie banner buttons such as Accept all are left out on purpose.
+- **Status while waiting:** Whenever an approval card is on screen, the status reads "Needs your OK" and a status line says what Navigator is waiting for. After the answer it says what happened: continuing, skipped, or no answer in time.
 - **Messaging Send Guard:** Detects mail/chat apps (Gmail, Outlook, Slack, Teams, Discord, etc.) and requires confirmation before `Enter`, `Ctrl+Enter`, `Alt+S`, embedded newlines, or clicking `Send`/`Post`/`Reply` buttons (3-minute default countdown).
 - **Tier-0 local fast path:** Common exact media/volume/window shortcuts execute locally in `<50ms` using zero API tokens.
 
@@ -72,7 +76,8 @@ Runtime defaults live in `SkydiveWin/appsettings.json`:
   "RegionSelectHotkey": "Ctrl+Alt+S",
   "ClearAnnotationsHotkey": "Ctrl+Shift+C",
   "WhisperModel": "auto",
-  "GateMessagingSend": true
+  "GateMessagingSend": true,
+  "GateConsequentialClicks": true
 }
 ```
 
@@ -84,7 +89,7 @@ Runtime defaults live in `SkydiveWin/appsettings.json`:
 # 1. Build Release (restores NuGet packages automatically on a fresh checkout)
 dotnet build SkydiveWin.sln -c Release
 
-# 2. Run the headless xUnit test suite (309 tests across Phases 1–7, overlays, escalation, and voice)
+# 2. Run the headless xUnit test suite (389 tests across Phases 1–7, overlays, escalation, and voice)
 dotnet test SkydiveWin.Tests\SkydiveWin.Tests.csproj -c Release
 
 # 3. Publish & install clickable Navigator.exe to %LocalAppData%\Navigator\app\

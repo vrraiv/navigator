@@ -31,6 +31,52 @@ public static class PowerShellSafety
     public const long MaxRecycleItemBytes = 256L * 1024L * 1024L; // 256 MB cap to stay safely within Recycle Bin quota
     public const int MaxRecycleDirectoryEntries = 2000;
 
+    /// <summary>recycle_files asks first for more than this many items, or for any folder.</summary>
+    public const int RecycleApprovalThreshold = 3;
+
+    /// <summary>
+    /// Decides whether recycle_files must ask first, and builds the list shown on the approval card. A folder always
+    /// asks, because one path can hold thousands of files. The count runs across the user's whole request, so that
+    /// several small batches cannot stay under the threshold.
+    /// </summary>
+    public static (bool NeedsApproval, string Listing) DescribeRecycleForApproval(
+        IReadOnlyList<string> paths,
+        int alreadyRecycledThisRequest = 0,
+        Func<string, bool>? isDirectory = null)
+    {
+        isDirectory ??= Directory.Exists;
+        bool anyFolder = false;
+        var lines = new List<string>(paths.Count);
+        foreach (string path in paths)
+        {
+            // Show the resolved path, not the string as the model wrote it, and test that same path for being a folder.
+            string shown = path;
+            try
+            {
+                shown = Path.GetFullPath(path.Trim());
+            }
+            catch
+            {
+                // Keep the raw string; validation rejects it later.
+            }
+
+            bool folder;
+            try
+            {
+                folder = isDirectory(shown);
+            }
+            catch
+            {
+                folder = false;
+            }
+
+            anyFolder |= folder;
+            lines.Add(folder ? $"{shown}  (folder and everything in it)" : shown);
+        }
+
+        return (anyFolder || alreadyRecycledThisRequest + paths.Count > RecycleApprovalThreshold, string.Join("\n", lines));
+    }
+
     public static readonly string[] AllowedQueryCmdlets =
     [
         "Get-ChildItem",

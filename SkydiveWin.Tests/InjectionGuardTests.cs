@@ -14,7 +14,7 @@ namespace SkydiveWin.Tests;
 /// separation of the user's request from screen content. Every controller test uses a suppressed InputService, so
 /// nothing is ever typed or clicked on the machine running the tests, and each asserts that no input was attempted.
 /// </summary>
-public sealed class InjectionGuardTests
+public sealed partial class InjectionGuardTests
 {
     private static readonly WindowProbeInfo Terminal = new(new IntPtr(101), "WindowsTerminal", "CASCADIA_HOSTING_WINDOW_CLASS", "PowerShell", false, false);
     private static readonly WindowProbeInfo RunDialog = new(new IntPtr(102), "explorer", "#32770", "Ausführen", false, true);
@@ -685,6 +685,7 @@ public sealed class InjectionGuardTests
     {
         activities ??= [];
         states ??= [];
+        var overlay = new QuietOverlay();
         InputService input = InputService.CreateSuppressed();
         var payloads = new List<JsonObject>();
         var handler = new StubHttpHandler(body =>
@@ -709,7 +710,7 @@ public sealed class InjectionGuardTests
             new FakeCapture(),
             new FakeUia(uiaProcess, "Window", elements, focusedName, nameUnderPointer) { EditableFocus = editableFocus },
             input,
-            new QuietOverlay(),
+            overlay,
             client,
             approvalService: approval,
             apiKeyProvider: () => "sk-ant-test",
@@ -724,6 +725,7 @@ public sealed class InjectionGuardTests
         // Every scenario doubles as a wording check: cards and status lines stay in the user's terms.
         approvals.ForEach(AssertPlainLanguage);
         activities.ForEach(AssertPlainLanguage);
+        overlay.Shown.ForEach(AssertPlainLanguage);
         return (payloads, approvals, input);
     }
 
@@ -781,23 +783,25 @@ public sealed class InjectionGuardTests
         }
     }
 
+    /// <summary>Shows nothing, and records every label, toast and highlight it was asked to show.</summary>
     private sealed class QuietOverlay : IOverlayPresenter
     {
+        public List<string> Shown { get; } = [];
         public int PersistentAnnotationCount => 0;
         public event Action<int>? PersistentAnnotationCountChanged { add { } remove { } }
         public void UpdateStatus(AgentRunState state, double sessionCostUsd, bool isDryRun = false) { }
         public void UpdateListeningLevel(double level) { }
         public void ClearAnnotations() { }
         public void ClearPersistentAnnotations() { }
-        public void ShowActionHud(string actionText, OverlayAccent accent = OverlayAccent.Annotation) { }
+        public void ShowActionHud(string actionText, OverlayAccent accent = OverlayAccent.Annotation) => Shown.Add(actionText);
         public void HideActionHud() { }
-        public void ShowToast(string title, string message, OverlayAccent accent = OverlayAccent.Annotation, int durationMs = 4500) { }
+        public void ShowToast(string title, string message, OverlayAccent accent = OverlayAccent.Annotation, int durationMs = 4500) => Shown.Add(title);
         public void ShowAnnotation(AnnotationSpec spec) { }
         public void ShowSelectedRegionFrame(int physicalLeft, int physicalTop, int physicalWidth, int physicalHeight) { }
         public void ClearSelectedRegionFrame() { }
         public void ShowCursorTrail(int startPhysicalX, int startPhysicalY, int endPhysicalX, int endPhysicalY, int durationMs = 350) { }
-        public void ShowTargetHighlight(int physicalX, int physicalY, string? label, OverlayAccent accent, int durationMs = 900) { }
-        public void ShowBoundingBox(int physicalX, int physicalY, int physicalWidth, int physicalHeight, string? label, OverlayAccent accent, int durationMs = 1500) { }
+        public void ShowTargetHighlight(int physicalX, int physicalY, string? label, OverlayAccent accent, int durationMs = 900) => Shown.Add(label ?? string.Empty);
+        public void ShowBoundingBox(int physicalX, int physicalY, int physicalWidth, int physicalHeight, string? label, OverlayAccent accent, int durationMs = 1500) => Shown.Add(label ?? string.Empty);
     }
 
     private sealed class FakeCapture : IScreenCaptureService
@@ -837,6 +841,10 @@ public sealed class InjectionGuardTests
     {
         private readonly List<UiElementInfo> _elements = elements ?? [];
 
+        /// <summary>What UI Automation would report for the focused control and for resolved elements.</summary>
+        public bool PasswordField { get; init; }
+        public string ControlTypeUnderPointer { get; init; } = "Button";
+
         public Task<ForegroundUiContext> ExtractForegroundContextAsync(ScreenScaleMap scaleMap, IntPtr preferredFallbackWindow, CancellationToken cancellationToken) =>
             Task.FromResult(new ForegroundUiContext { SnapshotId = 1, ProcessName = process, WindowTitle = title, Elements = _elements });
 
@@ -845,16 +853,16 @@ public sealed class InjectionGuardTests
             UiElementInfo? match = _elements.FirstOrDefault(e => e.Id == elementId);
             return Task.FromResult(match is null
                 ? new ResolvedLiveElement(false, false, 0, 0, Rect.Empty, string.Empty, string.Empty, false, IntPtr.Zero, "Not found")
-                : new ResolvedLiveElement(true, false, match.X + match.Width / 2, match.Y + match.Height / 2, new Rect(match.X, match.Y, match.Width, match.Height), match.Name, match.ControlType, true, IntPtr.Zero, string.Empty));
+                : new ResolvedLiveElement(true, false, match.X + match.Width / 2, match.Y + match.Height / 2, new Rect(match.X, match.Y, match.Width, match.Height), match.Name, match.ControlType, true, IntPtr.Zero, string.Empty, IsPassword: PasswordField));
         }
 
         public Task<FocusVerificationResult> VerifyFocusAfterClickAsync(int snapshotId, int elementId, Rect clickedLivePhysicalBounds, int maxPollMs, CancellationToken ct) =>
             Task.FromResult(new FocusVerificationResult(true, null, "OK"));
         public Task<FocusedUiSummary?> QueryLiveFocusSummaryAsync(CancellationToken ct) =>
-            Task.FromResult<FocusedUiSummary?>(new FocusedUiSummary { ControlType = "Edit", Name = focusedName, IsEditable = EditableFocus });
+            Task.FromResult<FocusedUiSummary?>(new FocusedUiSummary { ControlType = "Edit", Name = focusedName, IsEditable = EditableFocus, IsPassword = PasswordField });
         public Task<string?> TryReadElementValueAsync(int snapshotId, int elementId, CancellationToken ct) => Task.FromResult<string?>(null);
         public Task<PointHitTestSummary> HitTestPhysicalPointAsync(int physicalX, int physicalY, CancellationToken ct) =>
-            Task.FromResult(new PointHitTestSummary(false, null, string.Empty, nameUnderPointer, Rect.Empty, false));
+            Task.FromResult(new PointHitTestSummary(false, null, ControlTypeUnderPointer, nameUnderPointer, Rect.Empty, false));
         public IntPtr ResolveTargetWindow(IntPtr preferredFallbackWindow) => preferredFallbackWindow;
 
         /// <summary>False imitates a classic console, whose text area reports as a non-editable document.</summary>
