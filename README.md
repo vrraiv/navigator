@@ -17,12 +17,12 @@ Navigator is a native Windows 11 desktop assistant built with .NET 8 and WPF, in
 - **Tier-0 local fast path:** Common exact media/volume/window shortcuts execute locally in `<50ms` using zero API tokens.
 
 ### 2. Local Push-to-Talk Voice & "Point & Ask"
-- **Offline Whisper.net transcription (`VoiceService`):** Records 16 kHz mono audio via `NAudio` while holding `Right Alt` (or tap/hold the Mic button) and transcribes locally on GPU (CUDA auto-detection) or CPU. Automatically selects and downloads the appropriate `ggml` model to `%LocalAppData%\SkydiveWin\models\` on first use.
+- **Offline Whisper.net transcription (`VoiceService`):** Records 16 kHz mono audio via `NAudio` while holding `Right Alt` (or tap/hold the Mic button) and transcribes locally on GPU (CUDA 13/12 auto-detection with automatic Vulkan GPU fallback when CUDA Toolkit isn't installed) or CPU. Runs full `ggml-large-v3-turbo.bin` on any GPU with `>= 3.8 GB` VRAM (including 6 GB RTX 3060 laptops and 10 GB RTX 3080 desktops) and downloads the selected model to `%LocalAppData%\SkydiveWin\models\` on first use.
 - **Cursor-aware Point & Ask:** Captures the cursor's physical position, underlying external window, and UIA hit-test label at the exact instant voice recording begins, attaching a fresh 1:1 `480×320` crop centered on what you were pointing at.
 
 ### 3. Conversational Streaming & Rolling Thread Memory
 - **SSE Streaming (`ClaudeAgentClient`):** Streams `/v1/messages` via `HttpCompletionOption.ResponseHeadersRead` with per-event idle timeouts, `ping` heartbeat handling, mid-stream error recovery, live HUD progress (*"Building interactive view..."*), and **TTFT + true generation `tok/s`** metrics tucked behind the quiet `i` hover popover.
-- **Rolling multi-turn threads (`AgentController`):** Follow-ups (*"Add a K slider to that chart"*, *"Try again, I missed the approval"*) preserve append-only conversation history, signed `thinking`/`redacted_thinking` blocks, prompt cache breakpoints, and server-side `clear_tool_uses_20250919` context editing — with safe rollback on mid-stream cancellation and `is_error` recovery on mid-tool cancellation. Start a fresh thread anytime via the `+` button in the header bar.
+- **Rolling multi-turn threads & opt-in model escalation (`AgentController`):** Follow-ups (*"Add a K slider to that chart"*, *"Try again, I missed the approval"*) preserve append-only conversation history, signed `thinking`/`redacted_thinking` blocks, prompt cache breakpoints, and server-side `clear_tool_uses_20250919` context editing — with safe rollback on mid-stream cancellation and `is_error` recovery on mid-tool cancellation. If the default model hits `EscalationFailureThreshold` consecutive stalled/error turns, Navigator can prompt to escalate to `EscalationModel` (default `claude-sonnet-4-6`) with a clean thinking-free handoff and accurate per-model billing. Start a fresh thread anytime via the `+` button in the header bar.
 
 ### 4. Onscreen Annotations & Sandboxed Interactive Artifacts
 - **Sticky click-through annotations (`OverlayWindow`):** Draws translucent highlights, boxes, arrows, spotlights, and floating callout cards (`draw_annotation`) that follow anchored windows via Win32 `SetWinEventHook` (`WindowAnchorTracker`), hide when minimized, and dismiss via the floating `AnnotationDismissBar` or `Ctrl+Shift+C`. Press `Ctrl+Alt+S` to lasso a specific screen area.
@@ -53,6 +53,10 @@ Runtime defaults live in `SkydiveWin/appsettings.json`:
 {
   "Model": "claude-haiku-5-5",
   "WatcherVerifyModel": "claude-haiku-5-5",
+  "EnableModelEscalation": true,
+  "EscalationModel": "claude-sonnet-4-6",
+  "EscalationFailureThreshold": 3,
+  "AskBeforeEscalating": true,
   "Effort": "medium",
   "MaxTurns": 35,
   "MaxCostUsd": 1.00,
@@ -78,7 +82,7 @@ Runtime defaults live in `SkydiveWin/appsettings.json`:
 # Build Release
 dotnet build SkydiveWin.sln -c Release
 
-# Run the headless xUnit test suite (180 tests across Phases 1–7)
+# Run the headless xUnit test suite (191 tests across Phases 1–7, escalation, and voice hardware)
 dotnet test SkydiveWin.Tests\SkydiveWin.Tests.csproj -c Release
 
 # Run the native Win32/WPF/WebView2 self-verification suite

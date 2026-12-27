@@ -74,6 +74,7 @@ public sealed class AgentController : IAgentController
     private bool _threadPausedAtTurnLimit;
     private DateTimeOffset _threadLastActivityUtc;
     private string _threadAnchorProcessName = string.Empty;
+    private string _threadActiveModel = string.Empty;
     private SelectedScreenRegion? _currentRunSelectedRegion;
 
     public AgentController(
@@ -153,6 +154,7 @@ public sealed class AgentController : IAgentController
         _threadLastImageTurn = 0;
         _threadPausedAtTurnLimit = false;
         _threadAnchorProcessName = string.Empty;
+        _threadActiveModel = string.Empty;
         _activeZoom = null;
         _motionAbortTracker = default;
         if (hadThread && !string.IsNullOrWhiteSpace(reason))
@@ -405,6 +407,12 @@ public sealed class AgentController : IAgentController
             IntPtr regionAnchorHwnd = selectedRegion?.AnchorWindowHandle ?? IntPtr.Zero;
             int lastCompletedTurn = startTurnOffset;
 
+            string activeModel = !string.IsNullOrWhiteSpace(_threadActiveModel) && history.Count > 0
+                ? _threadActiveModel
+                : _settings.Model;
+            var escalationTracker = new ModelEscalationTracker(activeModel);
+            string? pendingEscalationHandoff = null;
+
             for (int turn = startTurnOffset + 1; turn <= totalTurnBudget; turn++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -486,6 +494,12 @@ public sealed class AgentController : IAgentController
                     includeImage,
                     lastImageTurn,
                     isFollowUpFirstTurn: isFollowUpPrompt && isFirstTurnOfPrompt);
+
+                if (!string.IsNullOrWhiteSpace(pendingEscalationHandoff))
+                {
+                    statePrompt = pendingEscalationHandoff + "\n\n" + statePrompt;
+                    pendingEscalationHandoff = null;
+                }
 
                 var extraImages = new List<string>();
                 if (pendingSelectedRegion is not null)
@@ -657,7 +671,7 @@ public sealed class AgentController : IAgentController
                 {
                     response = await _claudeClient.SendTurnAsync(
                         apiKey,
-                        _settings.Model,
+                        activeModel,
                         history,
                         activeScaleMap.TargetWidth,
                         activeScaleMap.TargetHeight,
@@ -678,13 +692,14 @@ public sealed class AgentController : IAgentController
                     lastImageTurn = lastImageTurnBeforeTurn;
                     pendingToolResults.Clear();
                     pendingToolResults.AddRange(pendingSnapshot);
-                    SaveThreadState(history, pendingToolResults, instruction, dryRun, activeTargetWindow, activeScaleMap, lastImageTurn, lastCompletedTurn, pausedAtTurnLimit: false, currentAnchorProc);
+                    SaveThreadState(history, pendingToolResults, instruction, dryRun, activeTargetWindow, activeScaleMap, lastImageTurn, lastCompletedTurn, pausedAtTurnLimit: false, currentAnchorProc, activeModel);
                     throw;
                 }
                 turnSw.Stop();
 
-                // 5. Update token, TTFT, generation speed & dollar cost telemetry
-                double turnCost = _settings.EstimateCostUsd(
+                // 5. Update token, TTFT, generation speed & dollar cost telemetry (billed at activeModel's tier)
+                double turnCost = _settings.EstimateCostUsdForModel(
+                    activeModel,
                     response.InputTokens,
                     response.OutputTokens,
                     response.CacheCreationInputTokens,
@@ -743,6 +758,7 @@ public sealed class AgentController : IAgentController
                     if (isTruncatedWithoutTools)
                     {
                         consecutiveTruncations++;
+                        escalationTracker.RecordTurnOutcome(hadErrorOrTruncation: true, hadMeaningfulProgress: false, blockerNote: "Response truncated at max_tokens.");
                         if (consecutiveTruncations <= 2 && turn < totalTurnBudget)
                         {
                             Log($"Model response hit max_tokens before emitting an action (retry {consecutiveTruncations}/2)...");
@@ -764,7 +780,7 @@ public sealed class AgentController : IAgentController
 
                         Log("Stopped: model response repeatedly truncated at max_tokens before emitting an action.");
                         EmitActivity("Stopped — could not finish the response. Please try a simpler request.");
-                        SaveThreadState(history, pendingToolResults, instruction, dryRun, activeTargetWindow, activeScaleMap, lastImageTurn, lastCompletedTurn, pausedAtTurnLimit: false, currentAnchorProc);
+                        SaveThreadState(history, pendingToolResults, instruction, dryRun, activeTargetWindow, activeScaleMap, lastImageTurn, lastCompletedTurn, pausedAtTurnLimit: false, currentAnchorProc, activeModel);
                         EmitState(AgentRunState.Stopped, dryRun);
                         return;
                     }
@@ -784,6 +800,8 @@ public sealed class AgentController : IAgentController
                 // 6. Execute tool call(s) — answering every tool_use_id even on mid-tool cancellation
                 bool taskDone = false;
                 bool skipRemainingInTurn = false;
+                bool turnHadToolError = false;
+                string? turnBlockerNote = null;
 
                 for (int tcIdx = 0; tcIdx < response.ToolCalls.Count; tcIdx++)
                 {
@@ -833,7 +851,7 @@ public sealed class AgentController : IAgentController
                             });
                         }
 
-                        SaveThreadState(history, pendingToolResults, instruction, dryRun, activeTargetWindow, activeScaleMap, lastImageTurn, lastCompletedTurn, pausedAtTurnLimit: false, currentAnchorProc);
+                        SaveThreadState(history, pendingToolResults, instruction, dryRun, activeTargetWindow, activeScaleMap, lastImageTurn, lastCompletedTurn, pausedAtTurnLimit: false, currentAnchorProc, activeModel);
                         throw;
                     }
 
@@ -857,6 +875,8 @@ public sealed class AgentController : IAgentController
                     if (outcome.IsError)
                     {
                         trObj["is_error"] = true;
+                        turnHadToolError = true;
+                        turnBlockerNote ??= $"{toolCall.Name}: {Truncate(outcome.ContentNode.ToJsonString(), 120)}";
                     }
 
                     pendingToolResults.Add(trObj);
@@ -877,16 +897,75 @@ public sealed class AgentController : IAgentController
                 {
                     // Keep the completed thread + pending `done` tool_result so follow-up prompts attach their
                     // screenshot inside that tool_result and benefit from clear_tool_uses_20250919 automatically.
-                    SaveThreadState(history, pendingToolResults, instruction, dryRun, activeTargetWindow, activeScaleMap, lastImageTurn, lastCompletedTurn, pausedAtTurnLimit: false, currentAnchorProc);
+                    SaveThreadState(history, pendingToolResults, instruction, dryRun, activeTargetWindow, activeScaleMap, lastImageTurn, lastCompletedTurn, pausedAtTurnLimit: false, currentAnchorProc, activeModel);
                     EmitState(AgentRunState.Idle, dryRun);
                     return;
                 }
 
+                // Evaluate whether repeated failures/stalls warrant escalating to a stronger model (with clean handoff so
+                // model-bound thinking signatures from the weaker model are NEVER replayed to the stronger model).
+                escalationTracker.RecordTurnOutcome(
+                    hadErrorOrTruncation: turnHadToolError,
+                    hadMeaningfulProgress: !turnHadToolError,
+                    blockerNote: turnBlockerNote);
+
+                if (turn < totalTurnBudget
+                    && escalationTracker.ShouldOfferEscalation(
+                        _settings.EnableModelEscalation,
+                        _settings.EscalationModel,
+                        _settings.EscalationFailureThreshold))
+                {
+                    escalationTracker.MarkEscalationAttempted();
+                    bool approveEscalation = false;
+                    string fromFriendly = ModelEscalationTracker.FormatFriendlyModelName(activeModel);
+                    string toFriendly = ModelEscalationTracker.FormatFriendlyModelName(_settings.EscalationModel);
+
+                    if (_settings.AskBeforeEscalating)
+                    {
+                        if (_approvalService is not null)
+                        {
+                            _overlay.ShowActionHud($"Switch to {toFriendly}?", OverlayAccent.Annotation);
+                            EmitActivity($"Hit {escalationTracker.ConsecutiveStallTurns} retries — asking to switch to {toFriendly}...");
+                            var escDecision = await _approvalService.RequestApprovalAsync(
+                                new ApprovalRequest(
+                                    Title: $"Switch to {toFriendly}?",
+                                    RawCommand: $"Switch from {fromFriendly} to {toFriendly} for the remainder of this task.\nEstimated cost: {ModelEscalationTracker.FormatCostGuidance(_settings.EscalationModel)}.",
+                                    Reason: $"Navigator hit {escalationTracker.ConsecutiveStallTurns} consecutive retries/errors and may complete this task more reliably with {toFriendly}.",
+                                    TargetPaths: [toFriendly],
+                                    IsReversible: true,
+                                    TimeoutSeconds: _settings.SendGuardTimeoutSeconds),
+                                cancellationToken);
+                            approveEscalation = escDecision.Approved;
+                            Log($"Model escalation ({activeModel} -> {_settings.EscalationModel}): {(approveEscalation ? "APPROVED" : "DENIED")} ({escDecision.Source}).");
+                        }
+                    }
+                    else
+                    {
+                        approveEscalation = true;
+                        Log($"Auto-escalating model ({activeModel} -> {_settings.EscalationModel}) after {escalationTracker.ConsecutiveStallTurns} stalled turns.");
+                    }
+
+                    if (approveEscalation)
+                    {
+                        pendingEscalationHandoff = escalationTracker.BuildHandoffNote(instruction, activeModel);
+                        escalationTracker.SwitchModel(_settings.EscalationModel);
+                        activeModel = escalationTracker.ActiveModel;
+
+                        // Start a clean history for the escalated model so model-bound thinking signatures never cause HTTP 400.
+                        history.Clear();
+                        pendingToolResults.Clear();
+                        lastImageTurn = 0;
+                        forceNextScreenshot = true;
+                        EmitActivity($"Switched to {toFriendly} to finish this task.");
+                        _overlay.ShowToast("Model upgraded", $"Switched to {toFriendly} for the rest of this task.", OverlayAccent.Annotation, durationMs: 3600);
+                    }
+                }
+
                 // Persist thread progress after each turn so cancellation during the next capture/UIA step never drops history.
-                SaveThreadState(history, pendingToolResults, instruction, dryRun, activeTargetWindow, activeScaleMap, lastImageTurn, lastCompletedTurn, pausedAtTurnLimit: false, currentAnchorProc);
+                SaveThreadState(history, pendingToolResults, instruction, dryRun, activeTargetWindow, activeScaleMap, lastImageTurn, lastCompletedTurn, pausedAtTurnLimit: false, currentAnchorProc, activeModel);
             }
 
-            SaveThreadState(history, pendingToolResults, instruction, dryRun, activeTargetWindow, activeScaleMap, lastImageTurn, totalTurnBudget, pausedAtTurnLimit: true, _threadAnchorProcessName);
+            SaveThreadState(history, pendingToolResults, instruction, dryRun, activeTargetWindow, activeScaleMap, lastImageTurn, totalTurnBudget, pausedAtTurnLimit: true, _threadAnchorProcessName, activeModel);
 
             Log($"Reached turn limit ({totalTurnBudget}). Click Continue to resume for {_settings.MaxTurns} more turns.");
             EmitActivity("Paused — click Continue to keep going.");
@@ -910,13 +989,15 @@ public sealed class AgentController : IAgentController
         int lastImageTurn,
         int completedTurns,
         bool pausedAtTurnLimit,
-        string anchorProcessName)
+        string anchorProcessName,
+        string? activeModel = null)
     {
         if (history.Count == 0)
         {
             _threadHistory = null;
             _threadPendingToolResults = null;
             _threadPausedAtTurnLimit = false;
+            _threadActiveModel = string.Empty;
             return;
         }
 
@@ -933,6 +1014,10 @@ public sealed class AgentController : IAgentController
         if (!string.IsNullOrWhiteSpace(anchorProcessName))
         {
             _threadAnchorProcessName = anchorProcessName;
+        }
+        if (!string.IsNullOrWhiteSpace(activeModel))
+        {
+            _threadActiveModel = activeModel;
         }
     }
 

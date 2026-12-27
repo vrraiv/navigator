@@ -7,6 +7,10 @@ public sealed class AppSettings
 {
     public string Model { get; set; } = "claude-haiku-5-5";
     public string WatcherVerifyModel { get; set; } = "claude-haiku-5-5";
+    public bool EnableModelEscalation { get; set; } = true;
+    public string EscalationModel { get; set; } = "claude-sonnet-4-6";
+    public int EscalationFailureThreshold { get; set; } = 3;
+    public bool AskBeforeEscalating { get; set; } = true;
     public string Effort { get; set; } = "medium";
     public int MaxTurns { get; set; } = 35;
     public double MaxCostUsd { get; set; } = 1.00;
@@ -76,6 +80,16 @@ public sealed class AppSettings
                     {
                         loaded.WatcherVerifyModel = "claude-haiku-5-5";
                     }
+
+                    if (string.IsNullOrWhiteSpace(loaded.EscalationModel))
+                    {
+                        loaded.EscalationModel = "claude-sonnet-4-6";
+                    }
+
+                    loaded.EscalationFailureThreshold = Math.Clamp(
+                        loaded.EscalationFailureThreshold <= 0 ? 3 : loaded.EscalationFailureThreshold,
+                        2,
+                        10);
 
                     if (loaded.MaxTurns <= 0)
                     {
@@ -242,9 +256,17 @@ public sealed class AppSettings
         return null;
     }
 
-    public double EstimateCostUsd(long inputTokens, long outputTokens, long cacheWriteTokens, long cacheReadTokens)
+    public double EstimateCostUsd(long inputTokens, long outputTokens, long cacheWriteTokens, long cacheReadTokens) =>
+        EstimateCostUsdForModel(Model, inputTokens, outputTokens, cacheWriteTokens, cacheReadTokens);
+
+    public double EstimateCostUsdForModel(
+        string? modelId,
+        long inputTokens,
+        long outputTokens,
+        long cacheWriteTokens,
+        long cacheReadTokens)
     {
-        var (inRate, outRate, writeRate, readRate) = GetRatesPerMillion();
+        var (inRate, outRate, writeRate, readRate) = GetRatesPerMillion(modelId);
         return (inputTokens * inRate
               + outputTokens * outRate
               + cacheWriteTokens * writeRate
@@ -262,11 +284,13 @@ public sealed class AppSettings
         return norm is "low" or "medium" or "high" ? norm : "medium";
     }
 
-    private (double InRate, double OutRate, double WriteRate, double ReadRate) GetRatesPerMillion()
+    private (double InRate, double OutRate, double WriteRate, double ReadRate) GetRatesPerMillion(string? overrideModel = null)
     {
-        var modelLower = (Model ?? string.Empty).ToLowerInvariant();
+        string effectiveModel = string.IsNullOrWhiteSpace(overrideModel) ? (Model ?? string.Empty) : overrideModel;
+        bool isPrimaryModel = effectiveModel.Equals(Model ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+        var modelLower = effectiveModel.ToLowerInvariant();
 
-        // Standard Anthropic API rates per million tokens, overridable via appsettings.json.
+        // Standard Anthropic API rates per million tokens, overridable via appsettings.json for primary model.
         (double defIn, double defOut, double defWrite, double defRead) = modelLower switch
         {
             var m when m.Contains("opus") => (5.00, 25.00, 6.25, 0.50),
@@ -274,6 +298,11 @@ public sealed class AppSettings
             var m when m.Contains("haiku-4") || m.Contains("haiku-3") => (1.00, 5.00, 1.25, 0.10),
             _ => (0.10, 0.50, 0.125, 0.01) // Claude Haiku 5.5 standard tier
         };
+
+        if (!isPrimaryModel)
+        {
+            return (defIn, defOut, defWrite, defRead);
+        }
 
         return (
             InputCostPerMillionTokens ?? defIn,

@@ -25,10 +25,17 @@ public sealed class VoiceService : IDisposable
     private const int SilencePadSamples = TargetSampleRate / 4; // 250 ms leading & trailing pad
     private const double MinAudioSeconds = 0.25;
 
-    private const string ModelLargeV3Turbo = "ggml-large-v3-turbo.bin";
-    private const string ModelLargeV3TurboQ5 = "ggml-large-v3-turbo-q5_0.bin";
-    private const string ModelSmallEn = "ggml-small.en.bin";
-    private const string ModelBaseEn = "ggml-base.en.bin";
+    public const string ModelLargeV3Turbo = "ggml-large-v3-turbo.bin";
+    public const string ModelLargeV3TurboQ5 = "ggml-large-v3-turbo-q5_0.bin";
+    public const string ModelSmallEn = "ggml-small.en.bin";
+    public const string ModelBaseEn = "ggml-base.en.bin";
+
+    /// <summary>
+    /// whisper.cpp's measured peak VRAM for full fp16 large-v3-turbo is ~2.3 GB (OpenAI's ~6 GB
+    /// figure is for PyTorch). 3800 MB (~4 GB) leaves generous headroom for 6 GB RTX 3060 laptops.
+    /// </summary>
+    public const long FullTurboMinVramMb = 3800;
+    public const long QuantizedTurboMinVramMb = 2200;
 
     private const int MaxDownloadAttempts = 3;
     private static readonly string[] ModelDownloadBases =
@@ -524,44 +531,52 @@ public sealed class VoiceService : IDisposable
 
     private static void ConfigureWhisperRuntimeOrder(VoiceHardwareProfile hw)
     {
-        if (hw.HasCuda13 && hw.HasCuda12)
+        RuntimeOptions.RuntimeLibraryOrder = BuildRuntimeLibraryOrder(
+            hw.HasCuda13,
+            hw.HasCuda12,
+            hw.HasVulkan,
+            hw.GpuVramMb);
+    }
+
+    public static List<RuntimeLibrary> BuildRuntimeLibraryOrder(
+        bool hasCuda13,
+        bool hasCuda12,
+        bool hasVulkan,
+        long gpuVramMb)
+    {
+        var order = new List<RuntimeLibrary>(5);
+        if (hasCuda13)
         {
-            RuntimeOptions.RuntimeLibraryOrder =
-            [
-                RuntimeLibrary.Cuda,
-                RuntimeLibrary.Cuda12,
-                RuntimeLibrary.Cpu,
-                RuntimeLibrary.CpuNoAvx
-            ];
+            order.Add(RuntimeLibrary.Cuda);
         }
-        else if (hw.HasCuda12)
+        if (hasCuda12)
         {
-            RuntimeOptions.RuntimeLibraryOrder =
-            [
-                RuntimeLibrary.Cuda12,
-                RuntimeLibrary.Cuda,
-                RuntimeLibrary.Cpu,
-                RuntimeLibrary.CpuNoAvx
-            ];
+            order.Add(RuntimeLibrary.Cuda12);
         }
-        else if (hw.HasCuda13)
+        if (hasVulkan && gpuVramMb >= QuantizedTurboMinVramMb)
         {
-            RuntimeOptions.RuntimeLibraryOrder =
-            [
-                RuntimeLibrary.Cuda,
-                RuntimeLibrary.Cpu,
-                RuntimeLibrary.CpuNoAvx
-            ];
+            order.Add(RuntimeLibrary.Vulkan);
         }
-        else
+        order.Add(RuntimeLibrary.Cpu);
+        order.Add(RuntimeLibrary.CpuNoAvx);
+        return order;
+    }
+
+    public static string SelectRecommendedModel(bool useGpu, long gpuVramMb, int logicalCores)
+    {
+        if (useGpu)
         {
-            // Skip probing missing CUDA DLLs on machines without CUDA Toolkit runtime installed.
-            RuntimeOptions.RuntimeLibraryOrder =
-            [
-                RuntimeLibrary.Cpu,
-                RuntimeLibrary.CpuNoAvx
-            ];
+            // whisper.cpp peak VRAM for full fp16 large-v3-turbo is ~2.3 GB; >= 3.8 GB (~4 GB)
+            // runs full turbo smoothly on 6 GB RTX 3060 laptops and 10 GB RTX 3080 desktops.
+            return gpuVramMb >= FullTurboMinVramMb
+                ? ModelLargeV3Turbo
+                : gpuVramMb >= QuantizedTurboMinVramMb
+                    ? ModelLargeV3TurboQ5
+                    : ModelSmallEn;
         }
+
+        // CPU fallback: small.en on 8+ logical cores, base.en on smaller CPUs
+        return logicalCores >= 8 ? ModelSmallEn : ModelBaseEn;
     }
 
     private static WhisperFactory CreateOptimizedFactory(string modelPath, VoiceHardwareProfile hw)
@@ -579,7 +594,7 @@ public sealed class VoiceService : IDisposable
         }
         catch when (hw.UseGpu && hw.UseFlashAttention)
         {
-            // Retry without FlashAttention if a specific GPU/driver rejects FA kernels.
+            // Retry without FlashAttention if a specific GPU/driver/Vulkan backend rejects FA kernels.
             options.UseFlashAttention = false;
             return WhisperFactory.FromPath(modelPath, options);
         }
@@ -588,9 +603,12 @@ public sealed class VoiceService : IDisposable
     private static VoiceHardwareProfile DetectHardwareProfile()
     {
         int logicalCores = Math.Max(1, Environment.ProcessorCount);
-        var (nvidiaGpuName, nvidiaVramMb) = DetectBestNvidiaGpu();
+        var (gpuName, gpuVramMb, isNvidia) = DetectBestDiscreteGpu();
 
-        bool hasNvCuda = CanLoadNativeDll("nvcuda.dll");
+        // Ensure installed CUDA Toolkit bin directories are discoverable even if missing from PATH.
+        EnsureCudaToolkitDirsOnProcessPath();
+
+        bool hasNvCuda = isNvidia && CanLoadNativeDll("nvcuda.dll");
         bool hasCuda13 = hasNvCuda
             && CanLoadNativeDll("cublas64_13.dll")
             && CanLoadNativeDll("cublasLt64_13.dll");
@@ -599,57 +617,90 @@ public sealed class VoiceService : IDisposable
             && CanLoadNativeDll("cublas64_12.dll")
             && CanLoadNativeDll("cublasLt64_12.dll");
 
-        bool cudaReady = nvidiaGpuName is not null && (hasCuda13 || hasCuda12);
+        bool cudaReady = isNvidia && (hasCuda13 || hasCuda12);
+        bool hasVulkan = gpuName is not null && gpuVramMb >= QuantizedTurboMinVramMb && CanLoadNativeDll("vulkan-1.dll");
+        bool useGpu = cudaReady || hasVulkan;
 
-        string recommendedModel;
-        if (cudaReady)
-        {
-            // RTX 3080 (10 GB) / >= 8 GB VRAM -> full fp16 Large-v3-Turbo (~2.2 GB VRAM, ~0.2-0.4s)
-            // RTX 3060 (6 GB) / 4-7.9 GB VRAM -> Q5_0 Large-v3-Turbo (~1.1 GB VRAM, ~0.2-0.5s)
-            // < 4 GB VRAM -> small.en (~465 MB)
-            recommendedModel = nvidiaVramMb >= 7500
-                ? ModelLargeV3Turbo
-                : nvidiaVramMb >= 3800
-                    ? ModelLargeV3TurboQ5
-                    : ModelSmallEn;
-        }
-        else
-        {
-            // CPU fallback: small.en on 8+ logical cores, base.en on smaller CPUs
-            recommendedModel = logicalCores >= 8 ? ModelSmallEn : ModelBaseEn;
-        }
+        string recommendedModel = SelectRecommendedModel(useGpu, gpuVramMb, logicalCores);
 
         // On CPU, physical core count (~logical/2, capped at 8) avoids SMT thrashing in ggml.
-        // On CUDA GPU, keep 4 host threads for preprocessing and lightweight CPU ops.
-        int optimalThreads = cudaReady
+        // On GPU, keep 2-4 host threads for audio preprocessing and lightweight CPU ops.
+        int optimalThreads = useGpu
             ? Math.Clamp(logicalCores / 2, 2, 4)
             : Math.Clamp(logicalCores >= 8 ? logicalCores / 2 : logicalCores, 2, 8);
 
         return new VoiceHardwareProfile(
-            NvidiaGpuName: nvidiaGpuName,
-            NvidiaVramMb: nvidiaVramMb,
+            GpuName: gpuName,
+            GpuVramMb: gpuVramMb,
+            IsNvidia: isNvidia,
             HasCuda13: hasCuda13,
             HasCuda12: hasCuda12,
-            UseGpu: cudaReady,
-            UseFlashAttention: cudaReady,
+            HasVulkan: hasVulkan,
+            UseGpu: useGpu,
+            UseFlashAttention: useGpu,
             LogicalCores: logicalCores,
             OptimalThreads: optimalThreads,
             RecommendedModel: recommendedModel);
     }
 
-    private static (string? Name, long VramMb) DetectBestNvidiaGpu()
+    private static void EnsureCudaToolkitDirsOnProcessPath()
+    {
+        try
+        {
+            var candidates = new List<string>();
+            string? cudaEnv = Environment.GetEnvironmentVariable("CUDA_PATH");
+            if (!string.IsNullOrWhiteSpace(cudaEnv))
+            {
+                candidates.Add(Path.Combine(cudaEnv, "bin"));
+            }
+
+            string toolkitRoot = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                "NVIDIA GPU Computing Toolkit",
+                "CUDA");
+            if (Directory.Exists(toolkitRoot))
+            {
+                foreach (string verDir in Directory.EnumerateDirectories(toolkitRoot, "v*").OrderByDescending(d => d, StringComparer.OrdinalIgnoreCase))
+                {
+                    candidates.Add(Path.Combine(verDir, "bin"));
+                }
+            }
+
+            string currentPath = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+            var toPrepend = new List<string>();
+            foreach (string binDir in candidates.Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                if (Directory.Exists(binDir) && !currentPath.Contains(binDir, StringComparison.OrdinalIgnoreCase))
+                {
+                    toPrepend.Add(binDir);
+                }
+            }
+
+            if (toPrepend.Count > 0)
+            {
+                Environment.SetEnvironmentVariable("PATH", string.Join(";", toPrepend) + ";" + currentPath);
+            }
+        }
+        catch
+        {
+            // Best-effort discovery only.
+        }
+    }
+
+    private static (string? Name, long VramMb, bool IsNvidia) DetectBestDiscreteGpu()
     {
         const string displayClassKey = @"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
 
         string? bestName = null;
         long bestVramMb = 0;
+        bool bestIsNvidia = false;
 
         try
         {
             using var classKey = Registry.LocalMachine.OpenSubKey(displayClassKey);
             if (classKey is null)
             {
-                return (null, 0);
+                return (null, 0, false);
             }
 
             foreach (string subKeyName in classKey.GetSubKeyNames())
@@ -671,7 +722,9 @@ public sealed class VoiceService : IDisposable
                     string? provider = adapterKey.GetValue("ProviderName") as string;
                     bool isNvidia = (desc?.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase) == true)
                                  || (provider?.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase) == true);
-                    if (!isNvidia)
+                    bool isAmdOrArc = (desc?.Contains("Radeon", StringComparison.OrdinalIgnoreCase) == true)
+                                   || (desc?.Contains("Intel(R) Arc", StringComparison.OrdinalIgnoreCase) == true);
+                    if (!isNvidia && !isAmdOrArc)
                     {
                         continue;
                     }
@@ -683,10 +736,15 @@ public sealed class VoiceService : IDisposable
                     }
 
                     long vramMb = vramBytes > 0 ? vramBytes / (1024L * 1024L) : 0;
-                    if (bestName is null || vramMb > bestVramMb)
+                    // Prefer NVIDIA over non-NVIDIA, or higher VRAM within the same tier.
+                    bool better = bestName is null
+                               || (isNvidia && !bestIsNvidia)
+                               || (isNvidia == bestIsNvidia && vramMb > bestVramMb);
+                    if (better)
                     {
-                        bestName = string.IsNullOrWhiteSpace(desc) ? "NVIDIA GPU" : desc.Trim();
+                        bestName = string.IsNullOrWhiteSpace(desc) ? (isNvidia ? "NVIDIA GPU" : "Discrete GPU") : desc.Trim();
                         bestVramMb = vramMb;
+                        bestIsNvidia = isNvidia;
                     }
                 }
                 catch
@@ -700,7 +758,7 @@ public sealed class VoiceService : IDisposable
             // Ignore registry access failures.
         }
 
-        return (bestName, bestVramMb);
+        return (bestName, bestVramMb, bestIsNvidia);
     }
 
     private static long ReadRegistryBytes(object? value) => value switch
@@ -734,19 +792,25 @@ public sealed class VoiceService : IDisposable
 
     private static string FormatHardwareSummary(VoiceHardwareProfile hw, string activeModel)
     {
-        if (hw.UseGpu && hw.NvidiaGpuName is not null)
+        if (hw.UseGpu && hw.GpuName is not null)
         {
-            string cudaTag = hw.HasCuda13 && hw.HasCuda12
-                ? "CUDA 13/12"
-                : hw.HasCuda13 ? "CUDA 13" : "CUDA 12";
-            double vramGb = hw.NvidiaVramMb / 1024.0;
-            return $"{hw.NvidiaGpuName} ({vramGb:F1} GB VRAM, {cudaTag}) -> {activeModel} [GPU + FlashAttention]";
+            double vramGb = hw.GpuVramMb / 1024.0;
+            if (hw.HasCuda13 || hw.HasCuda12)
+            {
+                string cudaTag = hw.HasCuda13 && hw.HasCuda12
+                    ? "CUDA 13/12"
+                    : hw.HasCuda13 ? "CUDA 13" : "CUDA 12";
+                return $"{hw.GpuName} ({vramGb:F1} GB VRAM, {cudaTag}) -> {activeModel} [GPU + FlashAttention]";
+            }
+
+            string hint = hw.IsNvidia ? "Vulkan GPU · install CUDA Toolkit 12/13 for CUDA" : "Vulkan GPU";
+            return $"{hw.GpuName} ({vramGb:F1} GB VRAM, {hint}) -> {activeModel} [GPU + FlashAttention]";
         }
 
-        if (hw.NvidiaGpuName is not null)
+        if (hw.GpuName is not null)
         {
-            double vramGb = hw.NvidiaVramMb / 1024.0;
-            return $"{hw.NvidiaGpuName} ({vramGb:F1} GB VRAM, CUDA Toolkit 12/13 not installed) · {hw.LogicalCores} CPU threads -> {activeModel} [CPU, {hw.OptimalThreads} threads]";
+            double vramGb = hw.GpuVramMb / 1024.0;
+            return $"{hw.GpuName} ({vramGb:F1} GB VRAM, CUDA/Vulkan unavailable) · {hw.LogicalCores} CPU threads -> {activeModel} [CPU, {hw.OptimalThreads} threads]";
         }
 
         return $"CPU ({hw.LogicalCores} threads) -> {activeModel} [{hw.OptimalThreads} threads]";
@@ -908,10 +972,12 @@ public sealed class VoiceService : IDisposable
     }
 
     private sealed record VoiceHardwareProfile(
-        string? NvidiaGpuName,
-        long NvidiaVramMb,
+        string? GpuName,
+        long GpuVramMb,
+        bool IsNvidia,
         bool HasCuda13,
         bool HasCuda12,
+        bool HasVulkan,
         bool UseGpu,
         bool UseFlashAttention,
         int LogicalCores,

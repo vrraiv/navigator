@@ -1305,8 +1305,7 @@ public partial class MainWindow : Window
         if (watchers > 0) pinParts.Add(watchers == 1 ? "1 watcher" : $"{watchers} watchers");
         InfoPinsText.Text = pinParts.Count == 0 ? "None" : string.Join(" · ", pinParts);
 
-        bool usesGpu = _voiceService.HardwareSummary.Contains("CUDA", StringComparison.OrdinalIgnoreCase)
-                    && !_voiceService.HardwareSummary.Contains("CPU", StringComparison.OrdinalIgnoreCase);
+        bool usesGpu = _voiceService.HardwareSummary.Contains("[GPU", StringComparison.OrdinalIgnoreCase);
         InfoVoiceText.Text = usesGpu ? "Local · GPU" : "Local · CPU";
     }
 
