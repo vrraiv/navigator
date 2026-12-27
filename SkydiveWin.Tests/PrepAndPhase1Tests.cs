@@ -175,6 +175,22 @@ public sealed class PrepAndPhase1Tests
         Assert.NotEqual(0, res.ExitCode);
     }
 
+    // File queries reject secret paths twice: once before the script runs, and again inside it. The query tests
+    // above pass if either layer holds, so this table checks the first layer by itself.
+    [Theory]
+    [InlineData(@"Get-Content C:\Users\alice\.ssh\id_rsa", true)]
+    [InlineData(@"Get-Content C:\projects\navigator\.env", true)]
+    [InlineData(@"Join-Path 'C:\Users\alice' '.aws'", true)]
+    [InlineData(@"Get-Item C:\Users\alice\AppData\Roaming\Microsoft\Credentials\x", true)]
+    [InlineData(@"Get-ChildItem C:\Users\alice\cert.pfx", true)]
+    [InlineData(@"Get-ChildItem C:\Users\alice\Documents", false)]
+    [InlineData(@"Get-Content C:\Users\alice\Documents\environment-notes.txt", false)]
+    [InlineData("", false)]
+    public void QueryPowerShell_SecretPathCheck_FlagsCredentialPathsAndLeavesOrdinaryOnesAlone(string command, bool blocked)
+    {
+        Assert.Equal(blocked, PowerShellSafety.ContainsBlockedSensitivePath(command));
+    }
+
     [Fact]
     public async Task QueryPowerShell_RuntimeProxy_FiltersSensitiveFilesFromDirectoryListings()
     {
