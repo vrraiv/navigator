@@ -12,7 +12,8 @@ public enum ConsequentialClickKind
 /// <summary>
 /// Recognizes buttons whose label says the click pays, grants a permission, deletes or submits. These clicks ask the
 /// user first. The label comes from the app, so this protects on honest sites only: a hostile page can name its
-/// buttons anything. Labels are English only. Send, Post and Reply stay with the messaging send guard.
+/// buttons anything. Labels are English only. Send, Post and Reply are matched here too; inside a mail or chat app
+/// the caller leaves them to the messaging send guard.
 /// </summary>
 public static class ConsequentialClickPolicy
 {
@@ -37,14 +38,15 @@ public static class ConsequentialClickPolicy
         (ConsequentialClickKind.Submit, ["confirm", "share", "sign"])
     ];
 
+    // Web pages often build buttons from plain elements, which UI Automation reports as Text, Group, Image or Custom.
     private static readonly HashSet<string> ClickableControlTypes = new(StringComparer.OrdinalIgnoreCase)
     {
-        "Button", "SplitButton", "MenuItem", "Hyperlink", "Link"
+        "Button", "SplitButton", "MenuItem", "Hyperlink", "Link", "Text", "Group", "Image", "Custom", "Control"
     };
 
     /// <summary>
-    /// <paramref name="controlType"/> narrows the match to things that act when clicked, so a list row or a
-    /// document that happens to start with "Delete" is not gated. An unknown control type is treated as clickable.
+    /// <paramref name="controlType"/> excludes rows, tabs, documents and text boxes, so a list row or a document
+    /// that happens to start with "Delete" is not gated. An unknown control type is treated as clickable.
     /// </summary>
     public static ConsequentialClickKind Classify(string? label, string? controlType)
     {
@@ -62,6 +64,11 @@ public static class ConsequentialClickPolicy
         if (normalized.Length == 0)
         {
             return ConsequentialClickKind.None;
+        }
+
+        if (SendGuardPolicy.IsSendLabel(normalized))
+        {
+            return ConsequentialClickKind.Submit;
         }
 
         foreach (var (kind, labels) in ExactLabels)

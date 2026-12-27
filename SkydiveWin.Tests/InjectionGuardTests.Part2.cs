@@ -42,6 +42,10 @@ public sealed partial class InjectionGuardTests
     [InlineData("Ctrl+V", true)]
     [InlineData("Ctrl+Shift+V", true)]
     [InlineData("Shift+Insert", true)]
+    [InlineData("period", true)]          // a named printable key
+    [InlineData("numpad5", true)]         // an unknown name is assumed to insert text
+    [InlineData("F5", false)]
+    [InlineData("Shift+Tab", false)]
     [InlineData("Enter", false)]
     [InlineData("Tab", false)]
     [InlineData("Backspace", false)]
@@ -69,7 +73,9 @@ public sealed partial class InjectionGuardTests
     [InlineData("Reset zoom", "Button", ConsequentialClickKind.None)]
     [InlineData("Share screen", "Button", ConsequentialClickKind.None)]
     [InlineData("&Submit...", "", ConsequentialClickKind.Submit)]                 // accelerator, ellipsis, unknown type
-    [InlineData("Send", "Button", ConsequentialClickKind.None)]                   // the messaging send guard owns this
+    [InlineData("Send", "Button", ConsequentialClickKind.Submit)]                 // outside mail and chat apps
+    [InlineData("Delete", "Text", ConsequentialClickKind.Destructive)]            // a web button built from plain text
+    [InlineData("Delete", "Edit", ConsequentialClickKind.None)]                   // a text box that contains the word
     [InlineData("Cancel", "Button", ConsequentialClickKind.None)]
     [InlineData(null, "Button", ConsequentialClickKind.None)]
     public void ConsequentialClickPolicy_MatchesWholeLabelsOnClickableControls(string? label, string controlType, ConsequentialClickKind expected)
@@ -94,10 +100,16 @@ public sealed partial class InjectionGuardTests
     {
         static bool NoFolders(string _) => false;
 
-        Assert.False(PowerShellSafety.DescribeRecycleForApproval([@"C:\a.txt", @"C:\b.txt", @"C:\c.txt"], NoFolders).NeedsApproval);
-        Assert.True(PowerShellSafety.DescribeRecycleForApproval([@"C:\a.txt", @"C:\b.txt", @"C:\c.txt", @"C:\d.txt"], NoFolders).NeedsApproval);
+        Assert.False(PowerShellSafety.DescribeRecycleForApproval([@"C:\a.txt", @"C:\b.txt", @"C:\c.txt"], 0, NoFolders).NeedsApproval);
+        Assert.True(PowerShellSafety.DescribeRecycleForApproval([@"C:\a.txt", @"C:\b.txt", @"C:\c.txt", @"C:\d.txt"], 0, NoFolders).NeedsApproval);
 
-        var (needsApproval, listing) = PowerShellSafety.DescribeRecycleForApproval([@"C:\Photos"], path => path == @"C:\Photos");
+        // Small batches add up across one request.
+        Assert.True(PowerShellSafety.DescribeRecycleForApproval([@"C:\c.txt", @"C:\d.txt"], alreadyRecycledThisRequest: 2, NoFolders).NeedsApproval);
+
+        // The card shows the resolved path, not the string as written.
+        Assert.Contains(@"C:\Users\b.txt", PowerShellSafety.DescribeRecycleForApproval([@"C:\Users\a\..\b.txt"], 0, NoFolders).Listing);
+
+        var (needsApproval, listing) = PowerShellSafety.DescribeRecycleForApproval([@"C:\Photos"], 0, path => path == @"C:\Photos");
         Assert.True(needsApproval);
         Assert.Contains("folder and everything in it", listing);
     }
@@ -279,6 +291,86 @@ public sealed partial class InjectionGuardTests
             approve: null,
             uia: new FakeUia("explorer", "Downloads"));
         Assert.Contains("no approval prompt is available", noPrompt.ToolResult(1));
+    }
+
+    [Fact]
+    public async Task RecycleFiles_CountsSmallBatchesAcrossOneRequest()
+    {
+        // Relative paths are rejected by validation before anything touches the disk.
+        var run = await RunScenarioAsync(
+            [
+                ToolUse("t_r1", "recycle_files", """{ "paths": ["nav-test-a.txt", "nav-test-b.txt"], "reason": "Clean up" }"""),
+                ToolUse("t_r2", "recycle_files", """{ "paths": ["nav-test-c.txt", "nav-test-d.txt"], "reason": "Clean up" }""")
+            ],
+            new FakeWindowProbe(Notepad),
+            approve: false,
+            uia: new FakeUia("explorer", "Downloads"));
+
+        ApprovalRequest request = Assert.Single(run.Approvals);
+        Assert.Contains("nav-test-d.txt", request.RawCommand);
+        Assert.Contains("declined", run.ToolResult(2));
+    }
+
+    [Fact]
+    public async Task AfterAnApprovedScript_TypingIntoABrowserAsksToo()
+    {
+        var run = await RunScenarioAsync(
+            [
+                ToolUse("t_ps", "run_powershell_mutate", """{ "command": "Write-Output 'local data'", "reason": "Read a value", "target_paths": [], "reversible": true }"""),
+                ToolUse("t_type", "type_text", """{ "text": "hello" }""")
+            ],
+            new FakeWindowProbe(Browser),
+            approve: true,
+            uia: new FakeUia("chrome", "Form", focusedName: "Comment"));
+
+        Assert.Equal(2, run.Approvals.Count);
+        Assert.Equal("Review text before it leaves this PC", run.Approvals[1].Title);
+    }
+
+    [Fact]
+    public async Task AfterReadingAFile_APasteKeyIntoABrowserAsks()
+    {
+        var run = await RunScenarioAsync(
+            [ToolUse("t_read", "query_powershell", ReadFile), ToolUse("t_key", "press_key", """{ "key": "Ctrl+V" }""")],
+            new FakeWindowProbe(Browser),
+            approve: false,
+            uia: new FakeUia("chrome", "Form", focusedName: "Comment"));
+
+        ApprovalRequest request = Assert.Single(run.Approvals);
+        Assert.Equal("Review key press before it leaves this PC", request.Title);
+        Assert.Contains("clipboard", request.Reason);
+        Assert.Equal(0, run.Input.SuppressedKeyDownCount);
+    }
+
+    [Fact]
+    public async Task SendButton_OutsideMailAndChatApps_AsksThroughTheLabelCheck()
+    {
+        var run = await RunScenarioAsync(
+            [ToolUse("t_ce", "click_element", """{ "element_id": 7, "snapshot_id": 1 }""")],
+            new FakeWindowProbe(Browser),
+            approve: false,
+            uia: new FakeUia("chrome", "Contact us", [new UiElementInfo { Id = 7, Name = "Send", ControlType = "Button", X = 900, Y = 700, Width = 80, Height = 32 }]),
+            settings: new AppSettings { GateMessagingSend = true, OverlayPreviewDelayMs = 50 });
+
+        ApprovalRequest request = Assert.Single(run.Approvals);
+        Assert.Equal("Confirm click", request.Title);
+        Assert.Equal(0, run.Input.SuppressedEventCount);
+    }
+
+    [Fact]
+    public async Task SendButton_InAMailApp_ShowsOnlyTheSendGuardCard()
+    {
+        var run = await RunScenarioAsync(
+            [ToolUse("t_ce", "click_element", """{ "element_id": 7, "snapshot_id": 1 }""")],
+            new FakeWindowProbe(Browser),
+            approve: true,
+            uia: new FakeUia("chrome", "Compose - Gmail - Google Chrome", [new UiElementInfo { Id = 7, Name = "Send", ControlType = "Button", X = 900, Y = 700, Width = 80, Height = 32 }]),
+            settings: new AppSettings { GateMessagingSend = true, OverlayPreviewDelayMs = 50 });
+
+        ApprovalRequest request = Assert.Single(run.Approvals);
+        Assert.Contains("send", request.Title, StringComparison.OrdinalIgnoreCase);
+        Assert.NotEqual("Confirm click", request.Title);
+        Assert.True(run.Input.SuppressedEventCount > 0, "The approved click should go ahead.");
     }
 
     private sealed record ScenarioRun(List<JsonObject> Payloads, List<ApprovalRequest> Approvals, InputService Input, List<string> Logs)

@@ -36,10 +36,12 @@ public static class PowerShellSafety
 
     /// <summary>
     /// Decides whether recycle_files must ask first, and builds the list shown on the approval card. A folder always
-    /// asks, because one path can hold thousands of files.
+    /// asks, because one path can hold thousands of files. The count runs across the user's whole request, so that
+    /// several small batches cannot stay under the threshold.
     /// </summary>
     public static (bool NeedsApproval, string Listing) DescribeRecycleForApproval(
         IReadOnlyList<string> paths,
+        int alreadyRecycledThisRequest = 0,
         Func<string, bool>? isDirectory = null)
     {
         isDirectory ??= Directory.Exists;
@@ -57,11 +59,22 @@ public static class PowerShellSafety
                 folder = false;
             }
 
+            // Show the resolved path, not the string as the model wrote it.
+            string shown = path;
+            try
+            {
+                shown = Path.GetFullPath(path.Trim());
+            }
+            catch
+            {
+                // Keep the raw string; validation rejects it later.
+            }
+
             anyFolder |= folder;
-            lines.Add(folder ? $"{path}  (folder and everything in it)" : path);
+            lines.Add(folder ? $"{shown}  (folder and everything in it)" : shown);
         }
 
-        return (anyFolder || paths.Count > RecycleApprovalThreshold, string.Join("\n", lines));
+        return (anyFolder || alreadyRecycledThisRequest + paths.Count > RecycleApprovalThreshold, string.Join("\n", lines));
     }
 
     public static readonly string[] AllowedQueryCmdlets =

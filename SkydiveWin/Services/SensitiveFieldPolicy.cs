@@ -48,9 +48,19 @@ public static partial class SensitiveFieldPolicy
         return SensitiveFieldKind.None;
     }
 
+    // Keys that move, delete or dismiss but never insert a character. Any other key name is assumed to insert one,
+    // so a name this list does not know ("period", "numpad5") is treated as text.
+    private static readonly HashSet<string> NonTextKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "enter", "return", "tab", "esc", "escape", "backspace", "back", "delete", "del", "insert", "ins",
+        "home", "end", "pageup", "pgup", "page_up", "pagedown", "pgdn", "page_down",
+        "up", "arrowup", "down", "arrowdown", "left", "arrowleft", "right", "arrowright",
+        "capslock", "printscreen", "prtsc", "apps", "contextmenu"
+    };
+
     /// <summary>
     /// True when a key press would put text into the focused field: a printable key, or a paste chord.
-    /// Tab, Enter, arrows, Backspace and shortcuts such as Ctrl+L do not.
+    /// Tab, Enter, arrows, Backspace, function keys and shortcuts such as Ctrl+L do not.
     /// </summary>
     public static bool KeyEntersText(string? keyCombo)
     {
@@ -88,7 +98,13 @@ public static partial class SensitiveFieldPolicy
             return true;
         }
 
-        return !ctrl && !alt && !win && (key.Length == 1 || key is "space" or "spacebar" or "plus");
+        if (ctrl || alt || win)
+        {
+            return false;
+        }
+
+        bool functionKey = key.Length is 2 or 3 && key[0] == 'f' && key[1..].All(char.IsDigit);
+        return !functionKey && !NonTextKeys.Contains(key);
     }
 
     public static string RefusalMessage(SensitiveFieldKind kind) => kind switch

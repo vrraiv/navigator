@@ -58,6 +58,9 @@ public sealed class AgentController : IAgentController
 
     // Windows the user has allowed typing into after such a read. Cleared on every new user request.
     private readonly HashSet<IntPtr> _egressApprovedWindows = new();
+
+    // Items passed to recycle_files since the user's last request, so small batches add up to the approval threshold.
+    private int _recycleItemsThisRequest;
     private readonly WindowFocusService _windowFocus;
     private readonly LocalFastPathService _fastPath;
     private readonly Func<string?> _apiKeyProvider;
@@ -195,6 +198,7 @@ public sealed class AgentController : IAgentController
 
         bool isFollowUp = _threadHistory is { Count: > 0 };
         _egressApprovedWindows.Clear();
+        _recycleItemsThisRequest = 0;
         if (!isFollowUp)
         {
             _threadReadLocalData = false;
@@ -1222,7 +1226,7 @@ public sealed class AgentController : IAgentController
                         if (!clickSurface.WasApproved)
                         {
                             var labelGuard = await CheckConsequentialClickGuardAsync(
-                                button, postPreview.ElementLabel, postPreview.ControlType, postPreview.PhysicalClickX, postPreview.PhysicalClickY, ct);
+                                button, postPreview.ElementLabel, postPreview.ControlType, postPreview.PhysicalClickX, postPreview.PhysicalClickY, uiContext, ct);
                             if (!labelGuard.Allowed)
                             {
                                 return TextOutcome(labelGuard.Note, isError: true, isDone: false, mutated: false);
@@ -1729,7 +1733,7 @@ public sealed class AgentController : IAgentController
                     {
                         // Read the label now, under the pointer, so that buttons missing from the turn's snapshot are covered.
                         var underPointer = await _uiAutomation.HitTestPhysicalPointAsync(px, py, ct);
-                        var labelGuard = await CheckConsequentialClickGuardAsync(button, underPointer.Name, underPointer.ControlType, px, py, ct);
+                        var labelGuard = await CheckConsequentialClickGuardAsync(button, underPointer.Name, underPointer.ControlType, px, py, uiContext, ct);
                         if (!labelGuard.Allowed)
                         {
                             return TextOutcome(labelGuard.Note, isError: true, isDone: false, mutated: false);
@@ -1875,6 +1879,12 @@ public sealed class AgentController : IAgentController
                             Log($"press_key refused: {sensitiveFocus} field.");
                             return TextOutcome(SensitiveFieldPolicy.RefusalMessage(sensitiveFocus), isError: true, isDone: false, mutated: false);
                         }
+                    }
+
+                    var keyEgress = await CheckKeyEgressGuardAsync(key, ct);
+                    if (!keyEgress.Allowed)
+                    {
+                        return TextOutcome(keyEgress.Note, isError: true, isDone: false, mutated: false);
                     }
 
                     if (SendGuardPolicy.IsSendKeyCombo(key))
@@ -2539,7 +2549,8 @@ public sealed class AgentController : IAgentController
                         return TextOutcome($"Dry Run (Overlay Only) active: would move {paths.Count} item(s) to the Recycle Bin.", isError: false, isDone: false, mutated: false);
                     }
 
-                    var (recycleNeedsApproval, recycleListing) = PowerShellSafety.DescribeRecycleForApproval(paths);
+                    var (recycleNeedsApproval, recycleListing) = PowerShellSafety.DescribeRecycleForApproval(paths, _recycleItemsThisRequest);
+                    _recycleItemsThisRequest += paths.Count;
                     if (recycleNeedsApproval)
                     {
                         if (_approvalService is null)
@@ -2653,6 +2664,11 @@ public sealed class AgentController : IAgentController
 
                     string statusNote = exec.TimedOut ? $"Timed out after {timeoutSec}s." : $"ExitCode={exec.ExitCode}.";
                     Log($"Mutating PowerShell finished ({statusNote} {exec.Output.Length} chars).");
+                    if (!string.IsNullOrWhiteSpace(exec.Output))
+                    {
+                        // An approved script can read files too, and its output goes back to the model.
+                        _threadReadLocalData = true;
+                    }
                     bool isErr = exec.TimedOut || exec.ExitCode != 0;
                     string body = string.IsNullOrWhiteSpace(exec.Output) ? $"{statusNote} (no output)" : $"{statusNote}\n{exec.Output}";
                     return TextOutcome(body, isError: isErr, isDone: false, mutated: true);
@@ -2700,13 +2716,12 @@ public sealed class AgentController : IAgentController
     }
 
     /// <summary>True when <see cref="CheckSendGuardAsync"/> would show its card for a send action right now.</summary>
-    private bool SendGuardWouldAsk(ForegroundUiContext uiContext)
-    {
-        if (!_settings.GateMessagingSend)
-        {
-            return false;
-        }
+    private bool SendGuardWouldAsk(ForegroundUiContext uiContext) =>
+        _settings.GateMessagingSend && IsMessagingContextNow(uiContext);
 
+    /// <summary>The same test the send guard applies: the turn's window, then the live foreground window.</summary>
+    private static bool IsMessagingContextNow(ForegroundUiContext uiContext)
+    {
         if (SendGuardPolicy.IsMessagingContext(uiContext.ProcessName, uiContext.WindowTitle, out _))
         {
             return true;
@@ -2714,6 +2729,40 @@ public sealed class AgentController : IAgentController
 
         var (liveProc, liveTitle) = QueryLiveForegroundProcessAndTitle();
         return SendGuardPolicy.IsMessagingContext(liveProc, liveTitle, out _);
+    }
+
+    /// <summary>
+    /// After a file read, a key that inserts text or pastes into a browser or a mail or chat app asks first, like
+    /// typed text. The card cannot show what a paste would insert.
+    /// </summary>
+    private async Task<CommandSurfaceDecision> CheckKeyEgressGuardAsync(string key, CancellationToken ct)
+    {
+        if (!_threadReadLocalData || !SensitiveFieldPolicy.KeyEntersText(key))
+        {
+            return CommandSurfaceDecision.NotNeeded;
+        }
+
+        WindowProbeInfo window = _windowProbe.GetForeground();
+        if (!EgressPolicy.IsEgressSink(window.ProcessName, out string sink) || _egressApprovedWindows.Contains(window.RootHwnd))
+        {
+            return CommandSurfaceDecision.NotNeeded;
+        }
+
+        var decision = await RequestWindowApprovalAsync(
+            _windowProbe.GetForeground,
+            window,
+            sink,
+            "Review key press before it leaves this PC",
+            $"Press {key}",
+            $"Navigator read local files earlier in this conversation, and now wants to press this key in {sink}. A paste inserts the clipboard, which Navigator cannot show here. Approving also allows further typing into this window for the rest of this request.",
+            _settings.ApprovalTimeoutSeconds,
+            ct);
+        if (decision.WasApproved)
+        {
+            _egressApprovedWindows.Add(window.RootHwnd);
+        }
+
+        return decision;
     }
 
     private async Task<(bool Allowed, string Note)> CheckSendGuardAsync(
@@ -2920,6 +2969,7 @@ public sealed class AgentController : IAgentController
         string? controlType,
         int physicalX,
         int physicalY,
+        ForegroundUiContext uiContext,
         CancellationToken ct)
     {
         if (!_settings.GateConsequentialClicks || button == "right")
@@ -2929,6 +2979,12 @@ public sealed class AgentController : IAgentController
 
         ConsequentialClickKind kind = ConsequentialClickPolicy.Classify(label, controlType);
         if (kind == ConsequentialClickKind.None)
+        {
+            return Task.FromResult(CommandSurfaceDecision.NotNeeded);
+        }
+
+        // In a mail or chat app, Send, Post and Reply belong to the messaging send guard and its own setting.
+        if (SendGuardPolicy.IsSendLabel(label) && IsMessagingContextNow(uiContext))
         {
             return Task.FromResult(CommandSurfaceDecision.NotNeeded);
         }
