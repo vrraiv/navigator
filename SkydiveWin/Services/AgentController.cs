@@ -1495,6 +1495,19 @@ public sealed class AgentController : IAgentController
                     string commit = ResolveCommitKey(input);
 
                     EmitState(AgentRunState.Typing, dryRun);
+
+                    // Password and card fields are refused before the text could be shown, previewed or logged,
+                    // in a Dry Run too.
+                    var liveFocus = await _uiAutomation.QueryLiveFocusSummaryAsync(ct);
+                    var sensitiveFocus = SensitiveFieldPolicy.Classify(liveFocus?.IsPassword == true, liveFocus?.Name, expectedFocus);
+                    if (sensitiveFocus != SensitiveFieldKind.None)
+                    {
+                        NoteSensitiveFieldSkipped(sensitiveFocus, "type_text");
+                        return TextOutcome(
+                            $"{SensitiveFieldPolicy.RefusalMessage(sensitiveFocus)} Zero characters were typed.",
+                            isError: true, isDone: false, mutated: false);
+                    }
+
                     bool likelySensitive = UserFacingFormatter.IsSensitiveInputLabel(expectedFocus);
                     _overlay.ShowActionHud(
                         likelySensitive
@@ -1514,17 +1527,6 @@ public sealed class AgentController : IAgentController
                         return TextOutcome(
                             $"Dry Run (Overlay Only) active: previewed type_text ({previewText}) without injecting keystrokes.",
                             isError: false, isDone: false, mutated: false);
-                    }
-
-                    // Password and card fields are refused before any card could show the text.
-                    var liveFocus = await _uiAutomation.QueryLiveFocusSummaryAsync(ct);
-                    var sensitiveFocus = SensitiveFieldPolicy.Classify(liveFocus?.IsPassword == true, liveFocus?.Name, expectedFocus);
-                    if (sensitiveFocus != SensitiveFieldKind.None)
-                    {
-                        NoteSensitiveFieldSkipped(sensitiveFocus, "type_text");
-                        return TextOutcome(
-                            $"{SensitiveFieldPolicy.RefusalMessage(sensitiveFocus)} Zero characters were typed.",
-                            isError: true, isDone: false, mutated: false);
                     }
 
                     // When the send guard shows its card for this text, the data-leaving card is not shown as well.
@@ -1892,15 +1894,8 @@ public sealed class AgentController : IAgentController
                 {
                     string key = GetOptionalString(input, "key") ?? string.Empty;
                     EmitState(AgentRunState.Typing, dryRun);
-                    _overlay.ShowActionHud($"Key: {key}", dryRun ? OverlayAccent.DryRun : OverlayAccent.TypeOrKey);
 
-                    if (dryRun)
-                    {
-                        Log($"[DRY RUN] Would press key \"{key}\"");
-                        await Task.Delay(220, ct);
-                        return TextOutcome($"Dry Run (Overlay Only) active: skipped injecting key '{key}'.", isError: false, isDone: false, mutated: false);
-                    }
-
+                    // A key aimed at a password or card field is refused before it is shown, previewed or logged.
                     if (SensitiveFieldPolicy.KeyEntersText(key))
                     {
                         var focusNow = await _uiAutomation.QueryLiveFocusSummaryAsync(ct);
@@ -1910,6 +1905,15 @@ public sealed class AgentController : IAgentController
                             NoteSensitiveFieldSkipped(sensitiveFocus, "press_key");
                             return TextOutcome(SensitiveFieldPolicy.RefusalMessage(sensitiveFocus), isError: true, isDone: false, mutated: false);
                         }
+                    }
+
+                    _overlay.ShowActionHud($"Key: {key}", dryRun ? OverlayAccent.DryRun : OverlayAccent.TypeOrKey);
+
+                    if (dryRun)
+                    {
+                        Log($"[DRY RUN] Would press key \"{key}\"");
+                        await Task.Delay(220, ct);
+                        return TextOutcome($"Dry Run (Overlay Only) active: skipped injecting key '{key}'.", isError: false, isDone: false, mutated: false);
                     }
 
                     // One key press shows at most one card, strictest first: the terminal card, then the send guard,
