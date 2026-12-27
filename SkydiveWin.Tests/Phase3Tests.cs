@@ -292,7 +292,9 @@ public sealed class Phase3Tests
         var imageBlocks = turn1Content.Where(b => b?["type"]?.GetValue<string>() == "image").ToList();
         Assert.Equal(2, imageBlocks.Count); // Full-screen frame + fresh high-res selected region crop
 
-        string promptText = turn1Content[^1]!["text"]!.GetValue<string>();
+        // The user's request is the last block; Navigator's status and the screen content come just before it.
+        Assert.StartsWith(TrustBoundary.UserRequestMarker, turn1Content[^1]!["text"]!.GetValue<string>());
+        string promptText = turn1Content[^2]!["text"]!.GetValue<string>();
         Assert.Contains("User-selected focus area", promptText);
         Assert.Equal(1, overlay.ClearSelectedRegionCalls);
     }

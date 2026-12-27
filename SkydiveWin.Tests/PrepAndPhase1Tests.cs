@@ -398,18 +398,24 @@ public sealed class PrepAndPhase1Tests
         var msgs = req2["messages"]!.AsArray();
         Assert.Equal(3, msgs.Count);
 
-        // Moving cache breakpoint sits on newest user message, NOT earlier user message
+        // Moving cache breakpoint sits on the last block of the newest user message (the restated user request,
+        // which follows the tool result), NOT on the earlier user message
         Assert.Null(msgs[0]!["content"]!.AsArray()[^1]!["cache_control"]);
-        var toolResult = msgs[2]!["content"]!.AsArray()[0]!.AsObject();
-        Assert.Equal("ephemeral", toolResult["cache_control"]?["type"]?.GetValue<string>());
+        var newestUserContent = msgs[2]!["content"]!.AsArray();
+        Assert.Equal("tool_result", newestUserContent[0]!["type"]!.GetValue<string>());
+        var lastBlock = newestUserContent[^1]!.AsObject();
+        Assert.StartsWith(TrustBoundary.UserRequestMarker, lastBlock["text"]!.GetValue<string>());
+        Assert.Equal("ephemeral", lastBlock["cache_control"]?["type"]?.GetValue<string>());
 
         // Preserved thinking block in assistant turn
         Assert.Contains(msgs[1]!["content"]!.AsArray(), b => b?["type"]?.GetValue<string>() == "thinking");
 
         // Unchanged screen after denied mutation skips image while keeping UIA text
+        var toolResult = newestUserContent[0]!.AsObject();
         var trContent = toolResult["content"]!.AsArray();
         Assert.DoesNotContain(trContent, b => b?["type"]?.GetValue<string>() == "image");
-        Assert.Contains("Screenshot omitted", trContent[0]!["text"]!.GetValue<string>());
+        // The tool's own text and the turn's screen content are separate blocks inside the tool result.
+        Assert.Contains("Screenshot omitted", trContent[^1]!["text"]!.GetValue<string>());
         Assert.True(toolResult["is_error"]?.GetValue<bool>());
     }
 
@@ -469,15 +475,18 @@ public sealed class PrepAndPhase1Tests
         await controller.RunAsync("Multi tool check", dryRun: true, IntPtr.Zero, CancellationToken.None);
 
         var req2 = capturedPayloads[1];
-        var toolResults = req2["messages"]!.AsArray()[2]!["content"]!.AsArray();
+        var userBlocks = req2["messages"]!.AsArray()[2]!["content"]!.AsArray();
+        var toolResults = userBlocks.Where(b => b?["type"]?.GetValue<string>() == "tool_result").ToList();
         Assert.Equal(2, toolResults.Count);
 
         // First tool_result is plain text only (no image)
         Assert.True(toolResults[0]!["content"] is JsonValue);
 
-        // Last tool_result carries text + forced image + moving cache_control breakpoint
+        // Last tool_result carries text + forced image; the moving cache_control breakpoint sits on the
+        // restated user request, which is the last block of the message
         var lastTr = toolResults[1]!.AsObject();
-        Assert.Equal("ephemeral", lastTr["cache_control"]?["type"]?.GetValue<string>());
+        Assert.StartsWith(TrustBoundary.UserRequestMarker, userBlocks[^1]!["text"]!.GetValue<string>());
+        Assert.Equal("ephemeral", userBlocks[^1]!["cache_control"]?["type"]?.GetValue<string>());
         var lastContent = lastTr["content"]!.AsArray();
         Assert.Contains(lastContent, b => b?["type"]?.GetValue<string>() == "image");
     }

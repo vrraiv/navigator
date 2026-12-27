@@ -11,7 +11,29 @@ public sealed class InputService
 {
     private static readonly int InputStructSize = Marshal.SizeOf<NativeMethods.INPUT>();
 
+    private readonly bool _suppressed;
+    private int _suppressedEventCount;
+    private int _suppressedKeyDownCount;
+
     public static int NativeInputStructByteSize => InputStructSize;
+
+    public InputService()
+    {
+    }
+
+    private InputService(bool suppressed) => _suppressed = suppressed;
+
+    /// <summary>
+    /// Creates a service that sends nothing to Windows and only counts the events it would have sent. Tests use it so
+    /// that a failing safety check can never type or click on the machine running them.
+    /// </summary>
+    public static InputService CreateSuppressed() => new(suppressed: true);
+
+    /// <summary>Mouse and keyboard events withheld by a suppressed service. Always 0 on a real one.</summary>
+    public int SuppressedEventCount => Volatile.Read(ref _suppressedEventCount);
+
+    /// <summary>Key presses withheld by a suppressed service (key-down events only, so releasing modifiers is not counted).</summary>
+    public int SuppressedKeyDownCount => Volatile.Read(ref _suppressedKeyDownCount);
 
     public void MoveMouse(int physicalX, int physicalY)
     {
@@ -604,13 +626,13 @@ public sealed class InputService
         throw new ArgumentException($"Unsupported key token '{keyName}' in key combo.");
     }
 
-    private static void SendVirtualKeyTap(ushort vk, bool extended)
+    private void SendVirtualKeyTap(ushort vk, bool extended)
     {
         SendVirtualKey(vk, extended, keyUp: false);
         SendVirtualKey(vk, extended, keyUp: true);
     }
 
-    private static void SendVirtualKey(ushort vk, bool extended, bool keyUp)
+    private void SendVirtualKey(ushort vk, bool extended, bool keyUp)
     {
         uint flags = 0;
         if (extended)
@@ -656,10 +678,19 @@ public sealed class InputService
             }
         };
 
-    private static void SendInputs(params NativeMethods.INPUT[] inputs)
+    private void SendInputs(params NativeMethods.INPUT[] inputs)
     {
         if (inputs.Length == 0)
         {
+            return;
+        }
+
+        if (_suppressed)
+        {
+            Interlocked.Add(ref _suppressedEventCount, inputs.Length);
+            Interlocked.Add(
+                ref _suppressedKeyDownCount,
+                inputs.Count(i => i.type == NativeMethods.INPUT_KEYBOARD && (i.U.ki.dwFlags & NativeMethods.KEYEVENTF_KEYUP) == 0));
             return;
         }
 

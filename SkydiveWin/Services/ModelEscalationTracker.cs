@@ -76,6 +76,17 @@ public sealed class ModelEscalationTracker
         HasAttemptedEscalation = true;
     }
 
+    /// <summary>Navigator's own part of the hand-off. The user's request is restated separately every turn.</summary>
+    public string BuildHandoffSummary(string previousModel) =>
+        $"[Escalation handoff from {FormatFriendlyModelName(previousModel)} after {ConsecutiveStallTurns} stalled/failed attempts] "
+        + "Use the fresh screenshot and live UIA snapshot to choose a cleaner approach and finish the user's request.";
+
+    /// <summary>What earlier tools reported. It can quote file or screen text, so it is sent as content.</summary>
+    public string? BuildBlockerNotes() =>
+        _recentBlockers.Count == 0
+            ? null
+            : "Blockers reported during the earlier attempts:\n- " + string.Join("\n- ", _recentBlockers);
+
     public string BuildHandoffNote(string originalInstruction, string previousModel)
     {
         var sb = new StringBuilder();

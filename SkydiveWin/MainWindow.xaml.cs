@@ -1369,11 +1369,13 @@ public partial class MainWindow : Window
             AgentRunState.RunningCommand => dryRun ? "Previewing action" : "Working...",
             AgentRunState.Waiting => "Waiting...",
             AgentRunState.Stopped => "Stopped",
+            AgentRunState.NeedsApproval => "Needs your OK",
             _ => "Ready"
         };
 
         Color dot = state switch
         {
+            AgentRunState.NeedsApproval => Color.FromRgb(0xFA, 0xCC, 0x15),
             AgentRunState.Listening => Color.FromRgb(0xF4, 0x3F, 0x5E),
             AgentRunState.Transcribing => Color.FromRgb(0xF5, 0x9E, 0x0B),
             AgentRunState.Thinking => Color.FromRgb(0x38, 0xBD, 0xF8),

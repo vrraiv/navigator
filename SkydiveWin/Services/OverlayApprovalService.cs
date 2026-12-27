@@ -45,7 +45,21 @@ public sealed class OverlayApprovalService : IApprovalService
 
         try
         {
-            return await window.DecisionTask.ConfigureAwait(false);
+            ApprovalDecision decision = await window.DecisionTask.ConfigureAwait(false);
+            if (decision.Approved)
+            {
+                // Ctrl+Shift+Y approves while Ctrl and Shift are still down. Wait for them to come up, so that what
+                // Navigator does next is not turned into a shortcut. If they never come up, nothing is sent.
+                bool released = await ModifierKeyRelease
+                    .WaitAsync(ModifierKeyRelease.AnyModifierPhysicallyHeld, cancellationToken)
+                    .ConfigureAwait(false);
+                if (!released)
+                {
+                    return new ApprovalDecision(false, ModifierKeyRelease.StillHeldSource);
+                }
+            }
+
+            return decision;
         }
         finally
         {
