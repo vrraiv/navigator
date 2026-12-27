@@ -415,6 +415,22 @@ public sealed partial class InjectionGuardTests
         Assert.Equal(0, run.Input.SuppressedKeyDownCount);
     }
 
+    [Theory]
+    [InlineData("Ctrl+V")]
+    [InlineData("Enter")]
+    public async Task KeyPress_InAWebShell_AsksBecauseOfTheFocusedElement(string key)
+    {
+        // A cloud shell in a browser is a terminal that only the focused element reveals.
+        var run = await RunScenarioAsync(
+            [ToolUse("t", "press_key", $$"""{ "key": "{{key}}" }""")],
+            new FakeWindowProbe(Browser), approve: false,
+            uia: new FakeUia("chrome", "Cloud Shell", focusedName: "Terminal input"));
+
+        ApprovalRequest request = Assert.Single(run.Approvals);
+        Assert.Contains("terminal in Chrome", request.Title);
+        Assert.Equal(0, run.Input.SuppressedKeyDownCount);
+    }
+
     [Fact]
     public async Task OneKeyPress_ShowsOneCard_WhenTwoChecksApply()
     {
