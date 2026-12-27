@@ -88,8 +88,11 @@ dotnet test SkydiveWin.Tests\SkydiveWin.Tests.csproj -c Release
 # Run the native Win32/WPF/WebView2 self-verification suite
 SkydiveWin\bin\Release\net8.0-windows\Navigator.exe --verify-overlay
 
-# Launch Navigator
+# Launch Navigator directly from source
 dotnet run --project SkydiveWin -c Release
+
+# Or install a clickable binary to %LocalAppData%\Navigator\app\ + Desktop & Start Menu shortcuts
+.\scripts\install-local.ps1
 ```
 
 ---

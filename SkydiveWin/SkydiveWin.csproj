@@ -10,6 +10,7 @@
     <AssemblyName>Navigator</AssemblyName>
     <RootNamespace>SkydiveWin</RootNamespace>
     <Title>Navigator Desktop Agent</Title>
+    <ApplicationIcon>Assets\navigator.ico</ApplicationIcon>
   </PropertyGroup>
 
   <ItemGroup>

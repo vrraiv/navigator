@@ -184,7 +184,8 @@ public sealed class AppSettings
         var roots = new[]
         {
             Directory.GetCurrentDirectory(),
-            AppContext.BaseDirectory
+            AppContext.BaseDirectory,
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Navigator")
         };
 
         var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);

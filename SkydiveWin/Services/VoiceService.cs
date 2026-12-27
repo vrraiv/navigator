@@ -651,6 +651,7 @@ public sealed class VoiceService : IDisposable
             string? cudaEnv = Environment.GetEnvironmentVariable("CUDA_PATH");
             if (!string.IsNullOrWhiteSpace(cudaEnv))
             {
+                candidates.Add(Path.Combine(cudaEnv, "bin", "x64"));
                 candidates.Add(Path.Combine(cudaEnv, "bin"));
             }
 
@@ -662,6 +663,7 @@ public sealed class VoiceService : IDisposable
             {
                 foreach (string verDir in Directory.EnumerateDirectories(toolkitRoot, "v*").OrderByDescending(d => d, StringComparer.OrdinalIgnoreCase))
                 {
+                    candidates.Add(Path.Combine(verDir, "bin", "x64"));
                     candidates.Add(Path.Combine(verDir, "bin"));
                 }
             }
