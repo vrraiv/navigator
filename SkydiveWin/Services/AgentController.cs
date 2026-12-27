@@ -1561,8 +1561,11 @@ public sealed class AgentController : IAgentController
                                 isError: true, isDone: false, mutated: false);
                         }
                     }
-                    else if (!liveFocus.IsEditable)
+                    else if (!liveFocus.IsEditable
+                             && CommandSurfacePolicy.Classify(_windowProbe.GetForeground()).Kind != CommandSurfaceKind.Terminal)
                     {
+                        // A classic Command Prompt window reports its text area as a non-editable document, so a
+                        // terminal is let through here. The approval card below still decides whether to type.
                         Log($"type_text blocked: current focus {liveFocus.FormatShort()} is not editable.");
                         return TextOutcome(
                             $"Refused type_text: currently focused element is {liveFocus.FormatShort()}, which is not an editable text control. Use type_into_element(element_id, snapshot_id, text) or press Tab to focus an input first. Zero characters were typed.",
@@ -1742,6 +1745,18 @@ public sealed class AgentController : IAgentController
                         var underPointer = await _uiAutomation.HitTestPhysicalPointAsync(px, py, ct);
                         pointerHit = underPointer;
 
+                        // The live read is not enough by itself: in a real Chrome window it returns the whole page,
+                        // not the button under the pointer. So the turn's snapshot is consulted as well, and either
+                        // source can raise a card.
+                        UiElementInfo? snapshotHit = FindSnapshotElementAt(uiContext, mx, my);
+                        (string? Name, string? ControlType)[] labelSources =
+                        [
+                            (underPointer.Name, underPointer.ControlType),
+                            (snapshotHit?.Name, snapshotHit?.ControlType)
+                        ];
+                        var consequential = labelSources.FirstOrDefault(
+                            l => ConsequentialClickPolicy.Classify(l.Name, l.ControlType) != ConsequentialClickKind.None);
+
                         if (!sendGuardHandledClick && SendGuardPolicy.IsSendLabel(underPointer.Name) && IsMessagingContextNow(uiContext))
                         {
                             // A Send button that the snapshot missed still belongs to the send guard in a mail or chat app.
@@ -1759,7 +1774,7 @@ public sealed class AgentController : IAgentController
                         }
                         else
                         {
-                            var labelGuard = await CheckConsequentialClickGuardAsync(button, underPointer.Name, underPointer.ControlType, px, py, uiContext, ct);
+                            var labelGuard = await CheckConsequentialClickGuardAsync(button, consequential.Name, consequential.ControlType, px, py, uiContext, ct);
                             if (!labelGuard.Allowed)
                             {
                                 return TextOutcome(labelGuard.Note, isError: true, isDone: false, mutated: false);
@@ -2964,6 +2979,7 @@ public sealed class AgentController : IAgentController
         }
 
         Log($"Input guard: approved for {card.TargetName} ({decision.Source}).");
+        _inputService.ReleaseCommonModifiers();
         EmitActivity("Thanks \u2014 continuing.");
         _overlay.ShowActionHud("Continuing...", OverlayAccent.Annotation);
         return new CommandSurfaceDecision(true, true, string.Empty, window.RootHwnd);
@@ -3192,6 +3208,13 @@ public sealed class AgentController : IAgentController
 
         return decision;
     }
+
+    /// <summary>The smallest element in the turn's snapshot that contains the given point, in model coordinates.</summary>
+    private static UiElementInfo? FindSnapshotElementAt(ForegroundUiContext uiContext, int modelX, int modelY) =>
+        uiContext.Elements?
+            .Where(e => modelX >= e.X && modelX <= e.X + e.Width && modelY >= e.Y && modelY <= e.Y + e.Height)
+            .OrderBy(e => (long)e.Width * e.Height)
+            .FirstOrDefault();
 
     /// <summary>Asks before a click on a button whose label says it pays, grants a permission, deletes or submits.</summary>
     private Task<CommandSurfaceDecision> CheckConsequentialClickGuardAsync(
