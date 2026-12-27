@@ -13,6 +13,8 @@ Navigator is a native Windows 11 desktop assistant built with .NET 8 and WPF, in
   - `query_powershell`: AST-validated read-only queries with FileSystem-only runtime proxies, credential/token path denylist, and scrubbed child environment variables.
   - `recycle_files`: Moves unwanted files/shortcuts safely to the Windows Recycle Bin (fixed drives only, protected system/AppData roots, size/count caps).
   - `run_powershell_mutate`: Always requires explicit confirmation via a capture-excluded `ApprovalWindow` (`Ctrl+Shift+Y` / `Ctrl+Shift+N`, no timeout by default for scripts).
+- **Command-surface approval:** Typed text, key presses other than plain navigation, and clicks that run or paste are held for approval when they target a terminal, the Run dialog or a window running as administrator. The approval card shows the full text. The check reads the live window at the moment of input, has no setting to turn it off, and refuses when no approval prompt is available. It does not yet cover Start search or the Explorer address bar.
+- **Request and content separation:** The user's request is sent as its own last block on every turn, apart from the screenshot, the UI Automation snapshot and tool output. The system prompt treats everything else as content that can never set a new goal, and text that imitates the request marker is rewritten before it reaches the model. This lowers the chance that on-screen text steers the agent, but it cannot rule it out.
 - **Messaging Send Guard:** Detects mail/chat apps (Gmail, Outlook, Slack, Teams, Discord, etc.) and requires confirmation before `Enter`, `Ctrl+Enter`, `Alt+S`, embedded newlines, or clicking `Send`/`Post`/`Reply` buttons (3-minute default countdown).
 - **Tier-0 local fast path:** Common exact media/volume/window shortcuts execute locally in `<50ms` using zero API tokens.
 
@@ -82,7 +84,7 @@ Runtime defaults live in `SkydiveWin/appsettings.json`:
 # 1. Build Release (restores NuGet packages automatically on a fresh checkout)
 dotnet build SkydiveWin.sln -c Release
 
-# 2. Run the headless xUnit test suite (217 tests across Phases 1–7, overlays, escalation, and voice)
+# 2. Run the headless xUnit test suite (272 tests across Phases 1–7, overlays, escalation, and voice)
 dotnet test SkydiveWin.Tests\SkydiveWin.Tests.csproj -c Release
 
 # 3. Publish & install clickable Navigator.exe to %LocalAppData%\Navigator\app\

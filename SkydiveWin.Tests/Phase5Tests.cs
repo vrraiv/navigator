@@ -411,7 +411,9 @@ public sealed class Phase5Tests
         var userContent = capturedPayloads[0]["messages"]![0]!["content"]!.AsArray();
         // Full screenshot + 480x320 cursor crop + context text
         Assert.Equal(2, userContent.Count(b => b?["type"]?.GetValue<string>() == "image"));
-        string promptText = userContent[^1]!["text"]!.GetValue<string>();
+        // The user's request is the last block; Navigator's status and the screen content come just before it.
+        Assert.StartsWith(TrustBoundary.UserRequestMarker, userContent[^1]!["text"]!.GetValue<string>());
+        string promptText = userContent[^2]!["text"]!.GetValue<string>();
         Assert.Contains("Point & Ask cursor context", promptText);
         Assert.Contains("Equation (4)", promptText);
     }

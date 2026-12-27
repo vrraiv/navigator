@@ -51,6 +51,7 @@ public sealed class AgentController : IAgentController
     private readonly Func<RoutineDraft, CancellationToken, Task<RoutineDraft?>>? _confirmRoutineSaveAsync;
     private readonly ClaudeAgentClient _claudeClient;
     private readonly IApprovalService? _approvalService;
+    private readonly IWindowProbe _windowProbe;
     private readonly WindowFocusService _windowFocus;
     private readonly LocalFastPathService _fastPath;
     private readonly Func<string?> _apiKeyProvider;
@@ -92,9 +93,11 @@ public sealed class AgentController : IAgentController
         IArtifactPresenter? artifactPresenter = null,
         IScreenWatcherService? screenWatcher = null,
         IRoutineService? routineService = null,
-        Func<RoutineDraft, CancellationToken, Task<RoutineDraft?>>? confirmRoutineSaveAsync = null)
+        Func<RoutineDraft, CancellationToken, Task<RoutineDraft?>>? confirmRoutineSaveAsync = null,
+        IWindowProbe? windowProbe = null)
     {
         _settings = settings;
+        _windowProbe = windowProbe ?? new Win32WindowProbe();
         _screenCapture = screenCapture;
         _uiAutomation = uiAutomation;
         _inputService = inputService;
@@ -504,8 +507,7 @@ public sealed class AgentController : IAgentController
                     $"Snap #{uiContext.SnapshotId}: {uiContext.Elements.Count} controls in \"{Truncate(windowDesc, 32)}\"{focusShort}");
 
                 // 2. Prepare optional focus crop (selected area takes priority over Point & Ask cursor crop)
-                string statePrompt = BuildTurnContextText(
-                    instruction,
+                var (statePrompt, screenContent) = BuildTurnContextText(
                     turn,
                     totalTurnBudget,
                     dryRun,
@@ -596,8 +598,10 @@ public sealed class AgentController : IAgentController
                 int historyCountBeforeTurn = history.Count;
                 var pendingSnapshot = pendingToolResults.Select(x => JsonNode.Parse(x.ToJsonString())!.AsObject()).ToList();
 
+                // Navigator's own status and the screen content share one block. The user's request is always a separate
+                // block at the end of the message, so content from the screen or a tool can never sit beside it.
+                string observationText = TrustBoundary.ComposeObservation(statePrompt, screenContent);
                 var userContent = new JsonArray();
-                bool emitSiblingFollowUpInstruction = isFollowUpPrompt && isFirstTurnOfPrompt;
                 if (pendingToolResults.Count > 0)
                 {
                     bool deferMediaToSiblingBlocks = false;
@@ -617,7 +621,7 @@ public sealed class AgentController : IAgentController
                             {
                                 AttachObservationToToolResult(
                                     tr,
-                                    statePrompt,
+                                    observationText,
                                     includeImage ? frame.Base64Jpeg : null,
                                     extraImages);
                             }
@@ -639,17 +643,7 @@ public sealed class AgentController : IAgentController
                         userContent.Add(new JsonObject
                         {
                             ["type"] = "text",
-                            ["text"] = statePrompt
-                        });
-                    }
-                    else if (emitSiblingFollowUpInstruction)
-                    {
-                        // Keep the user's actual follow-up request outside tool_result so server-side
-                        // clear_tool_uses_20250919 clears old screenshots/UIA without erasing what the user asked.
-                        userContent.Add(new JsonObject
-                        {
-                            ["type"] = "text",
-                            ["text"] = $"User follow-up instruction: {instruction}"
+                            ["text"] = observationText
                         });
                     }
 
@@ -670,9 +664,16 @@ public sealed class AgentController : IAgentController
                     userContent.Add(new JsonObject
                     {
                         ["type"] = "text",
-                        ["text"] = statePrompt
+                        ["text"] = observationText
                     });
                 }
+
+                // Restated every turn, outside tool_result, so server-side clear_tool_uses_20250919 never erases it.
+                userContent.Add(new JsonObject
+                {
+                    ["type"] = "text",
+                    ["text"] = TrustBoundary.FormatUserRequest(instruction)
+                });
 
                 history.Add(new JsonObject
                 {
@@ -889,7 +890,7 @@ public sealed class AgentController : IAgentController
                     {
                         ["type"] = "tool_result",
                         ["tool_use_id"] = toolCall.Id,
-                        ["content"] = outcome.ContentNode
+                        ["content"] = TrustBoundary.NeutralizeToolContent(outcome.ContentNode)
                     };
 
                     if (outcome.IsError)
@@ -1184,6 +1185,12 @@ public sealed class AgentController : IAgentController
                                 isError: true, isDone: false, mutated: false);
                         }
 
+                        var clickSurface = await CheckClickCommandSurfaceGuardAsync(button, postPreview.PhysicalClickX, postPreview.PhysicalClickY, ct);
+                        if (!clickSurface.Allowed)
+                        {
+                            return TextOutcome(clickSurface.Note, isError: true, isDone: false, mutated: false);
+                        }
+
                         _inputService.ReleaseCommonModifiers();
                         Log($"{modPrefix}{button}-click element #{elementId} \"{resolved.ElementLabel}\" at live physical ({postPreview.PhysicalClickX}, {postPreview.PhysicalClickY})");
                         EmitActivity($"Clicking \"{Truncate(resolved.ElementLabel, 40)}\"");
@@ -1272,6 +1279,18 @@ public sealed class AgentController : IAgentController
                             isError: true, isDone: false, mutated: true, requestFreshScreenshot: true);
                     }
 
+                    // Ask before the focusing click when the target is a terminal, the Run dialog or an administrator window.
+                    var typeSurface = await CheckTypingCommandSurfaceGuardAsync(
+                        () => _windowProbe.GetAtPoint(postPreview.PhysicalClickX, postPreview.PhysicalClickY),
+                        resolved.ElementLabel,
+                        text,
+                        commit,
+                        ct);
+                    if (!typeSurface.Allowed)
+                    {
+                        return TextOutcome($"{typeSurface.Note} Zero characters were typed.", isError: true, isDone: false, mutated: false);
+                    }
+
                     // 1. Physical click to focus target element (temporarily hiding overlapping widgets with anchors preserved)
                     await using (await EvadeNavigatorWindowsAsync(postPreview.PhysicalClickX, postPreview.PhysicalClickY))
                     {
@@ -1307,6 +1326,16 @@ public sealed class AgentController : IAgentController
                         return TextOutcome(
                             $"Focus verification failed after clicking #{elementId} (\"{resolved.ElementLabel}\"): {focusCheck.Reason} ZERO characters were typed so the wrong field was not modified. (If an autocomplete popup or chip needs committing first, use press_key 'Tab', 'Enter', or 'Escape'). {abortTelemetry}",
                             isError: true, isDone: false, mutated: true, requestFreshScreenshot: true);
+                    }
+
+                    // The click may have landed somewhere other than the window approved above, so check where keys will go now.
+                    if (!typeSurface.WasApproved || _windowProbe.GetForeground().RootHwnd != typeSurface.WindowRoot)
+                    {
+                        typeSurface = await CheckTypingCommandSurfaceGuardAsync(_windowProbe.GetForeground, resolved.ElementLabel, text, commit, ct);
+                        if (!typeSurface.Allowed)
+                        {
+                            return TextOutcome($"{typeSurface.Note} Zero characters were typed.", isError: true, isDone: false, mutated: true, requestFreshScreenshot: true);
+                        }
                     }
 
                     // 3. Optional clear after focus is verified
@@ -1362,6 +1391,12 @@ public sealed class AgentController : IAgentController
                         }
 
                         await Task.Delay(45, ct);
+                        var commitSurface = await CheckCommitEnterCommandSurfaceGuardAsync(typeSurface, ct);
+                        if (!commitSurface.Allowed)
+                        {
+                            return TextOutcome($"Typed {typedChars} characters into #{elementId}, but did not press Enter. {commitSurface.Note}", isError: true, isDone: false, mutated: true, requestFreshScreenshot: true);
+                        }
+
                         await _inputService.PressKeyAsync("Enter", ct);
                     }
                     else if (commit == "tab")
@@ -1462,6 +1497,12 @@ public sealed class AgentController : IAgentController
                         }
                     }
 
+                    var typeSurface = await CheckTypingCommandSurfaceGuardAsync(_windowProbe.GetForeground, liveFocus?.Name, text, commit, ct);
+                    if (!typeSurface.Allowed)
+                    {
+                        return TextOutcome($"{typeSurface.Note} Zero characters were typed.", isError: true, isDone: false, mutated: false);
+                    }
+
                     IntPtr startFg = NativeMethods.GetRootWindow(NativeMethods.GetForegroundWindow());
                     bool focusIsSensitive = likelySensitive
                         || UserFacingFormatter.IsSensitiveInputLabel(liveFocus?.Name)
@@ -1498,6 +1539,12 @@ public sealed class AgentController : IAgentController
                         }
 
                         await Task.Delay(45, ct);
+                        var commitSurface = await CheckCommitEnterCommandSurfaceGuardAsync(typeSurface, ct);
+                        if (!commitSurface.Allowed)
+                        {
+                            return TextOutcome($"Typed {typedChars} characters, but did not press Enter. {commitSurface.Note}", isError: true, isDone: false, mutated: true, requestFreshScreenshot: true);
+                        }
+
                         await _inputService.PressKeyAsync("Enter", ct);
                     }
                     else if (commit == "tab")
@@ -1589,6 +1636,12 @@ public sealed class AgentController : IAgentController
 
                     // Auto-evade Navigator's own capture-excluded windows (temporarily hiding overlapping widgets without detaching anchors)
                     await using var widgetEvasionScope = await EvadeNavigatorWindowsAsync(px, py);
+
+                    var pointSurface = await CheckClickCommandSurfaceGuardAsync(button, px, py, ct);
+                    if (!pointSurface.Allowed)
+                    {
+                        return TextOutcome(pointSurface.Note, isError: true, isDone: false, mutated: false);
+                    }
 
                     // Guard 1: Per-point decision-time Z-order window stability & self-PID block
                     if (!VerifyWindowAtPointUnchanged(zOrderAtDecision, px, py, out string hwndDriftReason))
@@ -1727,6 +1780,12 @@ public sealed class AgentController : IAgentController
                         {
                             return TextOutcome(sendNote, isError: true, isDone: false, mutated: true, requestFreshScreenshot: true);
                         }
+                    }
+
+                    var keySurface = await CheckKeyCommandSurfaceGuardAsync(key, ct);
+                    if (!keySurface.Allowed)
+                    {
+                        return TextOutcome(keySurface.Note, isError: true, isDone: false, mutated: false);
                     }
 
                     Log($"Pressing key \"{key}\"");
@@ -2560,6 +2619,144 @@ public sealed class AgentController : IAgentController
         return (true, string.Empty);
     }
 
+    private readonly record struct CommandSurfaceDecision(bool Allowed, bool WasApproved, string Note, IntPtr WindowRoot)
+    {
+        public static readonly CommandSurfaceDecision NotNeeded = new(true, false, string.Empty, IntPtr.Zero);
+        public static CommandSurfaceDecision Refused(string note) => new(false, false, note, IntPtr.Zero);
+    }
+
+    /// <summary>
+    /// Asks the user before input reaches a terminal, the Run dialog or a window running as administrator. Text typed
+    /// there can run as a command, which would otherwise skip the approval that run_powershell_mutate always asks for.
+    /// There is no setting to turn this off, and it refuses when no approval prompt is available.
+    /// </summary>
+    private async Task<CommandSurfaceDecision> CheckCommandSurfaceGuardAsync(
+        Func<WindowProbeInfo> probe,
+        string? focusedElementName,
+        Func<CommandSurface, bool> needsApproval,
+        string cardTitle,
+        string cardText,
+        Func<CommandSurface, string> reason,
+        CancellationToken ct)
+    {
+        WindowProbeInfo window = probe();
+        CommandSurface surface = CommandSurfacePolicy.Classify(window, focusedElementName);
+        if (!surface.IsCommandSurface || !needsApproval(surface))
+        {
+            return CommandSurfaceDecision.NotNeeded;
+        }
+
+        if (_approvalService is null)
+        {
+            Log($"Command-surface guard blocked input to {surface.DisplayName}: no approval service configured.");
+            return CommandSurfaceDecision.Refused(
+                $"Blocked: input to {surface.DisplayName} needs the user's approval, and no approval prompt is available.");
+        }
+
+        _overlay.ShowActionHud($"Confirm input to {Truncate(surface.DisplayName, 36)}", OverlayAccent.DryRun);
+        EmitActivity($"Waiting for your approval to send input to {Truncate(surface.DisplayName, 44)}...");
+        Log($"Command-surface guard triggered for {surface.DisplayName}; awaiting user approval...");
+
+        var decision = await _approvalService.RequestApprovalAsync(
+            new ApprovalRequest(
+                Title: cardTitle,
+                RawCommand: cardText,
+                Reason: reason(surface),
+                TargetPaths: [surface.DisplayName],
+                IsReversible: false,
+                TimeoutSeconds: _settings.ApprovalTimeoutSeconds),
+            ct);
+
+        if (!decision.Approved)
+        {
+            Log($"Command-surface guard DENIED input to {surface.DisplayName} ({decision.Source}).");
+            EmitActivity("Action cancelled.");
+            return CommandSurfaceDecision.Refused(
+                $"The user declined input to {surface.DisplayName} ({decision.Source}). Do not retry it or reach the same result another way; ask the user or finish without it.");
+        }
+
+        // The card has no timeout by default, so the window can change while the user decides.
+        if (probe().RootHwnd != window.RootHwnd)
+        {
+            Log($"Command-surface guard: target window changed after approval for {surface.DisplayName}; nothing sent.");
+            return CommandSurfaceDecision.Refused(
+                "The user approved, but the target window changed while waiting, so nothing was sent. Re-observe the screen.");
+        }
+
+        Log($"Command-surface guard APPROVED input to {surface.DisplayName} ({decision.Source}).");
+        return new CommandSurfaceDecision(true, true, string.Empty, window.RootHwnd);
+    }
+
+    private Task<CommandSurfaceDecision> CheckTypingCommandSurfaceGuardAsync(
+        Func<WindowProbeInfo> probe,
+        string? focusedElementName,
+        string text,
+        string commit,
+        CancellationToken ct)
+    {
+        string thenEnter = commit == "enter" ? " and press Enter" : string.Empty;
+        string lineBreaks = SendGuardPolicy.TextContainsLineBreak(text) ? " Line breaks in the text act as Enter." : string.Empty;
+        return CheckCommandSurfaceGuardAsync(
+            probe,
+            focusedElementName,
+            _ => true,
+            "Review text before typing",
+            text,
+            surface => $"Navigator wants to type this into {surface.DisplayName}{thenEnter}. Text typed there can run as a command.{lineBreaks}",
+            ct);
+    }
+
+    private async Task<CommandSurfaceDecision> CheckKeyCommandSurfaceGuardAsync(string key, CancellationToken ct)
+    {
+        if (!CommandSurfacePolicy.KeyNeedsApproval(key))
+        {
+            return CommandSurfaceDecision.NotNeeded;
+        }
+
+        // Editors report a terminal pane only through the focused element, so ask UI Automation for it in those apps.
+        string? focusedName = null;
+        WindowProbeInfo foreground = _windowProbe.GetForeground();
+        if (!CommandSurfacePolicy.Classify(foreground).IsCommandSurface
+            && CommandSurfacePolicy.MayHostTerminalPane(foreground.ProcessName))
+        {
+            focusedName = (await _uiAutomation.QueryLiveFocusSummaryAsync(ct))?.Name;
+        }
+
+        return await CheckCommandSurfaceGuardAsync(
+            _windowProbe.GetForeground,
+            focusedName,
+            _ => true,
+            "Confirm key press",
+            $"Press {key}",
+            surface => $"This key press goes to {surface.DisplayName}. Navigator cannot show the command line it would run or paste, so check that window first.",
+            ct);
+    }
+
+    /// <summary>Enter after typed text: covered by the typing approval if the window is the same, otherwise checked afresh.</summary>
+    private async Task<CommandSurfaceDecision> CheckCommitEnterCommandSurfaceGuardAsync(CommandSurfaceDecision typingDecision, CancellationToken ct)
+    {
+        if (!typingDecision.WasApproved)
+        {
+            return await CheckKeyCommandSurfaceGuardAsync("Enter", ct);
+        }
+
+        return _windowProbe.GetForeground().RootHwnd == typingDecision.WindowRoot
+            ? typingDecision
+            : CommandSurfaceDecision.Refused("The window changed after typing, so Enter was not pressed. Re-observe the screen.");
+    }
+
+    private Task<CommandSurfaceDecision> CheckClickCommandSurfaceGuardAsync(string button, int physicalX, int physicalY, CancellationToken ct) =>
+        CheckCommandSurfaceGuardAsync(
+            () => _windowProbe.GetAtPoint(physicalX, physicalY),
+            focusedElementName: null,
+            surface => CommandSurfacePolicy.ClickNeedsApproval(surface, button),
+            "Confirm click",
+            $"{(button.Length > 0 ? button : "left")}-click at ({physicalX}, {physicalY})",
+            surface => surface.Kind == CommandSurfaceKind.RunDialog
+                ? "Clicking OK in the Run dialog runs whatever is in its box. Check the box first."
+                : $"Right-click pastes the clipboard into {surface.DisplayName}, and a pasted line break runs it. Check the clipboard first.",
+            ct);
+
     private async Task<IAsyncDisposable?> EvadeNavigatorWindowsAsync(int physicalX, int physicalY)
     {
         if (_evadeSelfWindowAsync is not null)
@@ -2900,16 +3097,21 @@ public sealed class AgentController : IAgentController
         }
 
         string existingText = toolResultObj["content"]?.GetValue<string>() ?? string.Empty;
-        var contentArr = new JsonArray
+        var contentArr = new JsonArray();
+        if (!string.IsNullOrWhiteSpace(existingText))
         {
-            new JsonObject
+            contentArr.Add(new JsonObject
             {
                 ["type"] = "text",
-                ["text"] = string.IsNullOrWhiteSpace(existingText)
-                    ? observationText
-                    : $"{existingText}\n\n{observationText}"
-            }
-        };
+                ["text"] = existingText
+            });
+        }
+
+        contentArr.Add(new JsonObject
+        {
+            ["type"] = "text",
+            ["text"] = observationText
+        });
 
         if (!string.IsNullOrEmpty(base64Jpeg))
         {
@@ -2942,8 +3144,7 @@ public sealed class AgentController : IAgentController
             }
         };
 
-    private static string BuildTurnContextText(
-        string instruction,
+    private static (string NavigatorStatus, string ScreenContent) BuildTurnContextText(
         int turn,
         int maxTurns,
         bool dryRun,
@@ -2968,14 +3169,18 @@ public sealed class AgentController : IAgentController
                         : $"Frame change since previous image: {frame.DiffFromPrevious:P2}.";
 
         string dims = $"{frame.ScaleMap.TargetWidth}x{frame.ScaleMap.TargetHeight}";
-        return $"""
-            User instruction: {instruction}
+        string navigatorStatus = $"""
             Turn: {turn}/{maxTurns}
             {modeNote}Screenshot coordinate space: {dims} (physical monitor {frame.ScaleMap.PhysicalWidth}x{frame.ScaleMap.PhysicalHeight}).
             {diffNote}
+            """;
+
+        string screenContent = $"""
             {ClaudeAgentClient.UiaSnapshotBlockPrefix}{uiContext.SnapshotId} — scaled to {dims}]
             {uiContext.ToCompactJson()}
             """;
+
+        return (navigatorStatus, screenContent);
     }
 
     private static string BuildDryRunResult(string toolName, int mx, int my) =>

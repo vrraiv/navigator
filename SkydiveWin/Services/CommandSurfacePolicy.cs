@@ -1,0 +1,161 @@
+namespace SkydiveWin.Services;
+
+public enum CommandSurfaceKind
+{
+    None,
+    Terminal,
+    RunDialog,
+    ElevatedWindow
+}
+
+/// <summary>What Windows reports about a top-level window. None of it comes from the page or app content.</summary>
+public sealed record WindowProbeInfo(
+    IntPtr RootHwnd,
+    string ProcessName,
+    string WindowClass,
+    string Title,
+    bool IsElevated,
+    bool HasRunDialogControl)
+{
+    public static readonly WindowProbeInfo None = new(IntPtr.Zero, string.Empty, string.Empty, string.Empty, false, false);
+}
+
+public sealed record CommandSurface(CommandSurfaceKind Kind, string DisplayName)
+{
+    public static readonly CommandSurface None = new(CommandSurfaceKind.None, string.Empty);
+    public bool IsCommandSurface => Kind != CommandSurfaceKind.None;
+}
+
+/// <summary>
+/// Decides when keyboard or mouse input could run a command without going through run_powershell_mutate:
+/// terminals, the Run dialog and windows running as administrator. Input there needs the user's approval.
+/// </summary>
+public static class CommandSurfacePolicy
+{
+    /// <summary>Control ID of the command box in the Explorer Run dialog. Unlike the dialog title, it is not localized.</summary>
+    public const int RunDialogComboBoxId = 12298;
+
+    private const string DialogWindowClass = "#32770";
+
+    private static readonly HashSet<string> TerminalProcesses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "windowsterminal", "wt", "openconsole", "conhost", "cmd", "powershell", "pwsh", "powershell_ise",
+        "wsl", "wslhost", "bash", "sh", "zsh", "fish", "nu", "git-bash", "mintty", "alacritty", "wezterm",
+        "wezterm-gui", "kitty", "hyper", "tabby", "terminus", "conemu", "conemu64", "conemuc", "conemuc64",
+        "cmder", "putty", "kitty_portable", "mobaxterm", "securecrt", "ubuntu", "debian", "fluent-terminal"
+    };
+
+    private static readonly HashSet<string> TerminalWindowClasses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS", "PseudoConsoleWindow", "mintty",
+        "VirtualConsoleClass", "PuTTY", "org.wezfurlong.wezterm"
+    };
+
+    /// <summary>Editors and IDEs with a built-in terminal pane, which only the focused element reveals.</summary>
+    private static readonly HashSet<string> TerminalPaneHosts = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "code", "code - insiders", "cursor", "windsurf", "devenv", "rider64", "idea64", "pycharm64", "webstorm64",
+        "clion64", "goland64", "phpstorm64", "rustrover64", "datagrip64", "studio64", "zed", "positron", "rstudio"
+    };
+
+    /// <summary>
+    /// Keys that cannot submit or paste anything, so they need no approval on a command surface.
+    /// Everything else does: an allow-list, because consoles accept many ways to run or paste a line.
+    /// </summary>
+    private static readonly HashSet<string> FreeKeyChords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "escape", "esc", "tab", "shift+tab", "up", "down", "left", "right", "home", "end",
+        "pageup", "pagedown", "pgup", "pgdn", "backspace", "back", "delete", "del",
+        "ctrl+c", "alt+tab", "alt+f4", "win", "win+d", "win+e", "win+m", "win+r", "win+s", "win+tab",
+        "win+up", "win+down", "win+left", "win+right"
+    };
+
+    /// <summary>
+    /// Classifies a window from what Windows reports about it. <paramref name="focusedElementName"/> comes from the
+    /// app, so it can only add a prompt (for example a terminal pane inside an editor), never remove one.
+    /// </summary>
+    public static CommandSurface Classify(WindowProbeInfo window, string? focusedElementName = null)
+    {
+        string process = NormalizeProcessName(window.ProcessName);
+
+        if (window.HasRunDialogControl
+            || (process == "explorer" && window.WindowClass == DialogWindowClass && window.Title.Trim().Equals("Run", StringComparison.OrdinalIgnoreCase)))
+        {
+            return new CommandSurface(CommandSurfaceKind.RunDialog, "the Run dialog");
+        }
+
+        if (TerminalProcesses.Contains(process) || TerminalWindowClasses.Contains(window.WindowClass))
+        {
+            string name = process.Length > 0 ? process : window.WindowClass;
+            return new CommandSurface(CommandSurfaceKind.Terminal, $"a terminal ({name})");
+        }
+
+        if (!string.IsNullOrWhiteSpace(focusedElementName)
+            && focusedElementName.TrimStart().StartsWith("terminal", StringComparison.OrdinalIgnoreCase))
+        {
+            string host = process.Length > 0 ? process : "this app";
+            return new CommandSurface(CommandSurfaceKind.Terminal, $"a terminal pane in {host}");
+        }
+
+        if (window.IsElevated)
+        {
+            string name = process.Length > 0 ? process : "unknown app";
+            return new CommandSurface(CommandSurfaceKind.ElevatedWindow, $"a window running as administrator ({name})");
+        }
+
+        return CommandSurface.None;
+    }
+
+    public static bool MayHostTerminalPane(string? processName) => TerminalPaneHosts.Contains(NormalizeProcessName(processName));
+
+    /// <summary>True when a key press on a command surface must be approved first.</summary>
+    public static bool KeyNeedsApproval(string? keyCombo) => !FreeKeyChords.Contains(NormalizeChord(keyCombo));
+
+    /// <summary>True when a click on this surface must be approved first.</summary>
+    public static bool ClickNeedsApproval(CommandSurface surface, string button) => surface.Kind switch
+    {
+        // Clicking OK runs whatever is in the box.
+        CommandSurfaceKind.RunDialog => true,
+        // Right-click pastes the clipboard into a console, and a pasted line break runs it.
+        CommandSurfaceKind.Terminal => button.Equals("right", StringComparison.OrdinalIgnoreCase),
+        _ => false
+    };
+
+    public static string NormalizeProcessName(string? processName)
+    {
+        string name = (processName ?? string.Empty).Trim();
+        return name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+            ? name[..^4].ToLowerInvariant()
+            : name.ToLowerInvariant();
+    }
+
+    private static string NormalizeChord(string? keyCombo)
+    {
+        var parts = (keyCombo ?? string.Empty)
+            .Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(p => p.ToLowerInvariant() switch
+            {
+                "control" or "lctrl" or "rctrl" => "ctrl",
+                "lshift" or "rshift" => "shift",
+                "menu" or "lalt" or "ralt" => "alt",
+                "windows" or "lwin" or "meta" or "super" or "cmd" => "win",
+                var other => other
+            })
+            .ToList();
+
+        if (parts.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        // Canonical modifier order, so "Shift+Ctrl+X" and "Ctrl+Shift+X" compare equal.
+        string[] modifierOrder = ["ctrl", "alt", "shift", "win"];
+        var keys = parts.Where(p => !modifierOrder.Contains(p)).ToList();
+        if (keys.Count == 0)
+        {
+            return string.Join('+', modifierOrder.Where(parts.Contains));
+        }
+
+        return string.Join('+', modifierOrder.Where(parts.Contains).Concat(keys));
+    }
+}
