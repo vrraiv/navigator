@@ -31,6 +31,39 @@ public static class PowerShellSafety
     public const long MaxRecycleItemBytes = 256L * 1024L * 1024L; // 256 MB cap to stay safely within Recycle Bin quota
     public const int MaxRecycleDirectoryEntries = 2000;
 
+    /// <summary>recycle_files asks first for more than this many items, or for any folder.</summary>
+    public const int RecycleApprovalThreshold = 3;
+
+    /// <summary>
+    /// Decides whether recycle_files must ask first, and builds the list shown on the approval card. A folder always
+    /// asks, because one path can hold thousands of files.
+    /// </summary>
+    public static (bool NeedsApproval, string Listing) DescribeRecycleForApproval(
+        IReadOnlyList<string> paths,
+        Func<string, bool>? isDirectory = null)
+    {
+        isDirectory ??= Directory.Exists;
+        bool anyFolder = false;
+        var lines = new List<string>(paths.Count);
+        foreach (string path in paths)
+        {
+            bool folder;
+            try
+            {
+                folder = isDirectory(path);
+            }
+            catch
+            {
+                folder = false;
+            }
+
+            anyFolder |= folder;
+            lines.Add(folder ? $"{path}  (folder and everything in it)" : path);
+        }
+
+        return (anyFolder || paths.Count > RecycleApprovalThreshold, string.Join("\n", lines));
+    }
+
     public static readonly string[] AllowedQueryCmdlets =
     [
         "Get-ChildItem",

@@ -14,7 +14,7 @@ namespace SkydiveWin.Tests;
 /// separation of the user's request from screen content. Every controller test uses a suppressed InputService, so
 /// nothing is ever typed or clicked on the machine running the tests, and each asserts that no input was attempted.
 /// </summary>
-public sealed class InjectionGuardTests
+public sealed partial class InjectionGuardTests
 {
     private static readonly WindowProbeInfo Terminal = new(new IntPtr(101), "WindowsTerminal", "CASCADIA_HOSTING_WINDOW_CLASS", "PowerShell", false, false);
     private static readonly WindowProbeInfo RunDialog = new(new IntPtr(102), "explorer", "#32770", "Ausführen", false, true);
@@ -607,6 +607,10 @@ public sealed class InjectionGuardTests
     {
         private readonly List<UiElementInfo> _elements = elements ?? [];
 
+        /// <summary>What UI Automation would report for the focused control and for resolved elements.</summary>
+        public bool PasswordField { get; init; }
+        public string ControlTypeUnderPointer { get; init; } = "Button";
+
         public Task<ForegroundUiContext> ExtractForegroundContextAsync(ScreenScaleMap scaleMap, IntPtr preferredFallbackWindow, CancellationToken cancellationToken) =>
             Task.FromResult(new ForegroundUiContext { SnapshotId = 1, ProcessName = process, WindowTitle = title, Elements = _elements });
 
@@ -615,16 +619,16 @@ public sealed class InjectionGuardTests
             UiElementInfo? match = _elements.FirstOrDefault(e => e.Id == elementId);
             return Task.FromResult(match is null
                 ? new ResolvedLiveElement(false, false, 0, 0, Rect.Empty, string.Empty, string.Empty, false, IntPtr.Zero, "Not found")
-                : new ResolvedLiveElement(true, false, match.X + match.Width / 2, match.Y + match.Height / 2, new Rect(match.X, match.Y, match.Width, match.Height), match.Name, match.ControlType, true, IntPtr.Zero, string.Empty));
+                : new ResolvedLiveElement(true, false, match.X + match.Width / 2, match.Y + match.Height / 2, new Rect(match.X, match.Y, match.Width, match.Height), match.Name, match.ControlType, true, IntPtr.Zero, string.Empty, IsPassword: PasswordField));
         }
 
         public Task<FocusVerificationResult> VerifyFocusAfterClickAsync(int snapshotId, int elementId, Rect clickedLivePhysicalBounds, int maxPollMs, CancellationToken ct) =>
             Task.FromResult(new FocusVerificationResult(true, null, "OK"));
         public Task<FocusedUiSummary?> QueryLiveFocusSummaryAsync(CancellationToken ct) =>
-            Task.FromResult<FocusedUiSummary?>(new FocusedUiSummary { ControlType = "Edit", Name = focusedName, IsEditable = true });
+            Task.FromResult<FocusedUiSummary?>(new FocusedUiSummary { ControlType = "Edit", Name = focusedName, IsEditable = true, IsPassword = PasswordField });
         public Task<string?> TryReadElementValueAsync(int snapshotId, int elementId, CancellationToken ct) => Task.FromResult<string?>(null);
         public Task<PointHitTestSummary> HitTestPhysicalPointAsync(int physicalX, int physicalY, CancellationToken ct) =>
-            Task.FromResult(new PointHitTestSummary(false, null, string.Empty, nameUnderPointer, Rect.Empty, false));
+            Task.FromResult(new PointHitTestSummary(false, null, ControlTypeUnderPointer, nameUnderPointer, Rect.Empty, false));
         public IntPtr ResolveTargetWindow(IntPtr preferredFallbackWindow) => preferredFallbackWindow;
     }
 }

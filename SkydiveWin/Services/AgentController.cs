@@ -52,6 +52,12 @@ public sealed class AgentController : IAgentController
     private readonly ClaudeAgentClient _claudeClient;
     private readonly IApprovalService? _approvalService;
     private readonly IWindowProbe _windowProbe;
+
+    // Set once query_powershell has returned local data in this conversation; the model still holds it in history.
+    private bool _threadReadLocalData;
+
+    // Windows the user has allowed typing into after such a read. Cleared on every new user request.
+    private readonly HashSet<IntPtr> _egressApprovedWindows = new();
     private readonly WindowFocusService _windowFocus;
     private readonly LocalFastPathService _fastPath;
     private readonly Func<string?> _apiKeyProvider;
@@ -158,6 +164,8 @@ public sealed class AgentController : IAgentController
         _threadPausedAtTurnLimit = false;
         _threadAnchorProcessName = string.Empty;
         _threadActiveModel = string.Empty;
+        _threadReadLocalData = false;
+        _egressApprovedWindows.Clear();
         _activeZoom = null;
         _motionAbortTracker = default;
         if (hadThread && !string.IsNullOrWhiteSpace(reason))
@@ -186,6 +194,12 @@ public sealed class AgentController : IAgentController
         }
 
         bool isFollowUp = _threadHistory is { Count: > 0 };
+        _egressApprovedWindows.Clear();
+        if (!isFollowUp)
+        {
+            _threadReadLocalData = false;
+        }
+
         var history = isFollowUp ? _threadHistory! : new List<JsonObject>();
         var pending = isFollowUp && _threadPendingToolResults is not null
             ? _threadPendingToolResults
@@ -1205,6 +1219,16 @@ public sealed class AgentController : IAgentController
                             return TextOutcome(clickSurface.Note, isError: true, isDone: false, mutated: false);
                         }
 
+                        if (!clickSurface.WasApproved)
+                        {
+                            var labelGuard = await CheckConsequentialClickGuardAsync(
+                                button, postPreview.ElementLabel, postPreview.ControlType, postPreview.PhysicalClickX, postPreview.PhysicalClickY, ct);
+                            if (!labelGuard.Allowed)
+                            {
+                                return TextOutcome(labelGuard.Note, isError: true, isDone: false, mutated: false);
+                            }
+                        }
+
                         _inputService.ReleaseCommonModifiers();
                         Log($"{modPrefix}{button}-click element #{elementId} \"{resolved.ElementLabel}\" at live physical ({postPreview.PhysicalClickX}, {postPreview.PhysicalClickY})");
                         EmitActivity($"Clicking \"{Truncate(resolved.ElementLabel, 40)}\"");
@@ -1242,6 +1266,15 @@ public sealed class AgentController : IAgentController
                             isError: true, isDone: false, mutated: true, requestFreshScreenshot: true);
                     }
 
+                    var sensitiveTarget = SensitiveFieldPolicy.Classify(resolved.IsPassword, resolved.ElementLabel);
+                    if (sensitiveTarget != SensitiveFieldKind.None)
+                    {
+                        Log($"type_into_element #{elementId} refused: {sensitiveTarget} field.");
+                        return TextOutcome(
+                            $"{SensitiveFieldPolicy.RefusalMessage(sensitiveTarget)} Zero characters were typed.",
+                            isError: true, isDone: false, mutated: false);
+                    }
+
                     string badge = $"Type -> #{elementId} {Truncate(resolved.ElementLabel, 22)}";
                     EmitState(AgentRunState.Typing, dryRun);
                     _overlay.ShowActionHud($"Typing into {Truncate(resolved.ElementLabel, 30)}", dryRun ? OverlayAccent.DryRun : OverlayAccent.TypeOrKey);
@@ -1263,12 +1296,15 @@ public sealed class AgentController : IAgentController
                             isError: false, isDone: false, mutated: false);
                     }
 
+                    // When the send guard shows its card for this text, the data-leaving card is not shown as well.
+                    bool newlineConfirmedBySendGuard = SendGuardPolicy.TextContainsLineBreak(text) && SendGuardWouldAsk(uiContext);
+
                     // Gate embedded newlines in messaging contexts before focusing/typing because TypeTextAsync maps \n/\r to Return.
                     if (SendGuardPolicy.TextContainsLineBreak(text))
                     {
                         var (newlineAllowed, sendNote) = await CheckSendGuardAsync(
                             "Enter (newline in text)",
-                            $"Type text with newline into #{elementId} '{resolved.ElementLabel}': \"{Truncate(text.Replace('\r', ' ').Replace('\n', ' '), 120)}\"",
+                            $"Type text with newline into #{elementId} '{resolved.ElementLabel}': \"{text.Replace('\r', ' ').Replace('\n', ' ')}\"",
                             uiContext,
                             ct);
                         if (!newlineAllowed)
@@ -1306,11 +1342,12 @@ public sealed class AgentController : IAgentController
 
                         // Ask before the focusing click when the target is a terminal, the Run dialog or an administrator
                         // window. This runs after Navigator's own windows have moved aside, so the point shows the real target.
-                        typeSurface = await CheckTypingCommandSurfaceGuardAsync(
+                        typeSurface = await CheckTypingGuardsAsync(
                             () => _windowProbe.GetAtPoint(postPreview.PhysicalClickX, postPreview.PhysicalClickY),
                             resolved.ElementLabel,
                             text,
                             commit,
+                            skipEgressCard: newlineConfirmedBySendGuard,
                             ct);
                         if (!typeSurface.Allowed)
                         {
@@ -1344,10 +1381,20 @@ public sealed class AgentController : IAgentController
                             isError: true, isDone: false, mutated: true, requestFreshScreenshot: true);
                     }
 
+                    // The field that actually took focus may differ from the one resolved before the click.
+                    var sensitiveFocus = SensitiveFieldPolicy.Classify(focusCheck.ActualFocus?.IsPassword == true, focusCheck.ActualFocus?.Name);
+                    if (sensitiveFocus != SensitiveFieldKind.None)
+                    {
+                        Log($"type_into_element #{elementId} refused after focus: {sensitiveFocus} field.");
+                        return TextOutcome(
+                            $"{SensitiveFieldPolicy.RefusalMessage(sensitiveFocus)} Zero characters were typed.",
+                            isError: true, isDone: false, mutated: true, requestFreshScreenshot: true);
+                    }
+
                     // The click may have landed somewhere other than the window approved above, so check where keys will go now.
                     if (!typeSurface.WasApproved || _windowProbe.GetForeground().RootHwnd != typeSurface.WindowRoot)
                     {
-                        typeSurface = await CheckTypingCommandSurfaceGuardAsync(_windowProbe.GetForeground, resolved.ElementLabel, text, commit, ct);
+                        typeSurface = await CheckTypingGuardsAsync(_windowProbe.GetForeground, resolved.ElementLabel, text, commit, newlineConfirmedBySendGuard, ct);
                         if (!typeSurface.Allowed)
                         {
                             return TextOutcome($"{typeSurface.Note} Zero characters were typed.", isError: true, isDone: false, mutated: true, requestFreshScreenshot: true);
@@ -1396,11 +1443,13 @@ public sealed class AgentController : IAgentController
 
                     if (commit == "enter")
                     {
-                        var (enterAllowed, sendNote) = await CheckSendGuardAsync(
-                            "Enter",
-                            $"Type \"{Truncate(text, 120)}\" into #{elementId} '{resolved.ElementLabel}' + Enter",
-                            uiContext,
-                            ct);
+                        var (enterAllowed, sendNote) = typeSurface.WasApproved
+                            ? (true, string.Empty)
+                            : await CheckSendGuardAsync(
+                                "Enter",
+                                $"Type \"{Truncate(text, 120)}\" into #{elementId} '{resolved.ElementLabel}' + Enter",
+                                uiContext,
+                                ct);
                         if (!enterAllowed)
                         {
                             return TextOutcome($"Typed {typedChars} characters into #{elementId}, but {sendNote}", isError: true, isDone: false, mutated: true, requestFreshScreenshot: true);
@@ -1452,19 +1501,25 @@ public sealed class AgentController : IAgentController
 
                     if (dryRun)
                     {
-                        Log($"[DRY RUN] Would type \"{Truncate(text, 40)}\" into current focus (expected={expectedFocus ?? "any"}, commit={commit})");
+                        string previewText = SensitiveFieldPolicy.Classify(false, expectedFocus) == SensitiveFieldKind.None
+                            ? $"\"{Truncate(text, 40)}\""
+                            : "[masked]";
+                        Log($"[DRY RUN] Would type {previewText} into current focus (expected={expectedFocus ?? "any"}, commit={commit})");
                         await Task.Delay(220, ct);
                         return TextOutcome(
-                            $"Dry Run (Overlay Only) active: previewed type_text (\"{Truncate(text, 40)}\") without injecting keystrokes.",
+                            $"Dry Run (Overlay Only) active: previewed type_text ({previewText}) without injecting keystrokes.",
                             isError: false, isDone: false, mutated: false);
                     }
+
+                    // When the send guard shows its card for this text, the data-leaving card is not shown as well.
+                    bool newlineConfirmedBySendGuard = SendGuardPolicy.TextContainsLineBreak(text) && SendGuardWouldAsk(uiContext);
 
                     // Gate embedded newlines in messaging contexts before typing because TypeTextAsync maps \n/\r to Return.
                     if (SendGuardPolicy.TextContainsLineBreak(text))
                     {
                         var (newlineAllowed, sendNote) = await CheckSendGuardAsync(
                             "Enter (newline in text)",
-                            $"Type text with newline: \"{Truncate(text.Replace('\r', ' ').Replace('\n', ' '), 120)}\"",
+                            $"Type text with newline: \"{text.Replace('\r', ' ').Replace('\n', ' ')}\"",
                             uiContext,
                             ct);
                         if (!newlineAllowed)
@@ -1513,7 +1568,16 @@ public sealed class AgentController : IAgentController
                         }
                     }
 
-                    var typeSurface = await CheckTypingCommandSurfaceGuardAsync(_windowProbe.GetForeground, liveFocus?.Name, text, commit, ct);
+                    var sensitiveFocus = SensitiveFieldPolicy.Classify(liveFocus?.IsPassword == true, liveFocus?.Name, expectedFocus);
+                    if (sensitiveFocus != SensitiveFieldKind.None)
+                    {
+                        Log($"type_text refused: {sensitiveFocus} field.");
+                        return TextOutcome(
+                            $"{SensitiveFieldPolicy.RefusalMessage(sensitiveFocus)} Zero characters were typed.",
+                            isError: true, isDone: false, mutated: false);
+                    }
+
+                    var typeSurface = await CheckTypingGuardsAsync(_windowProbe.GetForeground, liveFocus?.Name, text, commit, newlineConfirmedBySendGuard, ct);
                     if (!typeSurface.Allowed)
                     {
                         return TextOutcome($"{typeSurface.Note} Zero characters were typed.", isError: true, isDone: false, mutated: false);
@@ -1548,7 +1612,9 @@ public sealed class AgentController : IAgentController
 
                     if (commit == "enter")
                     {
-                        var (enterAllowed, sendNote) = await CheckSendGuardAsync("Enter", $"Type \"{Truncate(text, 120)}\" + Enter", uiContext, ct);
+                        var (enterAllowed, sendNote) = typeSurface.WasApproved
+                            ? (true, string.Empty)
+                            : await CheckSendGuardAsync("Enter", $"Type \"{Truncate(text, 120)}\" + Enter", uiContext, ct);
                         if (!enterAllowed)
                         {
                             return TextOutcome($"Typed {typedChars} characters into field, but {sendNote}", isError: true, isDone: false, mutated: true, requestFreshScreenshot: true);
@@ -1657,6 +1723,17 @@ public sealed class AgentController : IAgentController
                     if (!pointSurface.Allowed)
                     {
                         return TextOutcome(pointSurface.Note, isError: true, isDone: false, mutated: false);
+                    }
+
+                    if (!pointSurface.WasApproved && button != "right" && _settings.GateConsequentialClicks)
+                    {
+                        // Read the label now, under the pointer, so that buttons missing from the turn's snapshot are covered.
+                        var underPointer = await _uiAutomation.HitTestPhysicalPointAsync(px, py, ct);
+                        var labelGuard = await CheckConsequentialClickGuardAsync(button, underPointer.Name, underPointer.ControlType, px, py, ct);
+                        if (!labelGuard.Allowed)
+                        {
+                            return TextOutcome(labelGuard.Note, isError: true, isDone: false, mutated: false);
+                        }
                     }
 
                     // Guard 1: Per-point decision-time Z-order window stability & self-PID block
@@ -1787,6 +1864,17 @@ public sealed class AgentController : IAgentController
                         Log($"[DRY RUN] Would press key \"{key}\"");
                         await Task.Delay(220, ct);
                         return TextOutcome($"Dry Run (Overlay Only) active: skipped injecting key '{key}'.", isError: false, isDone: false, mutated: false);
+                    }
+
+                    if (SensitiveFieldPolicy.KeyEntersText(key))
+                    {
+                        var focusNow = await _uiAutomation.QueryLiveFocusSummaryAsync(ct);
+                        var sensitiveFocus = SensitiveFieldPolicy.Classify(focusNow?.IsPassword == true, focusNow?.Name);
+                        if (sensitiveFocus != SensitiveFieldKind.None)
+                        {
+                            Log($"press_key refused: {sensitiveFocus} field.");
+                            return TextOutcome(SensitiveFieldPolicy.RefusalMessage(sensitiveFocus), isError: true, isDone: false, mutated: false);
+                        }
                     }
 
                     if (SendGuardPolicy.IsSendKeyCombo(key))
@@ -2424,6 +2512,10 @@ public sealed class AgentController : IAgentController
                             : $"ExitCode={exec.ExitCode}.";
 
                     Log($"PowerShell query finished ({statusNote} {exec.Output.Length} chars).");
+                    if (!exec.RejectedByPolicy && !string.IsNullOrWhiteSpace(exec.Output))
+                    {
+                        _threadReadLocalData = true;
+                    }
                     bool isErr = exec.RejectedByPolicy || exec.TimedOut || exec.ExitCode != 0;
                     string body = string.IsNullOrWhiteSpace(exec.Output) ? $"{statusNote} (no output)" : $"{statusNote}\n{exec.Output}";
                     return TextOutcome(body, isError: isErr, isDone: false, mutated: false);
@@ -2445,6 +2537,33 @@ public sealed class AgentController : IAgentController
                     {
                         Log($"[DRY RUN] Would recycle {paths.Count} item(s) ({reason}): {Truncate(string.Join(", ", paths), 120)}");
                         return TextOutcome($"Dry Run (Overlay Only) active: would move {paths.Count} item(s) to the Recycle Bin.", isError: false, isDone: false, mutated: false);
+                    }
+
+                    var (recycleNeedsApproval, recycleListing) = PowerShellSafety.DescribeRecycleForApproval(paths);
+                    if (recycleNeedsApproval)
+                    {
+                        if (_approvalService is null)
+                        {
+                            Log($"Denied recycle of {paths.Count} item(s): no interactive approval service configured.");
+                            return TextOutcome("Action denied: recycling a folder or more than a few items needs the user's approval, and no approval prompt is available.", isError: true, isDone: false, mutated: false);
+                        }
+
+                        EmitActivity($"Waiting for your approval to recycle {paths.Count} {(paths.Count == 1 ? "item" : "items")}...");
+                        var recycleDecision = await _approvalService.RequestApprovalAsync(
+                            new ApprovalRequest(
+                                Title: paths.Count == 1 ? "Move this folder to the Recycle Bin?" : $"Move {paths.Count} items to the Recycle Bin?",
+                                RawCommand: recycleListing,
+                                Reason: $"{reason} Items can be restored from the Recycle Bin.",
+                                TargetPaths: paths,
+                                IsReversible: true,
+                                TimeoutSeconds: _settings.ApprovalTimeoutSeconds),
+                            ct);
+                        if (!recycleDecision.Approved)
+                        {
+                            Log($"Recycle of {paths.Count} item(s) DENIED ({recycleDecision.Source}).");
+                            EmitActivity("Action cancelled.");
+                            return TextOutcome($"The user declined to recycle these items ({recycleDecision.Source}). Nothing was moved. Do not retry without asking.", isError: true, isDone: false, mutated: false);
+                        }
                     }
 
                     Log($"Recycling {paths.Count} item(s) ({reason})...");
@@ -2580,6 +2699,23 @@ public sealed class AgentController : IAgentController
         }
     }
 
+    /// <summary>True when <see cref="CheckSendGuardAsync"/> would show its card for a send action right now.</summary>
+    private bool SendGuardWouldAsk(ForegroundUiContext uiContext)
+    {
+        if (!_settings.GateMessagingSend)
+        {
+            return false;
+        }
+
+        if (SendGuardPolicy.IsMessagingContext(uiContext.ProcessName, uiContext.WindowTitle, out _))
+        {
+            return true;
+        }
+
+        var (liveProc, liveTitle) = QueryLiveForegroundProcessAndTitle();
+        return SendGuardPolicy.IsMessagingContext(liveProc, liveTitle, out _);
+    }
+
     private async Task<(bool Allowed, string Note)> CheckSendGuardAsync(
         string keyCombo,
         string actionDescription,
@@ -2663,33 +2799,51 @@ public sealed class AgentController : IAgentController
             return CommandSurfaceDecision.NotNeeded;
         }
 
+        return await RequestWindowApprovalAsync(
+            probe, window, surface.DisplayName, cardTitle, cardText, reason(surface), _settings.ApprovalTimeoutSeconds, ct);
+    }
+
+    /// <summary>
+    /// The one place that shows an approval card for input aimed at a window: it refuses when no prompt is available,
+    /// and after approval it confirms that the target window is still the same one. Every input guard goes through it.
+    /// </summary>
+    private async Task<CommandSurfaceDecision> RequestWindowApprovalAsync(
+        Func<WindowProbeInfo> probe,
+        WindowProbeInfo window,
+        string targetName,
+        string cardTitle,
+        string cardText,
+        string reason,
+        int timeoutSeconds,
+        CancellationToken ct)
+    {
         if (_approvalService is null)
         {
-            Log($"Command-surface guard blocked input to {surface.DisplayName}: no approval service configured.");
+            Log($"Input guard blocked input to {targetName}: no approval service configured.");
             return CommandSurfaceDecision.Refused(
-                $"Blocked: input to {surface.DisplayName} needs the user's approval, and no approval prompt is available.");
+                $"Blocked: input to {targetName} needs the user's approval, and no approval prompt is available.");
         }
 
-        _overlay.ShowActionHud($"Confirm input to {Truncate(surface.DisplayName, 36)}", OverlayAccent.DryRun);
-        EmitActivity($"Waiting for your approval to send input to {Truncate(surface.DisplayName, 44)}...");
-        Log($"Command-surface guard triggered for {surface.DisplayName}; awaiting user approval...");
+        _overlay.ShowActionHud($"Confirm input to {Truncate(targetName, 36)}", OverlayAccent.DryRun);
+        EmitActivity($"Waiting for your approval to send input to {Truncate(targetName, 44)}...");
+        Log($"Input guard triggered for {targetName}; awaiting user approval...");
 
         var decision = await _approvalService.RequestApprovalAsync(
             new ApprovalRequest(
                 Title: cardTitle,
                 RawCommand: cardText,
-                Reason: reason(surface),
-                TargetPaths: [surface.DisplayName],
+                Reason: reason,
+                TargetPaths: [targetName],
                 IsReversible: false,
-                TimeoutSeconds: _settings.ApprovalTimeoutSeconds),
+                TimeoutSeconds: timeoutSeconds),
             ct);
 
         if (!decision.Approved)
         {
-            Log($"Command-surface guard DENIED input to {surface.DisplayName} ({decision.Source}).");
+            Log($"Input guard DENIED input to {targetName} ({decision.Source}).");
             EmitActivity("Action cancelled.");
             return CommandSurfaceDecision.Refused(
-                $"The user declined input to {surface.DisplayName} ({decision.Source}). Do not retry it or reach the same result another way; ask the user or finish without it.");
+                $"The user declined input to {targetName} ({decision.Source}). Do not retry it or reach the same result another way; ask the user or finish without it.");
         }
 
         // The card has no timeout by default, so the window can change while the user decides. The card itself may
@@ -2707,13 +2861,90 @@ public sealed class AgentController : IAgentController
 
         if (!sameWindow)
         {
-            Log($"Command-surface guard: target window changed after approval for {surface.DisplayName}; nothing sent.");
+            Log($"Input guard: target window changed after approval for {targetName}; nothing sent.");
             return CommandSurfaceDecision.Refused(
                 "The user approved, but the target window changed while waiting, so nothing was sent. Re-observe the screen.");
         }
 
-        Log($"Command-surface guard APPROVED input to {surface.DisplayName} ({decision.Source}).");
+        Log($"Input guard APPROVED input to {targetName} ({decision.Source}).");
         return new CommandSurfaceDecision(true, true, string.Empty, window.RootHwnd);
+    }
+
+    /// <summary>
+    /// The checks for typed text, strictest first, so that one action shows at most one card: the command-surface
+    /// card, then the card for text that may carry local file data out through a browser or a mail or chat app.
+    /// </summary>
+    private async Task<CommandSurfaceDecision> CheckTypingGuardsAsync(
+        Func<WindowProbeInfo> probe,
+        string? focusedElementName,
+        string text,
+        string commit,
+        bool skipEgressCard,
+        CancellationToken ct)
+    {
+        var surfaceDecision = await CheckTypingCommandSurfaceGuardAsync(probe, focusedElementName, text, commit, ct);
+        if (!surfaceDecision.Allowed || surfaceDecision.WasApproved || skipEgressCard || !_threadReadLocalData)
+        {
+            return surfaceDecision;
+        }
+
+        WindowProbeInfo window = probe();
+        if (!EgressPolicy.IsEgressSink(window.ProcessName, out string sink) || _egressApprovedWindows.Contains(window.RootHwnd))
+        {
+            return surfaceDecision;
+        }
+
+        string thenEnter = commit == "enter" ? " and press Enter" : string.Empty;
+        string lineBreaks = SendGuardPolicy.TextContainsLineBreak(text) ? " Line breaks in the text act as Enter." : string.Empty;
+        var egressDecision = await RequestWindowApprovalAsync(
+            probe,
+            window,
+            sink,
+            "Review text before it leaves this PC",
+            text,
+            $"Navigator read local files earlier in this conversation, and now wants to type this into {sink}{thenEnter}.{lineBreaks} Approving also allows further typing into this window for the rest of this request.",
+            _settings.ApprovalTimeoutSeconds,
+            ct);
+        if (egressDecision.WasApproved)
+        {
+            _egressApprovedWindows.Add(window.RootHwnd);
+        }
+
+        return egressDecision;
+    }
+
+    /// <summary>Asks before a click on a button whose label says it pays, grants a permission, deletes or submits.</summary>
+    private Task<CommandSurfaceDecision> CheckConsequentialClickGuardAsync(
+        string button,
+        string? label,
+        string? controlType,
+        int physicalX,
+        int physicalY,
+        CancellationToken ct)
+    {
+        if (!_settings.GateConsequentialClicks || button == "right")
+        {
+            return Task.FromResult(CommandSurfaceDecision.NotNeeded);
+        }
+
+        ConsequentialClickKind kind = ConsequentialClickPolicy.Classify(label, controlType);
+        if (kind == ConsequentialClickKind.None)
+        {
+            return Task.FromResult(CommandSurfaceDecision.NotNeeded);
+        }
+
+        Func<WindowProbeInfo> probe = () => _windowProbe.GetAtPoint(physicalX, physicalY);
+        WindowProbeInfo window = probe();
+        string app = string.IsNullOrWhiteSpace(window.ProcessName) ? "this app" : CommandSurfacePolicy.NormalizeProcessName(window.ProcessName);
+        return RequestWindowApprovalAsync(
+            probe,
+            window,
+            $"the \"{Truncate(label ?? string.Empty, 40)}\" button in {app}",
+            "Confirm click",
+            $"Click \"{label}\" in {app}",
+            $"{ConsequentialClickPolicy.Describe(kind)} The label comes from the app itself, so check the window before approving.",
+            _settings.SendGuardTimeoutSeconds,
+            ct);
     }
 
     private Task<CommandSurfaceDecision> CheckTypingCommandSurfaceGuardAsync(

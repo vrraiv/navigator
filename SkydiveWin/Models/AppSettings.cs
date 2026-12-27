@@ -35,6 +35,7 @@ public sealed class AppSettings
     public bool SmoothCursorGlide { get; set; } = true;
     public int CursorGlideMs { get; set; } = 110;
     public bool GateMessagingSend { get; set; } = true;
+    public bool GateConsequentialClicks { get; set; } = true;
     public bool StartMinimizedToTray { get; set; } = false;
     public int ThreadIdleResetMinutes { get; set; } = 15;
     public int StreamIdleTimeoutSeconds { get; set; } = 90;

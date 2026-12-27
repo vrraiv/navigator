@@ -64,6 +64,11 @@ public sealed class FocusedUiSummary
     [JsonPropertyName("isEditable")]
     public bool IsEditable { get; init; }
 
+    /// <summary>What UI Automation reports for the control, such as a web input of type "password".</summary>
+    [JsonPropertyName("isPassword")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool IsPassword { get; init; }
+
     public string FormatShort()
     {
         string rolePart = !string.IsNullOrWhiteSpace(Role) && !Role.Equals(ControlType, StringComparison.OrdinalIgnoreCase)
@@ -116,7 +121,8 @@ public sealed record ResolvedLiveElement(
     string ControlType,
     bool IsEditable,
     IntPtr TargetWindowHwnd,
-    string ErrorOrOcclusionReason);
+    string ErrorOrOcclusionReason,
+    bool IsPassword = false);
 
 public sealed record FocusVerificationResult(
     bool Verified,
@@ -762,7 +768,8 @@ public sealed class UiAutomationService : IUiAutomationService
             tracked.ControlType,
             tracked.IsEditable,
             tracked.TargetWindowHwnd,
-            string.Empty);
+            string.Empty,
+            IsPassword: SafeIsPassword(liveEl));
     }
 
     private FocusVerificationResult CheckFocusMatchesTargetOnMta(TrackedUiElement tracked, Rect clickedLiveBounds)
@@ -1664,8 +1671,21 @@ public sealed class UiAutomationService : IUiAutomationService
             ControlType = ctName,
             Role = string.IsNullOrWhiteSpace(role) ? null : role,
             Name = name,
-            IsEditable = editable
+            IsEditable = editable,
+            IsPassword = SafeIsPassword(focused)
         };
+    }
+
+    private static bool SafeIsPassword(AutomationElement element)
+    {
+        try
+        {
+            return element.Current.IsPassword;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private static bool IsControlEditable(ControlType? ct, string roleLower, AutomationElement element)

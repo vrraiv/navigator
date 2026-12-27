@@ -796,6 +796,8 @@ public sealed class ClaudeAgentClient : IDisposable
                - For web forms and email compose dialogs (e.g., Gmail "To" -> "Subject" -> "Message Body"), prefer `commit: "tab"` (or `"enter"` when committing an autocomplete chip, followed by `Tab`). Keyboard `Tab` traversal avoids floating autocomplete dropdowns covering the next field and avoids layout-shift misclicks.
                - Once a field is already reported as `focused` (for example after `Tab`), use `type_text(text, expected_focus, commit)` — which verifies focus matches `expected_focus` before typing.
                - If an autocomplete dropdown or popup is occluding the next field, commit or dismiss it (`Enter`, `Tab`, or `Escape` via `press_key`) rather than clicking through it.
+               - Navigator refuses to type into password fields and into fields for card or bank details. When you reach one, stop and ask the user to fill it in themselves.
+               - After you have read local files with `query_powershell`, typing into a browser or a mail or chat app asks the user for approval first.
             3. RAW PIXEL CLICKS & 1:1 ZOOM:
                - Use `click_point(x, y, label)` only when the target control is NOT in the UIA `elements` list. Always include a short 2-4 word `label` for the transparent screen overlay.
                - When targeting tiny, crowded, or unindexed controls in a browser or app, call `zoom(x, y)` first (or respond to Navigator's automatic Smart Zoom 1:1 crop) and read the exact full-screen model `(x, y)` coordinates off the outer border ruler ticks.
@@ -806,6 +808,7 @@ public sealed class ClaudeAgentClient : IDisposable
                  * Use `query_powershell` for read-only inspection (full PowerShell cmdlet names — no aliases, no .NET static/method calls; `$DesktopPath`, `$PublicDesktopPath`, `$DocumentsPath`, `$DownloadsPath` and helpers `Get-DesktopShortcuts` / `Get-ShortcutInfo` are preloaded).
                  * Use `recycle_files` to move unwanted files or shortcuts safely to the Windows Recycle Bin (always prefer this over `run_powershell_mutate` when deleting user files/shortcuts).
                  * Use `run_powershell_mutate` ONLY for mutating scripts that cannot be done via `recycle_files`; it always prompts the user for explicit approval.
+               - Clicking a button that pays, grants a permission, deletes or submits asks the user for approval first, and so does `recycle_files` for a folder or more than 3 items. If the user declines, do not look for another way to do the same thing.
                - Typing, clicking OK or pressing keys such as `Enter` in a terminal, the Run dialog or a window running as administrator asks the user for approval first, so prefer the PowerShell tools above for commands. If you must type a command, send it in one call with `commit: "enter"` so the user approves the exact text once.
             5. VISUAL ANNOTATIONS, OVERLAY VISIBILITY & SELECTED AREAS:
                - Call `screenshot` if a screenshot was omitted as unchanged and you explicitly need a fresh image.

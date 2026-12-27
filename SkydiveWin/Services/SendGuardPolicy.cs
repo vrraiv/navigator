@@ -57,6 +57,12 @@ public static class SendGuardPolicy
         "messages for web"
     ];
 
+    public static bool IsBrowserProcess(string? processName) =>
+        !string.IsNullOrWhiteSpace(processName) && BrowserProcesses.Contains(processName.Trim());
+
+    public static bool IsNativeMessagingProcess(string? processName) =>
+        !string.IsNullOrWhiteSpace(processName) && NativeMessagingProcesses.Contains(processName.Trim());
+
     public static bool IsSendKeyCombo(string? keyCombo)
     {
         if (string.IsNullOrWhiteSpace(keyCombo))
