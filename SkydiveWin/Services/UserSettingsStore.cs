@@ -45,10 +45,14 @@ public sealed class UserSettingsStore
             .Where(p => p.CanRead && p.CanWrite && p.GetIndexParameters().Length == 0)
             .ToDictionary(p => p.Name, p => p, StringComparer.OrdinalIgnoreCase);
 
+    private readonly record struct FileStamp(bool Exists, long Length, long LastWriteUtcTicks);
+
     private readonly object _sync = new();
     private readonly Action<string>? _onWarning;
     private readonly AppSettings _baseDefaults;
     private AppSettings _current;
+    private FileStamp _lastObservedFileStamp;
+    private string? _lastNotifiedWarning;
     private FileStream? _runLockStream;
     private FileStream? _baseRunLockStream;
     private int _runLockRefCount;
@@ -57,6 +61,7 @@ public sealed class UserSettingsStore
     public string UserSettingsPath { get; }
     public bool LoadedWithWarning { get; private set; }
     public string? LastLoadWarning { get; private set; }
+    public int DiskReadCount { get; private set; }
 
     /// <summary>Returns an immutable snapshot of the active merged settings.</summary>
     public AppSettings Current
@@ -87,12 +92,14 @@ public sealed class UserSettingsStore
         _onWarning = onWarning;
 
         _baseDefaults = AppSettings.LoadFromBasePath(BaseSettingsPath);
-        _current = LoadMergedLocked(out bool hadWarning, out string? warning, out _);
+        _lastObservedFileStamp = ReadFileStamp(UserSettingsPath);
+        _current = LoadMergedLocked(previous: null, out bool hadWarning, out string? warning, out _);
         LoadedWithWarning = hadWarning;
         LastLoadWarning = warning;
 
         if (warning is not null)
         {
+            _lastNotifiedWarning = warning;
             NotifyWarning(warning);
         }
 
@@ -131,6 +138,7 @@ public sealed class UserSettingsStore
                 }
 
                 File.WriteAllText(UserSettingsPath, "{}\n", Utf8NoBom);
+                _lastObservedFileStamp = ReadFileStamp(UserSettingsPath);
             }
             catch (Exception ex)
             {
@@ -140,19 +148,19 @@ public sealed class UserSettingsStore
 
         if (warn is not null)
         {
-            NotifyWarning(warn);
+            NotifyWarningDeduplicated(warn);
         }
     }
 
     /// <summary>
-    /// Re-reads user-settings.json from disk when idle (never while a run write-lock is held) so hand edits
-    /// take effect on the next request without restarting Navigator. If the file cannot be parsed (e.g. a
-    /// half-edited JSON syntax error), keeps the last valid settings intact instead of reverting lowered limits.
+    /// Re-reads user-settings.json from disk when idle (never while a run write-lock is held) and ONLY when
+    /// the file's existence, length, or last-write timestamp has changed since the last read. If the file cannot
+    /// be parsed, keeps the last valid settings intact and emits a warning only when the warning text changes.
     /// </summary>
     public AppSettings ReloadFromDisk()
     {
         AppSettings snapshot;
-        string? warning = null;
+        string? warningToEmit = null;
 
         lock (_sync)
         {
@@ -161,7 +169,14 @@ public sealed class UserSettingsStore
                 return _current.Clone();
             }
 
-            AppSettings candidate = LoadMergedLocked(out bool hadWarning, out warning, out bool parseFailed);
+            FileStamp currentStamp = ReadFileStamp(UserSettingsPath);
+            if (currentStamp == _lastObservedFileStamp)
+            {
+                return _current.Clone();
+            }
+
+            _lastObservedFileStamp = currentStamp;
+            AppSettings candidate = LoadMergedLocked(previous: _current, out bool hadWarning, out string? warning, out bool parseFailed);
             LoadedWithWarning = hadWarning;
             if (parseFailed)
             {
@@ -178,14 +193,24 @@ public sealed class UserSettingsStore
                 {
                     LastLoadWarning = warning;
                 }
+                else
+                {
+                    _lastNotifiedWarning = null;
+                }
+            }
+
+            if (warning is not null && !string.Equals(warning, _lastNotifiedWarning, StringComparison.Ordinal))
+            {
+                _lastNotifiedWarning = warning;
+                warningToEmit = warning;
             }
 
             snapshot = _current.Clone();
         }
 
-        if (warning is not null)
+        if (warningToEmit is not null)
         {
-            NotifyWarning(warning);
+            NotifyWarning(warningToEmit);
         }
 
         return snapshot;
@@ -207,6 +232,8 @@ public sealed class UserSettingsStore
             candidate.SanitizeInPlace();
 
             WriteDiffToDiskLocked(candidate);
+            _lastObservedFileStamp = ReadFileStamp(UserSettingsPath);
+            _lastNotifiedWarning = null;
             _current = candidate;
             updatedSnapshot = _current.Clone();
         }
@@ -343,7 +370,11 @@ public sealed class UserSettingsStore
         }
     }
 
-    private AppSettings LoadMergedLocked(out bool hadWarning, out string? warningMessage, out bool parseFailed)
+    private AppSettings LoadMergedLocked(
+        AppSettings? previous,
+        out bool hadWarning,
+        out string? warningMessage,
+        out bool parseFailed)
     {
         hadWarning = false;
         warningMessage = null;
@@ -358,6 +389,7 @@ public sealed class UserSettingsStore
 
         try
         {
+            DiskReadCount++;
             string userJson = ReadAllTextShared(UserSettingsPath);
             if (string.IsNullOrWhiteSpace(userJson))
             {
@@ -397,6 +429,10 @@ public sealed class UserSettingsStore
                     if (value is null && prop.PropertyType.IsValueType && Nullable.GetUnderlyingType(prop.PropertyType) is null)
                     {
                         invalidKeys.Add(kv.Key);
+                        if (previous is not null)
+                        {
+                            prop.SetValue(merged, prop.GetValue(previous));
+                        }
                         continue;
                     }
 
@@ -405,6 +441,10 @@ public sealed class UserSettingsStore
                 catch
                 {
                     invalidKeys.Add(kv.Key);
+                    if (previous is not null)
+                    {
+                        prop.SetValue(merged, prop.GetValue(previous));
+                    }
                 }
             }
 
@@ -424,7 +464,7 @@ public sealed class UserSettingsStore
                     parts.Add($"invalid value(s): {string.Join(", ", invalidKeys)}");
                 }
 
-                warningMessage = $"Ignored {string.Join("; ", parts)} in user-settings.json; kept defaults for those setting(s).";
+                warningMessage = $"Ignored {string.Join("; ", parts)} in user-settings.json.";
             }
 
             return merged;
@@ -491,6 +531,39 @@ public sealed class UserSettingsStore
         using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
         using var reader = new StreamReader(fs, Encoding.UTF8);
         return reader.ReadToEnd();
+    }
+
+    private static FileStamp ReadFileStamp(string path)
+    {
+        try
+        {
+            var fi = new FileInfo(path);
+            return fi.Exists
+                ? new FileStamp(true, fi.Length, fi.LastWriteTimeUtc.Ticks)
+                : new FileStamp(false, 0, 0);
+        }
+        catch
+        {
+            return new FileStamp(false, 0, 0);
+        }
+    }
+
+    private void NotifyWarningDeduplicated(string message)
+    {
+        bool shouldEmit;
+        lock (_sync)
+        {
+            shouldEmit = !string.Equals(message, _lastNotifiedWarning, StringComparison.Ordinal);
+            if (shouldEmit)
+            {
+                _lastNotifiedWarning = message;
+            }
+        }
+
+        if (shouldEmit)
+        {
+            NotifyWarning(message);
+        }
     }
 
     private void NotifyWarning(string message)

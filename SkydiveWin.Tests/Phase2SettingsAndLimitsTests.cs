@@ -247,6 +247,95 @@ public sealed class Phase2SettingsAndLimitsTests
     }
 
     [Fact]
+    public void UserSettingsStore_ReloadFromDisk_SkipsUnchangedFileAndDeduplicatesWarnings()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            string basePath = Path.Combine(dir, "appsettings.json");
+            string userPath = Path.Combine(dir, "user-settings.json");
+
+            File.WriteAllText(basePath, """{ "Model": "claude-haiku-5-5", "MaxDailyCostUsd": 5.00 }""");
+            File.WriteAllText(userPath, """{ "MaxDailyCost": 1.00 }""");
+
+            var warnings = new List<string>();
+            var store = new UserSettingsStore(basePath, userPath, onWarning: w => warnings.Add(w));
+            Assert.Equal(1, store.DiskReadCount);
+            Assert.Single(warnings);
+
+            // Simulate 20 paused-watcher poll ticks while the file has NOT changed: zero extra reads, zero duplicate warnings.
+            for (int i = 0; i < 20; i++)
+            {
+                _ = store.ReloadFromDisk();
+            }
+
+            Assert.Equal(1, store.DiskReadCount);
+            Assert.Single(warnings);
+
+            // Touching the file with the exact same typo re-reads once, but still does NOT repeat the identical warning text.
+            File.WriteAllText(userPath, """{ "MaxDailyCost": 1.00 }   """);
+            _ = store.ReloadFromDisk();
+            Assert.Equal(2, store.DiskReadCount);
+            Assert.Single(warnings);
+
+            // A different typo DOES raise a new warning.
+            File.WriteAllText(userPath, """{ "MaxTurnz": 20 }""");
+            _ = store.ReloadFromDisk();
+            Assert.Equal(3, store.DiskReadCount);
+            Assert.Equal(2, warnings.Count);
+            Assert.Contains("MaxTurnz", warnings[1], StringComparison.Ordinal);
+
+            // Fixing the file clears the warning state, so a later re-introduction of an error warns again.
+            File.WriteAllText(userPath, """{ "MaxTurns": 20 }""");
+            _ = store.ReloadFromDisk();
+            Assert.False(store.LoadedWithWarning);
+
+            File.WriteAllText(userPath, """{ "MaxTurnz": 20 }""");
+            _ = store.ReloadFromDisk();
+            Assert.Equal(3, warnings.Count);
+        }
+        finally
+        {
+            DeleteTempDir(dir);
+        }
+    }
+
+    [Fact]
+    public void UserSettingsStore_ReloadWithBadTypedKey_PreservesPreviousValueForThatKeyAndRevertsRemovedKey()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            string basePath = Path.Combine(dir, "appsettings.json");
+            string userPath = Path.Combine(dir, "user-settings.json");
+
+            File.WriteAllText(basePath, """{ "Model": "claude-haiku-5-5", "MaxDailyCostUsd": 5.00 }""");
+            File.WriteAllText(userPath, """{ "MaxDailyCostUsd": 1.00 }""");
+
+            var warnings = new List<string>();
+            var store = new UserSettingsStore(basePath, userPath, onWarning: w => warnings.Add(w));
+            Assert.Equal(1.00, store.Current.MaxDailyCostUsd, precision: 6);
+
+            // Editing MaxDailyCostUsd to a wrong type keeps the previous $1.00 value instead of reverting to $5.00!
+            File.WriteAllText(userPath, """{ "MaxDailyCostUsd": "one-dollar" }""");
+            AppSettings afterBadKey = store.ReloadFromDisk();
+            Assert.Equal(1.00, afterBadKey.MaxDailyCostUsd, precision: 6);
+            Assert.Single(warnings);
+            Assert.Contains("MaxDailyCostUsd", warnings[0], StringComparison.Ordinal);
+
+            // Intentionally removing MaxDailyCostUsd from the file cleanly reverts to base default ($5.00).
+            File.WriteAllText(userPath, """{}""");
+            AppSettings afterRemoval = store.ReloadFromDisk();
+            Assert.Equal(5.00, afterRemoval.MaxDailyCostUsd, precision: 6);
+            Assert.False(store.LoadedWithWarning);
+        }
+        finally
+        {
+            DeleteTempDir(dir);
+        }
+    }
+
+    [Fact]
     public async Task HandEditToUserSettingsWhileIdle_AppliesAtNextRequestWithoutRestart()
     {
         string dir = CreateTempDir();
