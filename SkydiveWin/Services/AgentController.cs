@@ -1477,15 +1477,14 @@ public sealed class AgentController : IAgentController
                             isError: true, isDone: false, mutated: false);
                     }
 
-                    var protectedTarget = ClassifyProtectedFileInput(
-                        _windowProbe.GetAtPoint(resolved.PhysicalClickX, resolved.PhysicalClickY),
-                        resolved.ElementLabel,
-                        text);
-                    if (protectedTarget != ProtectedFileKind.None)
+                    // Check typed text itself (e.g. Open/Save dialog paths) without an extra window probe;
+                    // window-title protection runs on the single probe inside CheckTypingGuardsAsync.
+                    var protectedTypedText = ProtectedFilePolicy.ClassifyText(text);
+                    if (protectedTypedText != ProtectedFileKind.None)
                     {
-                        NoteProtectedFileRefused(protectedTarget, $"type_into_element #{elementId}");
+                        NoteProtectedFileRefused(protectedTypedText, $"type_into_element #{elementId}");
                         return TextOutcome(
-                            $"{ProtectedFilePolicy.RefusalMessage(protectedTarget)} Zero characters were typed.",
+                            $"{ProtectedFilePolicy.RefusalMessage(protectedTypedText)} Zero characters were typed.",
                             isError: true, isDone: false, mutated: false);
                     }
 
@@ -1605,18 +1604,6 @@ public sealed class AgentController : IAgentController
                             isError: true, isDone: false, mutated: true, requestFreshScreenshot: true);
                     }
 
-                    var protectedFocus = ClassifyProtectedFileInput(
-                        _windowProbe.GetForeground(),
-                        focusCheck.ActualFocus?.Name ?? resolved.ElementLabel,
-                        text);
-                    if (protectedFocus != ProtectedFileKind.None)
-                    {
-                        NoteProtectedFileRefused(protectedFocus, $"type_into_element #{elementId} (after focus)");
-                        return TextOutcome(
-                            $"{ProtectedFilePolicy.RefusalMessage(protectedFocus)} Zero characters were typed.",
-                            isError: true, isDone: false, mutated: true, requestFreshScreenshot: true);
-                    }
-
                     // The click may have landed somewhere other than the window approved above, so check where keys will go now.
                     if (!typeSurface.WasApproved || _windowProbe.GetForeground().RootHwnd != typeSurface.WindowRoot)
                     {
@@ -1727,15 +1714,12 @@ public sealed class AgentController : IAgentController
                             isError: true, isDone: false, mutated: false);
                     }
 
-                    var protectedTypeTarget = ClassifyProtectedFileInput(
-                        _windowProbe.GetForeground(),
-                        liveFocus?.Name ?? expectedFocus,
-                        text);
-                    if (protectedTypeTarget != ProtectedFileKind.None)
+                    var protectedTypeText = ProtectedFilePolicy.ClassifyText(text);
+                    if (protectedTypeText != ProtectedFileKind.None)
                     {
-                        NoteProtectedFileRefused(protectedTypeTarget, "type_text");
+                        NoteProtectedFileRefused(protectedTypeText, "type_text");
                         return TextOutcome(
-                            $"{ProtectedFilePolicy.RefusalMessage(protectedTypeTarget)} Zero characters were typed.",
+                            $"{ProtectedFilePolicy.RefusalMessage(protectedTypeText)} Zero characters were typed.",
                             isError: true, isDone: false, mutated: false);
                     }
 
@@ -2169,7 +2153,8 @@ public sealed class AgentController : IAgentController
                         }
                     }
 
-                    if (ProtectedFilePolicy.KeyCanModifyFile(key))
+                    // Keys outside CommandSurfacePolicy's approval list (e.g. Backspace/Delete) still need a protected-file check.
+                    if (ProtectedFilePolicy.KeyCanModifyFile(key) && !CommandSurfacePolicy.KeyNeedsApproval(key))
                     {
                         var protectedKeyTarget = ProtectedFilePolicy.ClassifyWindowOrElement(
                             _windowProbe.GetForeground().Title,
@@ -3402,9 +3387,31 @@ public sealed class AgentController : IAgentController
             focusedName = (await _uiAutomation.QueryLiveFocusSummaryAsync(ct))?.Name;
         }
 
+        if (ProtectedFilePolicy.KeyCanModifyFile(key))
+        {
+            ProtectedFileKind protectedKey = ProtectedFilePolicy.ClassifyWindowOrElement(foreground.Title, focusedName);
+            if (protectedKey != ProtectedFileKind.None)
+            {
+                NoteProtectedFileRefused(protectedKey, $"press_key ({key})");
+                return CommandSurfaceDecision.Refused(ProtectedFilePolicy.RefusalMessage(protectedKey));
+            }
+        }
+
+        bool usedInitial = false;
+        Func<WindowProbeInfo> cachedForeground = () =>
+        {
+            if (!usedInitial)
+            {
+                usedInitial = true;
+                return foreground;
+            }
+
+            return _windowProbe.GetForeground();
+        };
+
         string keyName = UserFacingFormatter.FormatKeyForDisplay(key);
         return await CheckCommandSurfaceGuardAsync(
-            _windowProbe.GetForeground,
+            cachedForeground,
             focusedName,
             _ => true,
             surface => new GuardCard(
@@ -3536,7 +3543,27 @@ public sealed class AgentController : IAgentController
         bool skipEgressCard,
         CancellationToken ct)
     {
-        var surfaceDecision = await CheckTypingCommandSurfaceGuardAsync(probe, focusedElementName, text, commit, ct);
+        WindowProbeInfo initialWindow = probe();
+        ProtectedFileKind protectedTarget = ClassifyProtectedFileInput(initialWindow, focusedElementName, text);
+        if (protectedTarget != ProtectedFileKind.None)
+        {
+            NoteProtectedFileRefused(protectedTarget, "typing");
+            return CommandSurfaceDecision.Refused(ProtectedFilePolicy.RefusalMessage(protectedTarget));
+        }
+
+        bool usedInitial = false;
+        Func<WindowProbeInfo> cachedProbe = () =>
+        {
+            if (!usedInitial)
+            {
+                usedInitial = true;
+                return initialWindow;
+            }
+
+            return probe();
+        };
+
+        var surfaceDecision = await CheckTypingCommandSurfaceGuardAsync(cachedProbe, focusedElementName, text, commit, ct);
         if (!surfaceDecision.Allowed || surfaceDecision.WasApproved || skipEgressCard || !_threadReadLocalData)
         {
             return surfaceDecision;
