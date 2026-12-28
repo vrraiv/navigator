@@ -23,6 +23,14 @@ public sealed record ClaudeToolCall(
     string Name,
     JsonObject Input);
 
+public sealed record ApiTokenUsage(
+    long InputTokens,
+    long OutputTokens,
+    long CacheCreationInputTokens,
+    long CacheReadInputTokens,
+    string? ResponseModel = null,
+    bool OutputEstimated = false);
+
 public sealed record ClaudeTurnResponse(
     string StopReason,
     List<string> TextBlocks,
@@ -33,7 +41,8 @@ public sealed record ClaudeTurnResponse(
     long CacheCreationInputTokens,
     long CacheReadInputTokens,
     long TimeToFirstTokenMs = 0,
-    long GenerationDurationMs = 0);
+    long GenerationDurationMs = 0,
+    string? ResponseModel = null);
 
 /// <summary>
 /// Client for the Anthropic Messages API (/v1/messages) supporting element-grounded + vision-verified
@@ -94,7 +103,8 @@ public sealed class ClaudeAgentClient : IDisposable
         string? effort,
         CancellationToken cancellationToken,
         bool includeInteractiveArtifactTools = false,
-        Action<ClaudeStreamProgress>? onProgress = null)
+        Action<ClaudeStreamProgress>? onProgress = null,
+        Action<ApiTokenUsage>? onInterruptedUsage = null)
     {
         if (string.IsNullOrWhiteSpace(apiKey))
         {
@@ -170,7 +180,13 @@ public sealed class ClaudeAgentClient : IDisposable
                         try
                         {
                             await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
-                            return await ParseSseStreamAsync(stream, onProgress, _streamIdleTimeout, cancellationToken, requestStartSw);
+                            return await ParseSseStreamAsync(
+                                stream,
+                                onProgress,
+                                _streamIdleTimeout,
+                                cancellationToken,
+                                requestStartSw,
+                                onInterruptedUsage);
                         }
                         catch (RetryableStreamException) when (attempt == 1)
                         {
@@ -272,19 +288,29 @@ public sealed class ClaudeAgentClient : IDisposable
 
         var parsed = ParseMessagesResponse(body);
         string rawText = string.Join(" ", parsed.TextBlocks).Trim();
-        return ParseWatcherCheckJson(rawText, watcherTitle, parsed.InputTokens, parsed.OutputTokens);
+        return ParseWatcherCheckJson(
+            rawText,
+            watcherTitle,
+            parsed.InputTokens,
+            parsed.OutputTokens,
+            parsed.CacheCreationInputTokens,
+            parsed.CacheReadInputTokens,
+            parsed.ResponseModel);
     }
 
     public static WatcherAiCheckResult ParseWatcherCheckJson(
         string rawText,
         string watcherTitle,
         long inputTokens,
-        long outputTokens)
+        long outputTokens,
+        long cacheCreationInputTokens = 0,
+        long cacheReadInputTokens = 0,
+        string? responseModel = null)
     {
         string fallbackSummary = $"Watcher \"{watcherTitle}\" condition detected.";
         if (string.IsNullOrWhiteSpace(rawText))
         {
-            return new WatcherAiCheckResult(true, fallbackSummary, inputTokens, outputTokens);
+            return new WatcherAiCheckResult(true, fallbackSummary, inputTokens, outputTokens, cacheCreationInputTokens, cacheReadInputTokens, responseModel);
         }
 
         try
@@ -307,7 +333,10 @@ public sealed class ClaudeAgentClient : IDisposable
                         triggered,
                         string.IsNullOrWhiteSpace(summary) ? fallbackSummary : summary,
                         inputTokens,
-                        outputTokens);
+                        outputTokens,
+                        cacheCreationInputTokens,
+                        cacheReadInputTokens,
+                        responseModel);
                 }
             }
         }
@@ -318,7 +347,7 @@ public sealed class ClaudeAgentClient : IDisposable
 
         bool heuristic = !rawText.Contains("\"triggered\": false", StringComparison.OrdinalIgnoreCase)
                       && !rawText.Contains("\"triggered\":false", StringComparison.OrdinalIgnoreCase);
-        return new WatcherAiCheckResult(heuristic, fallbackSummary, inputTokens, outputTokens);
+        return new WatcherAiCheckResult(heuristic, fallbackSummary, inputTokens, outputTokens, cacheCreationInputTokens, cacheReadInputTokens, responseModel);
     }
 
     private sealed class SseBlockBuilder
@@ -342,21 +371,28 @@ public sealed class ClaudeAgentClient : IDisposable
         Action<ClaudeStreamProgress>? onProgress,
         TimeSpan idleTimeout,
         CancellationToken cancellationToken,
-        Stopwatch? requestStopwatch = null)
+        Stopwatch? requestStopwatch = null,
+        Action<ApiTokenUsage>? onInterruptedUsage = null)
     {
         var sw = requestStopwatch ?? Stopwatch.StartNew();
         long ttftMs = 0;
         long firstTokenTickMs = 0;
         string stopReason = "end_turn";
+        string? responseModel = null;
         long inputTokens = 0;
         long outputTokens = 0;
         long cacheCreationTokens = 0;
         long cacheReadTokens = 0;
+        bool sawMessageDeltaOutputTokens = false;
+        long streamedOutputChars = 0;
 
         var builders = new SortedDictionary<int, SseBlockBuilder>();
         bool sawMessageStop = false;
         bool sawAnyContentBlock = false;
+        bool returnedNormally = false;
 
+        try
+        {
         using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 4096, leaveOpen: true);
 
         string? currentEvent = null;
@@ -527,6 +563,7 @@ public sealed class ClaudeAgentClient : IDisposable
             ? Math.Max(1, totalElapsedMs - firstTokenTickMs)
             : totalElapsedMs;
 
+        returnedNormally = true;
         return new ClaudeTurnResponse(
             stopReason,
             textBlocks,
@@ -537,7 +574,39 @@ public sealed class ClaudeAgentClient : IDisposable
             cacheCreationTokens,
             cacheReadTokens,
             TimeToFirstTokenMs: ttftMs,
-            GenerationDurationMs: genDurationMs);
+            GenerationDurationMs: genDurationMs,
+            ResponseModel: responseModel);
+        }
+        finally
+        {
+            if (!returnedNormally && onInterruptedUsage is not null)
+            {
+                bool outputEstimated = false;
+                long effectiveOutputTokens = outputTokens;
+                if (!sawMessageDeltaOutputTokens && streamedOutputChars > 0)
+                {
+                    // Anthropic sends cumulative output_tokens only in message_delta at stream end;
+                    // when cancelled or disconnected mid-generation, estimate output from streamed content (~4 chars/token).
+                    long estimatedFromStream = Math.Max(1, (streamedOutputChars + 3) / 4);
+                    if (estimatedFromStream > effectiveOutputTokens)
+                    {
+                        effectiveOutputTokens = estimatedFromStream;
+                        outputEstimated = true;
+                    }
+                }
+
+                if (inputTokens > 0 || effectiveOutputTokens > 0 || cacheCreationTokens > 0 || cacheReadTokens > 0)
+                {
+                    onInterruptedUsage(new ApiTokenUsage(
+                        inputTokens,
+                        effectiveOutputTokens,
+                        cacheCreationTokens,
+                        cacheReadTokens,
+                        responseModel,
+                        OutputEstimated: outputEstimated));
+                }
+            }
+        }
 
         bool ProcessSseEvent(string? eventName, string payloadJson)
         {
@@ -584,6 +653,11 @@ public sealed class ClaudeAgentClient : IDisposable
 
                 case "message_start":
                 {
+                    if (root["message"]?["model"]?.GetValue<string>() is string msgModel && !string.IsNullOrWhiteSpace(msgModel))
+                    {
+                        responseModel = msgModel.Trim();
+                    }
+
                     if (root["message"]?["usage"] is JsonObject u)
                     {
                         inputTokens = u["input_tokens"]?.GetValue<long>() ?? inputTokens;
@@ -620,6 +694,7 @@ public sealed class ClaudeAgentClient : IDisposable
                         if (!string.IsNullOrEmpty(initThinking))
                         {
                             b.TextOrThinking.Append(initThinking);
+                            streamedOutputChars += initThinking.Length;
                         }
                         string? initSig = cb["signature"]?.GetValue<string>();
                         if (!string.IsNullOrEmpty(initSig))
@@ -636,6 +711,7 @@ public sealed class ClaudeAgentClient : IDisposable
                         if (!string.IsNullOrEmpty(initText))
                         {
                             b.TextOrThinking.Append(initText);
+                            streamedOutputChars += initText.Length;
                         }
                         builders[idx] = b;
                         onProgress?.Invoke(new ClaudeStreamProgress(ClaudeStreamProgressKind.Text));
@@ -673,17 +749,38 @@ public sealed class ClaudeAgentClient : IDisposable
                     switch (dType)
                     {
                         case "thinking_delta":
-                            b.TextOrThinking.Append(delta["thinking"]?.GetValue<string>());
+                        {
+                            string? chunk = delta["thinking"]?.GetValue<string>();
+                            if (!string.IsNullOrEmpty(chunk))
+                            {
+                                b.TextOrThinking.Append(chunk);
+                                streamedOutputChars += chunk.Length;
+                            }
                             break;
+                        }
                         case "signature_delta":
                             b.Signature.Append(delta["signature"]?.GetValue<string>());
                             break;
                         case "text_delta":
-                            b.TextOrThinking.Append(delta["text"]?.GetValue<string>());
+                        {
+                            string? chunk = delta["text"]?.GetValue<string>();
+                            if (!string.IsNullOrEmpty(chunk))
+                            {
+                                b.TextOrThinking.Append(chunk);
+                                streamedOutputChars += chunk.Length;
+                            }
                             break;
+                        }
                         case "input_json_delta":
-                            b.PartialJson.Append(delta["partial_json"]?.GetValue<string>());
+                        {
+                            string? chunk = delta["partial_json"]?.GetValue<string>();
+                            if (!string.IsNullOrEmpty(chunk))
+                            {
+                                b.PartialJson.Append(chunk);
+                                streamedOutputChars += chunk.Length;
+                            }
                             break;
+                        }
                     }
                     return false;
                 }
@@ -702,6 +799,7 @@ public sealed class ClaudeAgentClient : IDisposable
                         if (u["output_tokens"] is JsonNode ot)
                         {
                             outputTokens = ot.GetValue<long>();
+                            sawMessageDeltaOutputTokens = true;
                         }
                         if (u["input_tokens"] is JsonNode it)
                         {
@@ -1229,6 +1327,9 @@ public sealed class ClaudeAgentClient : IDisposable
             ?? throw new InvalidOperationException("Empty JSON response from Anthropic API.");
 
         string stopReason = root["stop_reason"]?.GetValue<string>() ?? "end_turn";
+        string? responseModel = root["model"]?.GetValue<string>() is string rm && !string.IsNullOrWhiteSpace(rm)
+            ? rm.Trim()
+            : null;
 
         long inputTokens = 0;
         long outputTokens = 0;
@@ -1305,7 +1406,8 @@ public sealed class ClaudeAgentClient : IDisposable
             inputTokens,
             outputTokens,
             cacheCreationTokens,
-            cacheReadTokens);
+            cacheReadTokens,
+            ResponseModel: responseModel);
     }
 
     private static string TryExtractApiErrorMessage(string body)

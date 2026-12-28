@@ -61,6 +61,7 @@ public sealed class ScreenWatcherService : IScreenWatcherService, IDisposable
     private readonly List<ScreenWatcherState> _watchers = new();
     private readonly ClaudeAgentClient? _claudeClient;
     private readonly AppSettings _settings;
+    private readonly IUsageLedger? _usageLedger;
     private readonly Func<string?> _apiKeyProvider;
     private readonly TimeSpan _pollInterval;
     private readonly CancellationTokenSource _lifetimeCts = new();
@@ -87,18 +88,21 @@ public sealed class ScreenWatcherService : IScreenWatcherService, IDisposable
 
     public event Action<int>? ActiveWatcherCountChanged;
     public event Action<ScreenWatcherTriggerEvent>? WatcherTriggered;
+    public event Action<WatcherUsageEvent>? WatcherUsageRecorded;
     public event Action<long, long, double>? WatcherUsageIncurred;
 
     public ScreenWatcherService(
         AppSettings settings,
         ClaudeAgentClient? claudeClient = null,
         Func<string?>? apiKeyProvider = null,
-        TimeSpan? pollInterval = null)
+        TimeSpan? pollInterval = null,
+        IUsageLedger? usageLedger = null)
     {
         _settings = settings;
         _claudeClient = claudeClient;
         _apiKeyProvider = apiKeyProvider ?? AppSettings.ResolveAnthropicApiKey;
         _pollInterval = pollInterval ?? DefaultPollInterval;
+        _usageLedger = usageLedger;
 
         try
         {
@@ -637,6 +641,7 @@ public sealed class ScreenWatcherService : IScreenWatcherService, IDisposable
             ? $"\"{watcher.Title}\" has settled and finished updating."
             : $"Detected a change in \"{watcher.Title}\".";
         double costUsd = 0.0;
+        bool isPriceKnown = true;
 
         if (watcher.VerifyWithAi && _claudeClient is not null && !string.IsNullOrWhiteSpace(watcher.Condition))
         {
@@ -673,9 +678,9 @@ public sealed class ScreenWatcherService : IScreenWatcherService, IDisposable
                         watcher.Condition,
                         ct);
 
-                    var verifySettings = new AppSettings { Model = verifyModel };
-                    costUsd = verifySettings.EstimateCostUsd(aiRes.InputTokens, aiRes.OutputTokens, 0, 0);
-                    WatcherUsageIncurred?.Invoke(aiRes.InputTokens, aiRes.OutputTokens, costUsd);
+                    CostEstimate estimate = RecordWatcherCheckUsage(verifyModel, aiRes);
+                    costUsd = estimate.EffectiveCostUsd;
+                    isPriceKnown = estimate.IsPriceKnown;
 
                     if (!aiRes.Triggered)
                     {
@@ -712,7 +717,42 @@ public sealed class ScreenWatcherService : IScreenWatcherService, IDisposable
             summary,
             Expired: false,
             WindowClosed: false,
-            CostUsd: costUsd));
+            CostUsd: costUsd,
+            IsPriceKnown: isPriceKnown));
+    }
+
+    /// <summary>
+    /// Prices a watcher verification call through the same ModelPricing path as AgentController,
+    /// writes one ledger line (source = "watcher"), and raises usage notifications.
+    /// </summary>
+    public CostEstimate RecordWatcherCheckUsage(string requestedModel, WatcherAiCheckResult aiRes)
+    {
+        CostEstimate estimate = _settings.EstimateCostForModel(
+            requestedModel,
+            aiRes.InputTokens,
+            aiRes.OutputTokens,
+            aiRes.CacheCreationInputTokens,
+            aiRes.CacheReadInputTokens,
+            responseModelId: aiRes.ResponseModel);
+
+        _usageLedger?.Append(UsageLedgerEntry.FromEstimate(
+            DateTimeOffset.UtcNow,
+            UsageRequestSource.Watcher,
+            estimate,
+            aiRes.InputTokens,
+            aiRes.CacheCreationInputTokens,
+            aiRes.CacheReadInputTokens,
+            aiRes.OutputTokens,
+            interrupted: false));
+
+        WatcherUsageRecorded?.Invoke(new WatcherUsageEvent(
+            aiRes.InputTokens,
+            aiRes.OutputTokens,
+            aiRes.CacheCreationInputTokens,
+            aiRes.CacheReadInputTokens,
+            estimate));
+        WatcherUsageIncurred?.Invoke(aiRes.InputTokens, aiRes.OutputTokens, estimate.EffectiveCostUsd);
+        return estimate;
     }
 
     private void RemoveWatcherAndNotify(ScreenWatcherState watcher, ScreenWatcherTriggerEvent evt)

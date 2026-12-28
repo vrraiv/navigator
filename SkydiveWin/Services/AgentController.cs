@@ -52,6 +52,7 @@ public sealed class AgentController : IAgentController
     private readonly ClaudeAgentClient _claudeClient;
     private readonly IApprovalService? _approvalService;
     private readonly IWindowProbe _windowProbe;
+    private readonly IUsageLedger? _usageLedger;
     private (AgentRunState State, bool DryRun) _lastEmittedState = (AgentRunState.Idle, false);
 
     // Set once query_powershell has returned local data in this conversation; the model still holds it in history.
@@ -104,10 +105,12 @@ public sealed class AgentController : IAgentController
         IScreenWatcherService? screenWatcher = null,
         IRoutineService? routineService = null,
         Func<RoutineDraft, CancellationToken, Task<RoutineDraft?>>? confirmRoutineSaveAsync = null,
-        IWindowProbe? windowProbe = null)
+        IWindowProbe? windowProbe = null,
+        IUsageLedger? usageLedger = null)
     {
         _settings = settings;
         _windowProbe = windowProbe ?? new Win32WindowProbe();
+        _usageLedger = usageLedger;
         _screenCapture = screenCapture;
         _uiAutomation = uiAutomation;
         _inputService = inputService;
@@ -146,12 +149,26 @@ public sealed class AgentController : IAgentController
     public event Action<AgentRunState, TokenUsageSnapshot, bool>? StateChanged;
     public event Action<TokenUsageSnapshot>? UsageChanged;
 
-    public void RecordExternalUsage(long inputTokens, long outputTokens, double costUsd)
+    public void RecordExternalUsage(
+        long inputTokens,
+        long outputTokens,
+        double costUsd,
+        long cacheWriteTokens = 0,
+        long cacheReadTokens = 0,
+        bool isPriceKnown = true,
+        double? knownCostUsd = null)
     {
         TokenUsageSnapshot updated;
         lock (_usageLock)
         {
-            _sessionUsage = _sessionUsage.AddExternal(inputTokens, outputTokens, costUsd);
+            _sessionUsage = _sessionUsage.AddExternal(
+                inputTokens,
+                outputTokens,
+                costUsd,
+                cacheWriteTokens,
+                cacheReadTokens,
+                isPriceKnown,
+                knownCostUsd);
             updated = _sessionUsage;
         }
         UsageChanged?.Invoke(updated);
@@ -731,7 +748,8 @@ public sealed class AgentController : IAgentController
                         _settings.Effort,
                         cancellationToken,
                         includeInteractiveArtifactTools: _artifactPresenter?.IsRuntimeAvailable == true,
-                        onProgress: progress => HandleStreamProgress(progress, dryRun));
+                        onProgress: progress => HandleStreamProgress(progress, dryRun),
+                        onInterruptedUsage: partial => RecordInterruptedTurnUsage(activeModel, partial));
                 }
                 catch
                 {
@@ -750,13 +768,14 @@ public sealed class AgentController : IAgentController
                 }
                 turnSw.Stop();
 
-                // 5. Update token, TTFT, generation speed & dollar cost telemetry (billed at activeModel's tier)
-                double turnCost = _settings.EstimateCostUsdForModel(
+                // 5. Update token, TTFT, generation speed & dollar cost telemetry (resolve echoed model first, fall back to requested model)
+                CostEstimate turnEstimate = _settings.EstimateCostForModel(
                     activeModel,
                     response.InputTokens,
                     response.OutputTokens,
                     response.CacheCreationInputTokens,
-                    response.CacheReadInputTokens);
+                    response.CacheReadInputTokens,
+                    responseModelId: response.ResponseModel);
 
                 lock (_usageLock)
                 {
@@ -765,11 +784,28 @@ public sealed class AgentController : IAgentController
                         response.OutputTokens,
                         response.CacheCreationInputTokens,
                         response.CacheReadInputTokens,
-                        turnCost,
+                        turnEstimate.EffectiveCostUsd,
                         Math.Max(1, turnSw.ElapsedMilliseconds),
                         response.TimeToFirstTokenMs,
-                        response.GenerationDurationMs);
+                        response.GenerationDurationMs,
+                        isPriceKnown: turnEstimate.IsPriceKnown,
+                        knownCostUsd: turnEstimate.KnownCostUsd);
                 }
+
+                if (!turnEstimate.IsPriceKnown)
+                {
+                    Log($"Cost note: model '{turnEstimate.RequestedModelId}' has {CostEstimate.PriceUnknownText} (limit estimate ${turnEstimate.LimitCostUsd:F5}).");
+                }
+
+                _usageLedger?.Append(UsageLedgerEntry.FromEstimate(
+                    DateTimeOffset.UtcNow,
+                    UsageRequestSource.Agent,
+                    turnEstimate,
+                    response.InputTokens,
+                    response.CacheCreationInputTokens,
+                    response.CacheReadInputTokens,
+                    response.OutputTokens,
+                    interrupted: false));
 
                 EmitState(AgentRunState.Thinking, dryRun);
 
@@ -1033,6 +1069,37 @@ public sealed class AgentController : IAgentController
             _overlay.ClearSelectedRegionFrame();
             Interlocked.Exchange(ref _runningFlag, 0);
         }
+    }
+
+    private void RecordInterruptedTurnUsage(string requestedModel, ApiTokenUsage partial)
+    {
+        CostEstimate estimate = _settings.EstimateCostForModel(
+            requestedModel,
+            partial.InputTokens,
+            partial.OutputTokens,
+            partial.CacheCreationInputTokens,
+            partial.CacheReadInputTokens,
+            responseModelId: partial.ResponseModel);
+
+        RecordExternalUsage(
+            partial.InputTokens,
+            partial.OutputTokens,
+            estimate.EffectiveCostUsd,
+            partial.CacheCreationInputTokens,
+            partial.CacheReadInputTokens,
+            estimate.IsPriceKnown,
+            estimate.KnownCostUsd);
+
+        _usageLedger?.Append(UsageLedgerEntry.FromEstimate(
+            DateTimeOffset.UtcNow,
+            UsageRequestSource.Agent,
+            estimate,
+            partial.InputTokens,
+            partial.CacheCreationInputTokens,
+            partial.CacheReadInputTokens,
+            partial.OutputTokens,
+            interrupted: true,
+            outputEstimated: partial.OutputEstimated));
     }
 
     private void SaveThreadState(

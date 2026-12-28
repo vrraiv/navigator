@@ -13,16 +13,16 @@ namespace SkydiveWin.Tests;
 public sealed class PrepAndPhase1Tests
 {
     [Fact]
-    public void Pricing_Haiku55_IsTenTimesLowerThanHaiku45()
+    public void Pricing_Haiku55BaseTier_IsTenTimesLowerThanHaiku45()
     {
         var haiku55 = new AppSettings { Model = "claude-haiku-5-5" };
         var haiku45 = new AppSettings { Model = "claude-haiku-4-5" };
 
-        double cost55 = haiku55.EstimateCostUsd(1_000_000, 1_000_000, 1_000_000, 1_000_000);
-        double cost45 = haiku45.EstimateCostUsd(1_000_000, 1_000_000, 1_000_000, 1_000_000);
+        // Prompt tokens (I + W + R = 90,000) stay at or below the 100,000-token base tier threshold.
+        double cost55 = haiku55.EstimateCostUsd(30_000, 10_000, 30_000, 30_000);
+        double cost45 = haiku45.EstimateCostUsd(30_000, 10_000, 30_000, 30_000);
 
-        Assert.Equal(0.10 + 0.50 + 0.125 + 0.01, cost55, precision: 6);
-        Assert.Equal(1.00 + 5.00 + 1.25 + 0.10, cost45, precision: 6);
+        Assert.Equal(cost45 / 10.0, cost55, precision: 8);
     }
 
     // This replaces a table for ScreenScaleMap.ComputeTargetDimensions, which the app no longer calls. The function

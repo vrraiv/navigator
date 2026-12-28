@@ -29,6 +29,7 @@ Navigator is a native Windows 11 desktop assistant built with .NET 8 and WPF, in
 ### 3. Conversational Streaming & Rolling Thread Memory
 - **SSE Streaming (`ClaudeAgentClient`):** Streams `/v1/messages` via `HttpCompletionOption.ResponseHeadersRead` with per-event idle timeouts, `ping` heartbeat handling, mid-stream error recovery, live HUD progress (*"Building interactive view..."*), and **TTFT + true generation `tok/s`** metrics tucked behind the quiet `i` hover popover.
 - **Rolling multi-turn threads & opt-in model escalation (`AgentController`):** Follow-ups (*"Add a K slider to that chart"*, *"Try again, I missed the approval"*) preserve append-only conversation history, signed `thinking`/`redacted_thinking` blocks, prompt cache breakpoints, and server-side `clear_tool_uses_20250919` context editing — with safe rollback on mid-stream cancellation and `is_error` recovery on mid-tool cancellation. If the default model hits `EscalationFailureThreshold` consecutive stalled/error turns, Navigator can prompt to escalate to `EscalationModel` (default `claude-sonnet-4-6`) with a clean thinking-free handoff and accurate per-model billing. Start a fresh thread anytime via the `+` button in the header bar.
+- **Accurate per-request cost tracking & usage ledger (`ModelPricing`, `UsageLedger`):** Both agent turns and background screen watchers price each request through one canonical model-ID price table (including Haiku 5.5's `>100,000` prompt-token tier, evaluated per request). Models not in the table display `"price unknown"` in the info popover and are costed against `MaxCostUsd` at the highest rates in the table so a spend limit stops early rather than late (optional `*CostPerMillionTokens` overrides apply only to an unlisted primary model). Every request — including interrupted streams after `message_start`, estimating streamed output if `message_delta` never arrived — appends one JSON line to `%LocalAppData%\Navigator\usage-ledger.jsonl` (outside `app\`, preserved across reinstalls) with timestamps, models, token counts, tiers, and costs, and never any prompt or screen text.
 
 ### 4. Onscreen Annotations & Sandboxed Interactive Artifacts
 - **Sticky click-through annotations (`OverlayWindow`):** Draws translucent highlights, boxes, arrows, spotlights, floating callouts, and paper-adaptive `margin_note` (left accent bar + optional curved Bezier leader line), `underline`, and `bracket` styles (`draw_annotation`) that follow anchored windows via Win32 `SetWinEventHook` (`WindowAnchorTracker`), hide when minimized, and dismiss via the floating `AnnotationDismissBar` or `Ctrl+Shift+C`. Press `Ctrl+Alt+S` to lasso a specific screen area.
@@ -105,7 +106,7 @@ dotnet run --project SkydiveWin -c Release
 
 The script publishes a self-contained app, so that the install is the same on every device regardless of which .NET runtimes are present or where they are. Only the build step needs an SDK, for which the script uses the first `dotnet` that has an SDK: the one on `PATH`, then `%LocalAppData%\Microsoft\dotnet`, then `%ProgramFiles%\dotnet`.
 
-Because each install replaces the app folder and carries over only `.env` and `logs\`, changes to runtime defaults belong in `SkydiveWin/appsettings.json`, not in the installed copy.
+Because each install replaces the app folder and carries over `.env` and `logs\` while leaving data outside `app\` (such as `%LocalAppData%\Navigator\usage-ledger.jsonl` and `routines.json`) untouched, changes to runtime defaults belong in `SkydiveWin/appsettings.json`, not in the installed copy.
 
 The interactive widget check in `-Verify` needs an active display, which is why it is reported as `Skipped` rather than passed in a locked or disconnected Remote Desktop session.
 
@@ -156,6 +157,7 @@ navigator/
 │       ├── InputService.cs              # Win32 SendInput glide, clicks, chunked Unicode typing
 │       ├── KillSwitchService.cs         # WH_KEYBOARD_LL kill-switch, PTT, and approval chords
 │       ├── LocalFastPathService.cs      # Zero-token exact-match local media/volume fast path
+│       ├── ModelPricing.cs              # Canonical model-ID price table, >100k tiering & unknown-model cap
 │       ├── OverlayApprovalService.cs    # Coordinates ApprovalWindow & keyboard approval chords
 │       ├── PowerShellSafety.cs          # AST validator, FileSystem read proxies, safe Recycle Bin
 │       ├── RoutineService.cs            # Schema-validated plain-English routine store & matcher
@@ -164,10 +166,11 @@ navigator/
 │       ├── SendGuardPolicy.cs           # Messaging app detection & send action gating
 │       ├── TrayIconService.cs           # Win32 Shell_NotifyIcon, WM_HOTKEY, Routines submenu
 │       ├── UiAutomationService.cs       # Snapshot-versioned UIA extractor & live focus checks
+│       ├── UsageLedger.cs               # Append-only JSONL usage ledger (%LocalAppData%\Navigator\)
 │       ├── UserFacingFormatter.cs       # Plain-English error, hotkey & activity formatting
 │       ├── VoiceService.cs              # Local NAudio + Whisper.net CUDA/CPU speech recognition
 │       ├── WidgetBridgePolicy.cs        # Bridge schema validator, rate limiter, anchor clamping
 │       ├── WindowAnchorTracker.cs       # Shared owner-keyed WinEvent window anchor tracker
 │       └── WindowFocusService.cs        # Reliable window restore & foreground focus verification
-└── SkydiveWin.Tests/                    # 180 headless xUnit unit tests (Prep & Phases 1–7)
+└── SkydiveWin.Tests/                    # Headless xUnit unit tests
 ```

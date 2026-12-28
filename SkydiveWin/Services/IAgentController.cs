@@ -25,5 +25,12 @@ public interface IAgentController
 
     Task ContinueAsync(CancellationToken cancellationToken);
     void ResetThread(string? reason = null);
-    void RecordExternalUsage(long inputTokens, long outputTokens, double costUsd);
+    void RecordExternalUsage(
+        long inputTokens,
+        long outputTokens,
+        double costUsd,
+        long cacheWriteTokens = 0,
+        long cacheReadTokens = 0,
+        bool isPriceKnown = true,
+        double? knownCostUsd = null);
 }

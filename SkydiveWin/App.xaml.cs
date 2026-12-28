@@ -21,6 +21,7 @@ public partial class App : Application
     private ArtifactWidgetManager? _artifactManager;
     private ScreenWatcherService? _screenWatcher;
     private RoutineService? _routineService;
+    private UsageLedger? _usageLedger;
 
     protected override async void OnStartup(StartupEventArgs e)
     {
@@ -34,11 +35,17 @@ public partial class App : Application
         _voiceService = new VoiceService(settings.WhisperModel);
         _sharedAnchorTracker = new WindowAnchorTracker();
         _artifactManager = new ArtifactWidgetManager(Dispatcher, _sharedAnchorTracker);
-        _screenWatcher = new ScreenWatcherService(settings, _claudeClient);
+        bool isOverlayVerify = e.Args.Contains("--verify-overlay", StringComparer.OrdinalIgnoreCase);
+        bool isVerification = isOverlayVerify
+                           || e.Args.Contains("--verify-live", StringComparer.OrdinalIgnoreCase);
+        MainWindow? mainWindowRef = null;
+        _usageLedger = isOverlayVerify
+            ? null
+            : new UsageLedger(onError: msg => mainWindowRef?.WriteDiagnosticLog(msg));
+        IUsageLedger? usageLedger = _usageLedger;
+        _screenWatcher = new ScreenWatcherService(settings, _claudeClient, usageLedger: usageLedger);
         _routineService = new RoutineService();
 
-        bool isVerification = e.Args.Contains("--verify-overlay", StringComparer.OrdinalIgnoreCase)
-                           || e.Args.Contains("--verify-live", StringComparer.OrdinalIgnoreCase);
         if (!isVerification)
         {
             _artifactManager.PrewarmEnvironmentInBackground();
@@ -54,6 +61,7 @@ public partial class App : Application
             uiAutomation: uiAutomation,
             screenWatcher: _screenWatcher,
             routineService: _routineService);
+        mainWindowRef = mainWindow;
         _artifactManager.AttachBridgeTargets(mainWindow.Overlay, screenCapture.GetCurrentScaleMap);
         var approvalService = new OverlayApprovalService(mainWindow.KillSwitch);
         var agentController = new AgentController(
@@ -68,7 +76,8 @@ public partial class App : Application
             artifactPresenter: _artifactManager,
             screenWatcher: _screenWatcher,
             routineService: _routineService,
-            confirmRoutineSaveAsync: mainWindow.ShowRoutineEditorAsync);
+            confirmRoutineSaveAsync: mainWindow.ShowRoutineEditorAsync,
+            usageLedger: usageLedger);
 
         mainWindow.AttachAgentController(agentController);
         MainWindow = mainWindow;
@@ -140,6 +149,7 @@ public partial class App : Application
         _sharedAnchorTracker?.Dispose();
         _voiceService?.Dispose();
         _claudeClient?.Dispose();
+        _usageLedger?.TryFlush();
         base.OnExit(e);
     }
 
