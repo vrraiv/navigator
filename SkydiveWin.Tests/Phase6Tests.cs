@@ -351,6 +351,7 @@ public sealed class Phase6Tests
         public int StopCalls { get; private set; }
         public event Action<int>? ActiveWatcherCountChanged { add { } remove { } }
         public event Action<ScreenWatcherTriggerEvent>? WatcherTriggered { add { } remove { } }
+        public event Action<WatcherUsageEvent>? WatcherUsageRecorded { add { } remove { } }
         public event Action<long, long, double>? WatcherUsageIncurred { add { } remove { } }
 
         public ScreenWatcherSummary StartWatcher(ScreenWatcherRequest request)

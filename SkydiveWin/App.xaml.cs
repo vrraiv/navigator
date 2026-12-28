@@ -34,11 +34,13 @@ public partial class App : Application
         _voiceService = new VoiceService(settings.WhisperModel);
         _sharedAnchorTracker = new WindowAnchorTracker();
         _artifactManager = new ArtifactWidgetManager(Dispatcher, _sharedAnchorTracker);
-        _screenWatcher = new ScreenWatcherService(settings, _claudeClient);
+        bool isOverlayVerify = e.Args.Contains("--verify-overlay", StringComparer.OrdinalIgnoreCase);
+        bool isVerification = isOverlayVerify
+                           || e.Args.Contains("--verify-live", StringComparer.OrdinalIgnoreCase);
+        IUsageLedger? usageLedger = isOverlayVerify ? null : new UsageLedger();
+        _screenWatcher = new ScreenWatcherService(settings, _claudeClient, usageLedger: usageLedger);
         _routineService = new RoutineService();
 
-        bool isVerification = e.Args.Contains("--verify-overlay", StringComparer.OrdinalIgnoreCase)
-                           || e.Args.Contains("--verify-live", StringComparer.OrdinalIgnoreCase);
         if (!isVerification)
         {
             _artifactManager.PrewarmEnvironmentInBackground();
@@ -68,7 +70,8 @@ public partial class App : Application
             artifactPresenter: _artifactManager,
             screenWatcher: _screenWatcher,
             routineService: _routineService,
-            confirmRoutineSaveAsync: mainWindow.ShowRoutineEditorAsync);
+            confirmRoutineSaveAsync: mainWindow.ShowRoutineEditorAsync,
+            usageLedger: usageLedger);
 
         mainWindow.AttachAgentController(agentController);
         MainWindow = mainWindow;

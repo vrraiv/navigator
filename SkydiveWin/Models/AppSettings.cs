@@ -118,6 +118,10 @@ public sealed class AppSettings
                     loaded.CursorGlideMs = Math.Clamp(loaded.CursorGlideMs, 40, 300);
                     loaded.ThreadIdleResetMinutes = Math.Clamp(loaded.ThreadIdleResetMinutes <= 0 ? 15 : loaded.ThreadIdleResetMinutes, 1, 120);
                     loaded.StreamIdleTimeoutSeconds = Math.Clamp(loaded.StreamIdleTimeoutSeconds <= 0 ? 90 : loaded.StreamIdleTimeoutSeconds, 15, 300);
+                    loaded.InputCostPerMillionTokens = SanitizeRateOverride(loaded.InputCostPerMillionTokens);
+                    loaded.OutputCostPerMillionTokens = SanitizeRateOverride(loaded.OutputCostPerMillionTokens);
+                    loaded.CacheWriteCostPerMillionTokens = SanitizeRateOverride(loaded.CacheWriteCostPerMillionTokens);
+                    loaded.CacheReadCostPerMillionTokens = SanitizeRateOverride(loaded.CacheReadCostPerMillionTokens);
                     loaded.Effort = NormalizeEffort(loaded.Effort);
                     if (string.IsNullOrWhiteSpace(loaded.PushToTalkHotkey))
                     {
@@ -258,6 +262,31 @@ public sealed class AppSettings
         return null;
     }
 
+    public SkydiveWin.Services.CostEstimate EstimateCostForModel(
+        string? modelId,
+        long inputTokens,
+        long outputTokens,
+        long cacheWriteTokens,
+        long cacheReadTokens)
+    {
+        string effectiveModel = string.IsNullOrWhiteSpace(modelId) ? (Model ?? string.Empty) : modelId;
+        bool isPrimaryModel = SkydiveWin.Services.ModelPricing.IsSameConfiguredModel(effectiveModel, Model);
+        var overrides = SkydiveWin.Services.ModelPriceOverrides.CreateSanitized(
+            InputCostPerMillionTokens,
+            CacheWriteCostPerMillionTokens,
+            CacheReadCostPerMillionTokens,
+            OutputCostPerMillionTokens);
+
+        return SkydiveWin.Services.ModelPricing.Estimate(
+            effectiveModel,
+            inputTokens,
+            outputTokens,
+            cacheWriteTokens,
+            cacheReadTokens,
+            overrides: overrides,
+            overridesApply: isPrimaryModel);
+    }
+
     public double EstimateCostUsd(long inputTokens, long outputTokens, long cacheWriteTokens, long cacheReadTokens) =>
         EstimateCostUsdForModel(Model, inputTokens, outputTokens, cacheWriteTokens, cacheReadTokens);
 
@@ -266,14 +295,13 @@ public sealed class AppSettings
         long inputTokens,
         long outputTokens,
         long cacheWriteTokens,
-        long cacheReadTokens)
-    {
-        var (inRate, outRate, writeRate, readRate) = GetRatesPerMillion(modelId);
-        return (inputTokens * inRate
-              + outputTokens * outRate
-              + cacheWriteTokens * writeRate
-              + cacheReadTokens * readRate) / 1_000_000.0;
-    }
+        long cacheReadTokens) =>
+        EstimateCostForModel(modelId, inputTokens, outputTokens, cacheWriteTokens, cacheReadTokens).EffectiveCostUsd;
+
+    private static double? SanitizeRateOverride(double? value) =>
+        value.HasValue && double.IsFinite(value.Value) && value.Value >= 0.0
+            ? value.Value
+            : null;
 
     private static string NormalizeEffort(string? value)
     {
@@ -284,33 +312,5 @@ public sealed class AppSettings
 
         string norm = value.Trim().ToLowerInvariant();
         return norm is "low" or "medium" or "high" ? norm : "medium";
-    }
-
-    private (double InRate, double OutRate, double WriteRate, double ReadRate) GetRatesPerMillion(string? overrideModel = null)
-    {
-        string effectiveModel = string.IsNullOrWhiteSpace(overrideModel) ? (Model ?? string.Empty) : overrideModel;
-        bool isPrimaryModel = effectiveModel.Equals(Model ?? string.Empty, StringComparison.OrdinalIgnoreCase);
-        var modelLower = effectiveModel.ToLowerInvariant();
-
-        // Standard Anthropic API rates per million tokens, overridable via appsettings.json for primary model.
-        (double defIn, double defOut, double defWrite, double defRead) = modelLower switch
-        {
-            var m when m.Contains("opus") => (5.00, 25.00, 6.25, 0.50),
-            var m when m.Contains("sonnet") => (3.00, 15.00, 3.75, 0.30),
-            var m when m.Contains("haiku-4") || m.Contains("haiku-3") => (1.00, 5.00, 1.25, 0.10),
-            _ => (0.10, 0.50, 0.125, 0.01) // Claude Haiku 5.5 standard tier
-        };
-
-        if (!isPrimaryModel)
-        {
-            return (defIn, defOut, defWrite, defRead);
-        }
-
-        return (
-            InputCostPerMillionTokens ?? defIn,
-            OutputCostPerMillionTokens ?? defOut,
-            CacheWriteCostPerMillionTokens ?? defWrite,
-            CacheReadCostPerMillionTokens ?? defRead
-        );
     }
 }

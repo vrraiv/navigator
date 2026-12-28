@@ -36,13 +36,24 @@ public sealed record ScreenWatcherTriggerEvent(
     string Summary,
     bool Expired,
     bool WindowClosed,
-    double CostUsd = 0.0);
+    double CostUsd = 0.0,
+    bool IsPriceKnown = true);
 
 public sealed record WatcherAiCheckResult(
     bool Triggered,
     string Summary,
     long InputTokens,
-    long OutputTokens);
+    long OutputTokens,
+    long CacheCreationInputTokens = 0,
+    long CacheReadInputTokens = 0,
+    string? ResponseModel = null);
+
+public sealed record WatcherUsageEvent(
+    long InputTokens,
+    long OutputTokens,
+    long CacheWriteTokens,
+    long CacheReadTokens,
+    CostEstimate Estimate);
 
 /// <summary>
 /// Abstraction over zero-token ambient screen watchers (PrintWindow polling + optional rate-limited
@@ -53,6 +64,7 @@ public interface IScreenWatcherService
     int ActiveWatcherCount { get; }
     event Action<int>? ActiveWatcherCountChanged;
     event Action<ScreenWatcherTriggerEvent>? WatcherTriggered;
+    event Action<WatcherUsageEvent>? WatcherUsageRecorded;
     event Action<long, long, double>? WatcherUsageIncurred;
 
     ScreenWatcherSummary StartWatcher(ScreenWatcherRequest request);

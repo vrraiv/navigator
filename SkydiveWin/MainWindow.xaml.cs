@@ -116,8 +116,15 @@ public partial class MainWindow : Window
             _screenWatcher.ActiveWatcherCountChanged += _ => Dispatcher.InvokeAsync(() =>
                 UpdateInfoPopover(_agentController?.SessionUsage ?? TokenUsageSnapshot.Zero));
             _screenWatcher.WatcherTriggered += OnScreenWatcherTriggered;
-            _screenWatcher.WatcherUsageIncurred += (inTok, outTok, costUsd) =>
-                _agentController?.RecordExternalUsage(inTok, outTok, costUsd);
+            _screenWatcher.WatcherUsageRecorded += evt =>
+                _agentController?.RecordExternalUsage(
+                    evt.InputTokens,
+                    evt.OutputTokens,
+                    evt.Estimate.EffectiveCostUsd,
+                    evt.CacheWriteTokens,
+                    evt.CacheReadTokens,
+                    evt.Estimate.IsPriceKnown,
+                    evt.Estimate.KnownCostUsd);
         }
         _dismissBar.ClearRequested += OnClearAnnotationsRequested;
 
@@ -380,7 +387,10 @@ public partial class MainWindow : Window
     {
         Dispatcher.InvokeAsync(() =>
         {
-            WriteDiagnosticLog($"[WATCHER {evt.WatcherId}] {evt.Summary} (cost=${evt.CostUsd:F5})");
+            string costNote = evt.IsPriceKnown
+                ? $"cost=${evt.CostUsd:F5}"
+                : $"{CostEstimate.PriceUnknownText}; limit=${evt.CostUsd:F5}";
+            WriteDiagnosticLog($"[WATCHER {evt.WatcherId}] {evt.Summary} ({costNote})");
             AppendActivity(evt.Summary);
             _overlayWindow.ShowToast(
                 evt.Expired || evt.WindowClosed ? "Watcher Stopped" : evt.Title,
@@ -1307,11 +1317,23 @@ public partial class MainWindow : Window
         UpdateInfoPopover(usage);
     }
 
-    private void UpdateInfoPopover(TokenUsageSnapshot usage)
+    public static string FormatSessionSpend(TokenUsageSnapshot usage)
     {
-        InfoSpendText.Text = usage.LastTurnCostUsd > 0 && usage.TurnCount > 1
+        if (usage.HasUnknownPrice)
+        {
+            return usage.KnownCostUsd > 0
+                ? $"${usage.KnownCostUsd:F4} + {CostEstimate.PriceUnknownText}"
+                : CostEstimate.PriceUnknownText;
+        }
+
+        return usage.LastTurnCostUsd > 0 && usage.TurnCount > 1
             ? $"${usage.EstimatedCostUsd:F4} (+${usage.LastTurnCostUsd:F4})"
             : $"${usage.EstimatedCostUsd:F4}";
+    }
+
+    private void UpdateInfoPopover(TokenUsageSnapshot usage)
+    {
+        InfoSpendText.Text = FormatSessionSpend(usage);
 
         if (usage.LastTurnTokensPerSecond > 0)
         {

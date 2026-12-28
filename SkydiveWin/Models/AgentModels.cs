@@ -42,7 +42,9 @@ public sealed record TokenUsageSnapshot(
     double LastTurnCostUsd = 0.0,
     int FastPathCount = 0,
     long LastTurnTtftMs = 0,
-    long LastTurnGenerationMs = 0)
+    long LastTurnGenerationMs = 0,
+    bool HasUnknownPrice = false,
+    double KnownCostUsd = 0.0)
 {
     public static readonly TokenUsageSnapshot Zero = new(0, 0, 0, 0, 0.0);
 
@@ -79,31 +81,43 @@ public sealed record TokenUsageSnapshot(
         double addCostUsd,
         long turnDurationMs = 0,
         long ttftMs = 0,
-        long generationMs = 0) =>
+        long generationMs = 0,
+        bool isPriceKnown = true,
+        double? knownCostUsd = null) =>
         new(
-            InputTokens + addInput,
-            OutputTokens + addOutput,
-            CacheCreationInputTokens + addCacheWrite,
-            CacheReadInputTokens + addCacheRead,
+            InputTokens + Math.Max(0, addInput),
+            OutputTokens + Math.Max(0, addOutput),
+            CacheCreationInputTokens + Math.Max(0, addCacheWrite),
+            CacheReadInputTokens + Math.Max(0, addCacheRead),
             EstimatedCostUsd + addCostUsd,
             TurnCount + 1,
-            addOutput,
+            Math.Max(0, addOutput),
             turnDurationMs,
             TotalTurnDurationMs + Math.Max(0, turnDurationMs),
             addCostUsd,
             FastPathCount,
             ttftMs,
-            generationMs);
+            generationMs,
+            HasUnknownPrice || !isPriceKnown,
+            KnownCostUsd + (isPriceKnown ? (knownCostUsd ?? addCostUsd) : 0.0));
 
     public TokenUsageSnapshot AddExternal(
         long addInput,
         long addOutput,
-        double addCostUsd) =>
+        double addCostUsd,
+        long addCacheWrite = 0,
+        long addCacheRead = 0,
+        bool isPriceKnown = true,
+        double? knownCostUsd = null) =>
         this with
         {
-            InputTokens = InputTokens + addInput,
-            OutputTokens = OutputTokens + addOutput,
-            EstimatedCostUsd = EstimatedCostUsd + addCostUsd
+            InputTokens = InputTokens + Math.Max(0, addInput),
+            OutputTokens = OutputTokens + Math.Max(0, addOutput),
+            CacheCreationInputTokens = CacheCreationInputTokens + Math.Max(0, addCacheWrite),
+            CacheReadInputTokens = CacheReadInputTokens + Math.Max(0, addCacheRead),
+            EstimatedCostUsd = EstimatedCostUsd + addCostUsd,
+            HasUnknownPrice = HasUnknownPrice || !isPriceKnown,
+            KnownCostUsd = KnownCostUsd + (isPriceKnown ? (knownCostUsd ?? addCostUsd) : 0.0)
         };
 
     public TokenUsageSnapshot AddFastPath() =>
