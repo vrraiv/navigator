@@ -274,8 +274,8 @@ public sealed partial class InjectionGuardTests
             approve: false);
 
         ApprovalRequest request = Assert.Single(approvals);
-        Assert.Equal("Type this into Windows Terminal?", request.Title);
-        Assert.Equal("TEXT TO TYPE", request.ContentLabel);
+        Assert.Equal("Run this in Windows Terminal?", request.Title);
+        Assert.Equal("COMMAND TO RUN", request.ContentLabel);
         Assert.Equal(text, request.RawCommand);
         Assert.Contains("terminal", request.Reason);
         Assert.Contains("press Enter", request.Reason);
@@ -471,6 +471,57 @@ public sealed partial class InjectionGuardTests
         Assert.Equal("Type this into Command Prompt?", request.Title);
         Assert.Contains("declined", ToolResultJson(payloads));
         Assert.Equal(0, input.SuppressedKeyDownCount);
+    }
+
+    [Fact]
+    public async Task TypeText_InTerminal_DistinguishesRunningFromJustTyping()
+    {
+        var runActivities = new List<string>();
+        var (_, runApprovals, _) = await RunToolAsync(
+            ToolUse("t_run", "type_text", """{ "text": "echo hi", "commit": "enter" }"""),
+            new FakeWindowProbe(Editor),
+            approve: false,
+            uiaProcess: "Code",
+            focusedName: "Terminal 1, pwsh",
+            activities: runActivities);
+
+        ApprovalRequest runCard = Assert.Single(runApprovals);
+        Assert.Equal("Run this in the terminal in VS Code?", runCard.Title);
+        Assert.Equal("COMMAND TO RUN", runCard.ContentLabel);
+        Assert.Contains("Needs your OK to run a command in the terminal in VS Code.", runActivities);
+        AssertPlainLanguage(runCard);
+
+        var (_, newlineApprovals, _) = await RunToolAsync(
+            ToolUse("t_nl", "type_text", """{ "text": "echo hi\n", "commit": "none" }"""),
+            new FakeWindowProbe(Terminal),
+            approve: false);
+
+        ApprovalRequest newlineCard = Assert.Single(newlineApprovals);
+        Assert.Equal("Run this in Windows Terminal?", newlineCard.Title);
+        Assert.Equal("COMMAND TO RUN", newlineCard.ContentLabel);
+
+        var (_, typeOnlyApprovals, _) = await RunToolAsync(
+            ToolUse("t_type", "type_text", """{ "text": "echo hi", "commit": "none" }"""),
+            new FakeWindowProbe(Editor),
+            approve: false,
+            uiaProcess: "Code",
+            focusedName: "Terminal 1, pwsh");
+
+        ApprovalRequest typeOnlyCard = Assert.Single(typeOnlyApprovals);
+        Assert.Equal("Type this into the terminal in VS Code?", typeOnlyCard.Title);
+        Assert.Equal("TEXT TO TYPE", typeOnlyCard.ContentLabel);
+
+        // An elevated non-terminal window still asks to type, not run, even with commit=enter.
+        var elevated = new WindowProbeInfo(new IntPtr(106), "regedit", "RegEdit_RegEdit", "Registry Editor", true, false);
+        var (_, elevatedApprovals, _) = await RunToolAsync(
+            ToolUse("t_elev", "type_text", """{ "text": "hello", "commit": "enter" }"""),
+            new FakeWindowProbe(elevated),
+            approve: false,
+            uiaProcess: "regedit");
+
+        ApprovalRequest elevatedCard = Assert.Single(elevatedApprovals);
+        Assert.Equal("Type this into Registry Editor?", elevatedCard.Title);
+        Assert.Equal("TEXT TO TYPE", elevatedCard.ContentLabel);
     }
 
     [Fact]

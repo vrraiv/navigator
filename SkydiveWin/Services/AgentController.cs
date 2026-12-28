@@ -3035,21 +3035,28 @@ public sealed class AgentController : IAgentController
         string commit,
         CancellationToken ct)
     {
+        bool willSubmit = commit == "enter" || SendGuardPolicy.TextContainsLineBreak(text);
         string thenEnter = commit == "enter" ? " Navigator will press Enter afterwards." : string.Empty;
         string lineBreaks = SendGuardPolicy.TextContainsLineBreak(text) ? " Line breaks in the text also act as Enter." : string.Empty;
         return CheckCommandSurfaceGuardAsync(
             probe,
             focusedElementName,
             _ => true,
-            surface => new GuardCard(
-                Title: $"Type this into {surface.DisplayName}?",
-                ContentLabel: "TEXT TO TYPE",
-                Content: text,
-                Reason: $"{surface.Risk}{thenEnter}{lineBreaks}",
-                UndoNote: "Can't be undone once it runs",
-                WaitingStatus: $"Needs your OK to type into {surface.DisplayName}.",
-                TargetName: surface.DisplayName,
-                TimeoutSeconds: _settings.ApprovalTimeoutSeconds),
+            surface =>
+            {
+                bool runsCommand = willSubmit && surface.Kind is CommandSurfaceKind.Terminal or CommandSurfaceKind.RunDialog;
+                return new GuardCard(
+                    Title: runsCommand ? $"Run this in {surface.DisplayName}?" : $"Type this into {surface.DisplayName}?",
+                    ContentLabel: runsCommand ? "COMMAND TO RUN" : "TEXT TO TYPE",
+                    Content: text,
+                    Reason: $"{surface.Risk}{thenEnter}{lineBreaks}",
+                    UndoNote: "Can't be undone once it runs",
+                    WaitingStatus: runsCommand
+                        ? $"Needs your OK to run a command in {surface.DisplayName}."
+                        : $"Needs your OK to type into {surface.DisplayName}.",
+                    TargetName: surface.DisplayName,
+                    TimeoutSeconds: _settings.ApprovalTimeoutSeconds);
+            },
             ct);
     }
 
