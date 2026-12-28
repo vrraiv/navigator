@@ -326,12 +326,15 @@ public sealed class Phase2SettingsAndLimitsTests
             onSecondInstanceSignaled: () => signaled.TrySetResult(true));
         Assert.True(primary.IsPrimaryInstance);
 
-        // Windows Mutex is re-entrant on the owning thread, so test second-instance acquisition from another thread.
-        bool secondaryIsPrimary = await Task.Run(() =>
+        // Windows Mutex is re-entrant on the owning OS thread, so acquire the second instance on a dedicated OS thread.
+        bool secondaryIsPrimary = true;
+        var secondThread = new Thread(() =>
         {
             using var secondary = SingleInstanceGuard.TryAcquire(mutexName, eventName);
-            return secondary.IsPrimaryInstance;
+            secondaryIsPrimary = secondary.IsPrimaryInstance;
         });
+        secondThread.Start();
+        Assert.True(secondThread.Join(TimeSpan.FromSeconds(5)));
         Assert.False(secondaryIsPrimary);
 
         bool gotSignal = await signaled.Task.WaitAsync(TimeSpan.FromSeconds(2));
