@@ -95,7 +95,10 @@ Further tests:
 
 The owner compares one UTC day of the ledger with the Console's figures for Navigator's own API key, about 24 hours later, because Console data can take that long to arrive.
 
-- **The day must exercise the fix.** It includes at least one Haiku thread that crosses 100,000 prompt tokens and at least one request on another model. A day of short Haiku threads would test only the lower tier.
+- **The day covers ordinary use and a second model.** It includes ordinary Haiku threads and at least one request on another model.
+- **The higher Haiku tier is not part of the acceptance day.** Navigator asks the API to drop old tool results once a prompt passes 30,000 tokens, keeping the last three (`clear_tool_uses` in `ClaudeAgentClient`). A thread of ordinary clicking and typing is therefore estimated to need more than 200 turns to reach 100,000 prompt tokens, which would be hard to produce on purpose. The tier rests on the unit tests and the pricing page.
+- **The largest prompt of the day is noted.** It is the highest $I + W + R$ on any ledger line, and it shows how close real use comes to the threshold.
+- **Estimated lines are set aside.** A ledger line marked `outputEstimated` or `interrupted` carries an estimate of its output tokens, so it is left out when output tokens are compared.
 - **Tokens and dollars are compared separately.** The token totals by type test whether the ledger is complete. The dollar total tests the price table.
 - **Check first what the Console can filter.** It has not been confirmed that the Console's Cost page filters by API key. If only the Usage page does, the acceptance is the token match together with a total priced by hand from the table above.
 
