@@ -87,7 +87,7 @@ public sealed class UserSettingsStore
         _onWarning = onWarning;
 
         _baseDefaults = AppSettings.LoadFromBasePath(BaseSettingsPath);
-        _current = LoadMergedLocked(out bool hadWarning, out string? warning);
+        _current = LoadMergedLocked(out bool hadWarning, out string? warning, out _);
         LoadedWithWarning = hadWarning;
         LastLoadWarning = warning;
 
@@ -146,7 +146,8 @@ public sealed class UserSettingsStore
 
     /// <summary>
     /// Re-reads user-settings.json from disk when idle (never while a run write-lock is held) so hand edits
-    /// take effect on the next request without restarting Navigator.
+    /// take effect on the next request without restarting Navigator. If the file cannot be parsed (e.g. a
+    /// half-edited JSON syntax error), keeps the last valid settings intact instead of reverting lowered limits.
     /// </summary>
     public AppSettings ReloadFromDisk()
     {
@@ -160,11 +161,23 @@ public sealed class UserSettingsStore
                 return _current.Clone();
             }
 
-            _current = LoadMergedLocked(out bool hadWarning, out warning);
+            AppSettings candidate = LoadMergedLocked(out bool hadWarning, out warning, out bool parseFailed);
             LoadedWithWarning = hadWarning;
-            if (warning is not null)
+            if (parseFailed)
             {
+                // Keep last good _current so a half-edited file never resets a lowered spend limit to defaults.
+                warning = warning is not null
+                    ? warning.Replace("; using defaults.", "; kept previous settings.", StringComparison.Ordinal)
+                    : "User settings file could not be parsed; kept previous settings.";
                 LastLoadWarning = warning;
+            }
+            else
+            {
+                _current = candidate;
+                if (warning is not null)
+                {
+                    LastLoadWarning = warning;
+                }
             }
 
             snapshot = _current.Clone();
@@ -330,10 +343,11 @@ public sealed class UserSettingsStore
         }
     }
 
-    private AppSettings LoadMergedLocked(out bool hadWarning, out string? warningMessage)
+    private AppSettings LoadMergedLocked(out bool hadWarning, out string? warningMessage, out bool parseFailed)
     {
         hadWarning = false;
         warningMessage = null;
+        parseFailed = false;
         AppSettings merged = _baseDefaults.Clone();
         merged.SanitizeInPlace();
 
@@ -354,10 +368,12 @@ public sealed class UserSettingsStore
             if (userNode is not JsonObject userObj)
             {
                 hadWarning = true;
+                parseFailed = true;
                 warningMessage = "Ignored user-settings.json because it is not a JSON object; using defaults.";
                 return merged;
             }
 
+            var unknownKeys = new List<string>();
             var invalidKeys = new List<string>();
             foreach (var kv in userObj)
             {
@@ -368,6 +384,7 @@ public sealed class UserSettingsStore
 
                 if (!WritableProperties.TryGetValue(targetKey, out PropertyInfo? prop))
                 {
+                    unknownKeys.Add(kv.Key);
                     continue;
                 }
 
@@ -393,10 +410,21 @@ public sealed class UserSettingsStore
 
             merged.SanitizeInPlace();
 
-            if (invalidKeys.Count > 0)
+            if (unknownKeys.Count > 0 || invalidKeys.Count > 0)
             {
                 hadWarning = true;
-                warningMessage = $"Ignored invalid value(s) in user-settings.json ({string.Join(", ", invalidKeys)}); kept defaults for those setting(s).";
+                var parts = new List<string>();
+                if (unknownKeys.Count > 0)
+                {
+                    parts.Add($"unknown setting(s): {string.Join(", ", unknownKeys)}");
+                }
+
+                if (invalidKeys.Count > 0)
+                {
+                    parts.Add($"invalid value(s): {string.Join(", ", invalidKeys)}");
+                }
+
+                warningMessage = $"Ignored {string.Join("; ", parts)} in user-settings.json; kept defaults for those setting(s).";
             }
 
             return merged;
@@ -404,6 +432,7 @@ public sealed class UserSettingsStore
         catch (Exception ex)
         {
             hadWarning = true;
+            parseFailed = true;
             warningMessage = $"User settings file could not be read ({ex.Message}); using defaults.";
             return merged;
         }

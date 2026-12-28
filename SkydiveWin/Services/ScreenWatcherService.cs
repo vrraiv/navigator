@@ -656,6 +656,14 @@ public sealed class ScreenWatcherService : IScreenWatcherService, IDisposable
             string? apiKey = _apiKeyProvider();
             if (!string.IsNullOrWhiteSpace(apiKey))
             {
+                AppSettings activeSettings = _settingsStore?.ReloadFromDisk() ?? _settings;
+                if (!CanRunAiVerificationUnderSpendLimit(watcher, activeSettings))
+                {
+                    // Keep the watcher armed with PendingAiVerification so it re-checks once spend resets/increases
+                    // without burning the 1/min AI check slot or firing a false trigger.
+                    return;
+                }
+
                 if (!TryAcquireAiCheckSlot(now))
                 {
                     // Rate-limited (<60s since last AI check): retain pending verification so Change-mode triggers are never dropped.
@@ -666,13 +674,6 @@ public sealed class ScreenWatcherService : IScreenWatcherService, IDisposable
                 watcher.PendingAiVerification = false;
                 try
                 {
-                    AppSettings activeSettings = _settingsStore?.ReloadFromDisk() ?? _settings;
-                    if (!CanRunAiVerificationUnderSpendLimit(watcher, activeSettings))
-                    {
-                        // Keep the watcher armed (do not fire a false trigger or remove it) while spend is capped.
-                        return;
-                    }
-
                     // Capture a higher-resolution region (up to 1568px) ONLY when running the AI check so 4K text stays legible.
                     var hiRes = CaptureWindowRegionPrintWindow(watcher, maxLongEdge: 1568);
                     var (aiBgra, aiW, aiH) = hiRes is { } hr && !IsUniformColorBuffer(hr.Bgra, hr.Width, hr.Height)
@@ -738,8 +739,8 @@ public sealed class ScreenWatcherService : IScreenWatcherService, IDisposable
 
     /// <summary>
     /// Checks whether an AI-verified watcher may issue its API check under current session/daily limits.
-    /// When capped, keeps the watcher armed and disarms until change (emitting a single pause notice) rather
-    /// than firing a false trigger and deleting the watcher.
+    /// When capped, keeps the watcher armed with PendingAiVerification (emitting a single pause notice) so it
+    /// re-checks automatically once spend resets or increases, even if the screen stays still.
     /// </summary>
     public bool CanRunAiVerificationUnderSpendLimit(ScreenWatcherState watcher, AppSettings? settingsOverride = null)
     {
@@ -747,8 +748,7 @@ public sealed class ScreenWatcherService : IScreenWatcherService, IDisposable
         SpendLimitCheckResult? limitCheck = _spendTracker?.CheckWatcherLimits(activeSettings);
         if (limitCheck is { IsExceeded: true })
         {
-            watcher.ConsecutiveStableFrames = 0;
-            watcher.DisarmedUntilChange = true;
+            watcher.PendingAiVerification = true;
             if (!watcher.PausedForSpendLimit)
             {
                 watcher.PausedForSpendLimit = true;

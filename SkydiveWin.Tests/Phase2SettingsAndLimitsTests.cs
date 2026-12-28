@@ -185,6 +185,68 @@ public sealed class Phase2SettingsAndLimitsTests
     }
 
     [Fact]
+    public void UserSettingsStore_MisspelledKeyWarnsAndKeepsValidKeys()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            string basePath = Path.Combine(dir, "appsettings.json");
+            string userPath = Path.Combine(dir, "user-settings.json");
+
+            File.WriteAllText(basePath, """{ "Model": "claude-haiku-5-5", "MaxTurns": 40, "MaxDailyCostUsd": 5.00 }""");
+            File.WriteAllText(userPath, """{ "MaxDailyCost": 1.00, "MaxTurns": 55 }""");
+
+            var warnings = new List<string>();
+            var store = new UserSettingsStore(basePath, userPath, onWarning: w => warnings.Add(w));
+            AppSettings merged = store.Current;
+
+            Assert.True(store.LoadedWithWarning);
+            Assert.Single(warnings);
+            Assert.Contains("MaxDailyCost", warnings[0], StringComparison.Ordinal);
+            Assert.Equal(5.00, merged.MaxDailyCostUsd, precision: 6);
+            Assert.Equal(55, merged.MaxTurns);
+        }
+        finally
+        {
+            DeleteTempDir(dir);
+        }
+    }
+
+    [Fact]
+    public void UserSettingsStore_ReloadWithSyntaxError_KeepsPreviousValidSettingsAndWarns()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            string basePath = Path.Combine(dir, "appsettings.json");
+            string userPath = Path.Combine(dir, "user-settings.json");
+
+            File.WriteAllText(basePath, """{ "Model": "claude-haiku-5-5", "MaxDailyCostUsd": 5.00 }""");
+            File.WriteAllText(userPath, """{ "MaxDailyCostUsd": 1.00 }""");
+
+            var warnings = new List<string>();
+            var store = new UserSettingsStore(basePath, userPath, onWarning: w => warnings.Add(w));
+            Assert.Equal(1.00, store.Current.MaxDailyCostUsd, precision: 6);
+            Assert.Empty(warnings);
+
+            // Simulate a half-edited file saved with a JSON syntax error between requests.
+            File.WriteAllText(userPath, """{ "MaxDailyCostUsd": """);
+            AppSettings afterBadReload = store.ReloadFromDisk();
+
+            Assert.True(store.LoadedWithWarning);
+            Assert.Single(warnings);
+            Assert.Contains("kept previous settings", warnings[0], StringComparison.OrdinalIgnoreCase);
+            // Lowered $1.00 limit MUST stay active rather than reverting to $5.00!
+            Assert.Equal(1.00, afterBadReload.MaxDailyCostUsd, precision: 6);
+            Assert.Equal(1.00, store.Current.MaxDailyCostUsd, precision: 6);
+        }
+        finally
+        {
+            DeleteTempDir(dir);
+        }
+    }
+
+    [Fact]
     public async Task HandEditToUserSettingsWhileIdle_AppliesAtNextRequestWithoutRestart()
     {
         string dir = CreateTempDir();
@@ -295,17 +357,21 @@ public sealed class Phase2SettingsAndLimitsTests
             ExpiresAtUtc = DateTimeOffset.UtcNow.AddMinutes(30)
         };
 
-        // First check at limit: returns false (skips AI check), disarms until change, emits ONE pause notice.
+        // First check at limit: returns false (skips AI check), keeps PendingAiVerification armed, emits ONE pause notice.
         Assert.False(watcherService.CanRunAiVerificationUnderSpendLimit(state, settings));
-        Assert.True(state.DisarmedUntilChange);
+        Assert.True(state.PendingAiVerification);
         Assert.True(state.PausedForSpendLimit);
         Assert.Single(pauseNotices);
+
+        // Even if the screen stays completely still (diff = 0), EvaluatePollFrame keeps re-checking while PendingAiVerification is set.
+        state.HasBaseline = true;
+        Assert.Equal(WatcherPollOutcome.Triggered, ScreenWatcherService.EvaluatePollFrame(state, 0.0, DateTimeOffset.UtcNow));
 
         // Repeated check while still capped does NOT spam duplicate pause notices.
         Assert.False(watcherService.CanRunAiVerificationUnderSpendLimit(state, settings));
         Assert.Single(pauseNotices);
 
-        // Once limit is raised above current spend, watcher automatically unpauses and can verify again.
+        // Once limit is raised above current spend, watcher automatically unpauses and can verify again without needing a new screen change.
         var raisedSettings = settings.Clone();
         raisedSettings.MaxSessionCostUsd = 1.00;
         Assert.True(watcherService.CanRunAiVerificationUnderSpendLimit(state, raisedSettings));
