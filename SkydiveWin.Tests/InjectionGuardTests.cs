@@ -454,6 +454,51 @@ public sealed partial class InjectionGuardTests
     }
 
     [Fact]
+    public async Task RightClick_InAnEditorWithUnfocusedTerminalPane_StillAsks()
+    {
+        // On Electron/VS Code, an unfocused xterm canvas is not indexed under the pointer and FromPoint returns the
+        // outer document, so focus/pointer names do not mention "terminal". Right-clicking the editor must still ask.
+        var (payloads, approvals, input) = await RunToolAsync(
+            ToolUse("t_rc", "right_click", """{ "x": 800, "y": 540, "label": "VS Code terminal" }"""),
+            new FakeWindowProbe(Editor),
+            approve: false,
+            uiaProcess: "Code",
+            focusedName: "Welcome",
+            nameUnderPointer: "Welcome - Visual Studio Code");
+
+        ApprovalRequest request = Assert.Single(approvals);
+        Assert.Equal("Right-click in VS Code?", request.Title);
+        Assert.Contains("terminal pane", request.Reason);
+        Assert.Contains("pastes", request.Reason);
+        AssertPlainLanguage(request);
+        Assert.Contains("declined", ToolResultJson(payloads));
+        Assert.Equal(0, input.SuppressedEventCount);
+
+        // Elevated editors are covered too.
+        var elevatedEditor = Editor with { IsElevated = true };
+        var (_, elevApprovals, elevInput) = await RunToolAsync(
+            ToolUse("t_rc_elev", "right_click", """{ "x": 800, "y": 540, "label": "VS Code terminal" }"""),
+            new FakeWindowProbe(elevatedEditor),
+            approve: false,
+            uiaProcess: "Code",
+            focusedName: "Welcome",
+            nameUnderPointer: "Welcome - Visual Studio Code");
+
+        Assert.Equal("Right-click in VS Code?", Assert.Single(elevApprovals).Title);
+        Assert.Equal(0, elevInput.SuppressedEventCount);
+
+        // Left-clicking the same unfocused editor still needs no approval.
+        var (_, leftApprovals, _) = await RunToolAsync(
+            ToolUse("t_lc", "click_point", """{ "x": 800, "y": 540, "label": "Editor tab" }"""),
+            new FakeWindowProbe(Editor),
+            approve: false,
+            uiaProcess: "Code",
+            focusedName: "Welcome",
+            nameUnderPointer: "Welcome - Visual Studio Code");
+        Assert.Empty(leftApprovals);
+    }
+
+    [Fact]
     public async Task TypeText_InAClassicConsole_ReachesTheApprovalCard()
     {
         // Found on a live desktop: Command Prompt reports its text area as a non-editable document, and typing was

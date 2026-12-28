@@ -3135,22 +3135,43 @@ public sealed class AgentController : IAgentController
         CommandSurface atPoint = CommandSurfacePolicy.Classify(windowAtPoint);
 
         string? nameUnderPointer = knownLabel;
+        bool alreadyGatedRightClick = rightClick && CommandSurfacePolicy.ClickNeedsApproval(atPoint, button);
         if (nameUnderPointer is null
-            && (atPoint.Kind == CommandSurfaceKind.RunDialog || (rightClick && !atPoint.IsCommandSurface)))
+            && (atPoint.Kind == CommandSurfaceKind.RunDialog || (rightClick && !alreadyGatedRightClick)))
         {
             nameUnderPointer = (await _uiAutomation.HitTestPhysicalPointAsync(physicalX, physicalY, ct)).Name;
         }
 
         // A terminal pane inside an editor shows only through an element's name. Editors are built on a browser
-        // engine, where the live read may return the whole window, so the snapshot and the focused element are
-        // asked as well. Any one of them is enough to ask first.
+        // engine, where the live read returns the whole window and an unfocused xterm canvas is unindexed in the
+        // snapshot — so if focus is elsewhere (the editor or another window), none of those three sources will
+        // mention "terminal" even when right-clicking directly into a visible terminal pane. Gate any right-click
+        // inside an editor that can host a terminal pane.
         string? terminalHint = null;
-        if (rightClick && !atPoint.IsCommandSurface)
+        if (rightClick && !alreadyGatedRightClick)
         {
             var names = new List<string?> { nameUnderPointer };
             names.AddRange(snapshotNames ?? []);
             names.Add((await _uiAutomation.QueryLiveFocusSummaryAsync(ct))?.Name);
-            terminalHint = names.FirstOrDefault(n => CommandSurfacePolicy.Classify(windowAtPoint, n).IsCommandSurface);
+            terminalHint = names.FirstOrDefault(n => CommandSurfacePolicy.Classify(windowAtPoint, n).Kind == CommandSurfaceKind.Terminal);
+
+            if (terminalHint is null && CommandSurfacePolicy.MayHostTerminalPane(windowAtPoint.ProcessName))
+            {
+                string app = UserFacingFormatter.FormatAppName(windowAtPoint.ProcessName);
+                return await RequestWindowApprovalAsync(
+                    () => _windowProbe.GetAtPoint(physicalX, physicalY),
+                    windowAtPoint,
+                    new GuardCard(
+                        Title: $"Right-click in {app}?",
+                        ContentLabel: "ACTION",
+                        Content: "Right-click",
+                        Reason: "If this lands in a terminal pane, a right-click pastes whatever was last copied, and pasted text can run as a command.",
+                        UndoNote: "Can't be undone once it runs",
+                        WaitingStatus: $"Needs your OK to right-click in {app}.",
+                        TargetName: app,
+                        TimeoutSeconds: _settings.ApprovalTimeoutSeconds),
+                    ct);
+            }
         }
 
         return await CheckCommandSurfaceGuardAsync(
