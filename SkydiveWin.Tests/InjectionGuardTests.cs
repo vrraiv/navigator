@@ -499,6 +499,117 @@ public sealed partial class InjectionGuardTests
     }
 
     [Fact]
+    public async Task RightClick_OnNamedNonTerminalElementInEditor_NeedsNoApproval()
+    {
+        // click_element resolves a named UIA control (e.g. a file-tree item); the unindexed-canvas fallback must not
+        // fire for it, while right-clicking a resolved terminal element in the same editor still asks.
+        var fileItem = new UiElementInfo { Id = 7, Name = "main.py", ControlType = "TreeItem", X = 40, Y = 180, Width = 140, Height = 24 };
+        var (_, fileApprovals, fileInput) = await RunToolAsync(
+            ToolUse("t_rc_file", "click_element", """{ "element_id": 7, "snapshot_id": 1, "button": "right" }"""),
+            new FakeWindowProbe(Editor),
+            approve: false,
+            elements: [fileItem],
+            uiaProcess: "Code",
+            focusedName: "Welcome");
+
+        Assert.Empty(fileApprovals);
+        Assert.True(fileInput.SuppressedEventCount > 0);
+
+        var termItem = new UiElementInfo { Id = 8, Name = "Terminal 1, pwsh", ControlType = "Edit", X = 100, Y = 500, Width = 600, Height = 200 };
+        var (termPayloads, termApprovals, termInput) = await RunToolAsync(
+            ToolUse("t_rc_term", "click_element", """{ "element_id": 8, "snapshot_id": 1, "button": "right" }"""),
+            new FakeWindowProbe(Editor),
+            approve: false,
+            elements: [termItem],
+            uiaProcess: "Code",
+            focusedName: "Welcome");
+
+        Assert.Equal("Right-click in the terminal in VS Code?", Assert.Single(termApprovals).Title);
+        Assert.Contains("declined", ToolResultJson(termPayloads));
+        Assert.Equal(0, termInput.SuppressedEventCount);
+    }
+
+    [Fact]
+    public async Task RightClick_InEditor_SmartZoomDoesNotAskTwice()
+    {
+        // When Smart Zoom intercepts an ungrounded right-click on turn 1, zero OS input is sent, so the approval card
+        // must wait until turn 2's actual click rather than asking once before the zoom crop and again after.
+        var uia = new FakeUia("Code", "Welcome - Visual Studio Code", focusedName: "Welcome", nameUnderPointer: "Welcome - Visual Studio Code")
+        {
+            CrowdedUnderPointer = true
+        };
+        var run = await RunScenarioAsync(
+            [
+                ToolUse("t_rc1", "right_click", """{ "x": 100, "y": 100, "label": "VS Code terminal" }"""),
+                ToolUse("t_rc2", "right_click", """{ "x": 100, "y": 100, "label": "VS Code terminal" }""")
+            ],
+            new FakeWindowProbe(Editor),
+            approve: true,
+            uia,
+            settings: new AppSettings
+            {
+                AutoZoomUngroundedClicks = true,
+                EnableDriftGuard = false,
+                GateMessagingSend = false,
+                OverlayPreviewDelayMs = 50
+            });
+
+        Assert.Contains("Smart Zoom precision check", run.ToolResult(1));
+        ApprovalRequest card = Assert.Single(run.Approvals);
+        Assert.Equal("Right-click in VS Code?", card.Title);
+        Assert.True(run.Input.SuppressedEventCount > 0);
+    }
+
+    [Fact]
+    public async Task ClickElement_ReResolvesAfterApproval_AndAbortsIfElementVanished()
+    {
+        // If a list/tree reorders or unmounts the element while the approval card is up, click_element re-resolves
+        // after approval and aborts rather than clicking stale coordinates.
+        var payBtn = new UiElementInfo { Id = 3, Name = "Pay $20", ControlType = "Button", X = 120, Y = 260, Width = 80, Height = 30 };
+        var uia = new FakeUia("chrome", "Checkout - Google Chrome", elements: [payBtn], focusedName: "Notes")
+        {
+            FailResolveAfterCalls = 2 // 1: initial resolve, 2: post-preview resolve, 3: post-approval resolve -> gone
+        };
+        var run = await RunScenarioAsync(
+            [ToolUse("t_pay", "click_element", """{ "element_id": 3, "snapshot_id": 1, "button": "left" }""")],
+            new FakeWindowProbe(new WindowProbeInfo(new IntPtr(201), "chrome", "Chrome_WidgetWin_1", "Checkout - Google Chrome", false, false)),
+            approve: true,
+            uia);
+
+        Assert.Single(run.Approvals);
+        Assert.Equal(3, uia.ResolveCalls);
+        Assert.True(run.ToolResultIsError(1));
+        Assert.Contains("no longer visible", run.ToolResult(1), StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(0, run.Input.SuppressedEventCount);
+    }
+
+    [Fact]
+    public async Task TypeText_InTerminal_EmptyTextWithEnter_WarnsAboutExistingLine()
+    {
+        var (_, emptyApprovals, _) = await RunToolAsync(
+            ToolUse("t_empty_enter", "type_text", """{ "text": "", "commit": "enter" }"""),
+            new FakeWindowProbe(Terminal),
+            approve: false);
+
+        ApprovalRequest emptyCard = Assert.Single(emptyApprovals);
+        Assert.Equal("Press Enter in Windows Terminal?", emptyCard.Title);
+        Assert.Equal("KEY TO PRESS", emptyCard.ContentLabel);
+        Assert.Equal("Enter", emptyCard.RawCommand);
+        Assert.Contains("already on the line", emptyCard.Reason);
+        AssertPlainLanguage(emptyCard);
+
+        var (_, textApprovals, _) = await RunToolAsync(
+            ToolUse("t_text_enter", "type_text", """{ "text": "echo hi", "commit": "enter" }"""),
+            new FakeWindowProbe(Terminal),
+            approve: false);
+
+        ApprovalRequest textCard = Assert.Single(textApprovals);
+        Assert.Equal("Run this in Windows Terminal?", textCard.Title);
+        Assert.Contains("already on the line", textCard.Reason);
+        AssertPlainLanguage(textCard);
+    }
+
+    [Fact]
     public async Task TypeText_InAClassicConsole_ReachesTheApprovalCard()
     {
         // Found on a live desktop: Command Prompt reports its text area as a non-editable document, and typing was
@@ -943,12 +1054,21 @@ public sealed partial class InjectionGuardTests
         /// <summary>What UI Automation would report for the focused control and for resolved elements.</summary>
         public bool PasswordField { get; init; }
         public string ControlTypeUnderPointer { get; init; } = "Button";
+        public bool CrowdedUnderPointer { get; init; }
+        public int? FailResolveAfterCalls { get; init; }
+        public int ResolveCalls { get; private set; }
 
         public Task<ForegroundUiContext> ExtractForegroundContextAsync(ScreenScaleMap scaleMap, IntPtr preferredFallbackWindow, CancellationToken cancellationToken) =>
             Task.FromResult(new ForegroundUiContext { SnapshotId = 1, ProcessName = process, WindowTitle = title, Elements = _elements });
 
         public Task<ResolvedLiveElement> ResolveLiveElementForActionAsync(int snapshotId, int elementId, ScreenScaleMap scaleMap, CancellationToken ct)
         {
+            ResolveCalls++;
+            if (FailResolveAfterCalls.HasValue && ResolveCalls > FailResolveAfterCalls.Value)
+            {
+                return Task.FromResult(new ResolvedLiveElement(false, false, 0, 0, Rect.Empty, string.Empty, string.Empty, false, IntPtr.Zero, "Element is no longer visible."));
+            }
+
             UiElementInfo? match = _elements.FirstOrDefault(e => e.Id == elementId);
             return Task.FromResult(match is null
                 ? new ResolvedLiveElement(false, false, 0, 0, Rect.Empty, string.Empty, string.Empty, false, IntPtr.Zero, "Not found")
@@ -961,7 +1081,7 @@ public sealed partial class InjectionGuardTests
             Task.FromResult<FocusedUiSummary?>(new FocusedUiSummary { ControlType = "Edit", Name = focusedName, IsEditable = EditableFocus, IsPassword = PasswordField });
         public Task<string?> TryReadElementValueAsync(int snapshotId, int elementId, CancellationToken ct) => Task.FromResult<string?>(null);
         public Task<PointHitTestSummary> HitTestPhysicalPointAsync(int physicalX, int physicalY, CancellationToken ct) =>
-            Task.FromResult(new PointHitTestSummary(false, null, ControlTypeUnderPointer, nameUnderPointer, Rect.Empty, false));
+            Task.FromResult(new PointHitTestSummary(false, null, ControlTypeUnderPointer, nameUnderPointer, Rect.Empty, CrowdedUnderPointer));
         public IntPtr ResolveTargetWindow(IntPtr preferredFallbackWindow) => preferredFallbackWindow;
 
         /// <summary>False imitates a classic console, whose text area reports as a non-editable document.</summary>

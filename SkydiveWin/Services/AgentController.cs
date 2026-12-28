@@ -1198,8 +1198,10 @@ public sealed class AgentController : IAgentController
                     }
 
                     // Gate clicking Send / Post / Reply buttons inside mail and chat apps.
+                    bool approvalWasShown = false;
                     if (button == "left" && SendGuardPolicy.IsSendLabel(postPreview.ElementLabel))
                     {
+                        bool sendCardExpected = SendGuardWouldAsk(uiContext);
                         var (clickAllowed, sendNote) = await CheckSendGuardAsync(
                             $"click \"{postPreview.ElementLabel}\"",
                             new SendCard("BUTTON", postPreview.ElementLabel, string.Empty, NothingTypedYet: false),
@@ -1209,6 +1211,8 @@ public sealed class AgentController : IAgentController
                         {
                             return TextOutcome(sendNote, isError: true, isDone: false, mutated: true, requestFreshScreenshot: true);
                         }
+
+                        approvalWasShown |= sendCardExpected;
                     }
 
                     await using (await EvadeNavigatorWindowsAsync(postPreview.PhysicalClickX, postPreview.PhysicalClickY))
@@ -1226,6 +1230,8 @@ public sealed class AgentController : IAgentController
                             return TextOutcome(clickSurface.Note, isError: true, isDone: false, mutated: false);
                         }
 
+                        approvalWasShown |= clickSurface.WasApproved;
+
                         if (!clickSurface.WasApproved)
                         {
                             var labelGuard = await CheckConsequentialClickGuardAsync(
@@ -1233,6 +1239,26 @@ public sealed class AgentController : IAgentController
                             if (!labelGuard.Allowed)
                             {
                                 return TextOutcome(labelGuard.Note, isError: true, isDone: false, mutated: false);
+                            }
+
+                            approvalWasShown |= labelGuard.WasApproved;
+                        }
+
+                        // Re-resolve live coordinates if an approval card was up, in case a list or tree reordered while waiting.
+                        if (approvalWasShown)
+                        {
+                            postPreview = await _uiAutomation.ResolveLiveElementForActionAsync(snapshotId, elementId, scaleMap, ct);
+                            if (!postPreview.Success || postPreview.IsOccluded)
+                            {
+                                Log($"click_element #{elementId} aborted after approval: {postPreview.ErrorOrOcclusionReason}");
+                                return TextOutcome(postPreview.ErrorOrOcclusionReason, isError: true, isDone: false, mutated: true, requestFreshScreenshot: true);
+                            }
+
+                            if (HitsSelfProcessWindow(postPreview.PhysicalClickX, postPreview.PhysicalClickY))
+                            {
+                                return TextOutcome(
+                                    $"Click aborted: target ({postPreview.PhysicalClickX}, {postPreview.PhysicalClickY}) is covered by Navigator's own control window.",
+                                    isError: true, isDone: false, mutated: false);
                             }
                         }
 
@@ -1717,9 +1743,51 @@ public sealed class AgentController : IAgentController
                         return TextOutcome(BuildDryRunResult(modPrefix + button + "-click", mx, my), isError: false, isDone: false, mutated: false);
                     }
 
-                    // Gate clicking Send / Post / Reply buttons inside mail and chat apps before Smart Zoom / SendInput.
-                    bool sendGuardHandledClick = false;
+                    // Auto-evade Navigator's own capture-excluded windows (temporarily hiding overlapping widgets without detaching anchors)
+                    await using var widgetEvasionScope = await EvadeNavigatorWindowsAsync(px, py);
+
+                    // Guard 1: Smart Zoom 1:1 native crop confirmation BEFORE approval cards.
+                    // Smart Zoom sends no OS input, so running it first avoids asking the user to approve a zoom-only
+                    // turn and then asking a second time on the actual click turn.
                     PointHitTestSummary? pointerHit = null;
+                    ActiveZoomRegion? matchedZoom = _activeZoom is { } az && az.ContainsModelPoint(mx, my, turn) ? az : null;
+                    bool hasMagnificationGain = scaleMap.ScaleX > 1.05 || scaleMap.ScaleY > 1.05;
+                    if (_settings.AutoZoomUngroundedClicks && hasMagnificationGain && matchedZoom is null)
+                    {
+                        pointerHit = await _uiAutomation.HitTestPhysicalPointAsync(px, py, ct);
+                        if (pointerHit.IsCrowdedOrTiny)
+                        {
+                            var crop = _screenCapture.CaptureNativeZoomCrop(scaleMap, mx, my, 640, 400, decisionFrame.NativeBgraPixels);
+                            _activeZoom = new ActiveZoomRegion(turn, crop.ModelLeft, crop.ModelTop, crop.ModelRight, crop.ModelBottom, decisionFrame);
+
+                            EmitState(AgentRunState.Annotating, dryRun: false);
+                            _overlay.ShowActionHud(shownLabel.Length > 0 ? $"Checking target: {Truncate(shownLabel, 30)}" : "Checking target", OverlayAccent.Annotation);
+                            _overlay.ShowBoundingBox(
+                                crop.PhysicalLeft,
+                                crop.PhysicalTop,
+                                crop.PhysicalWidth,
+                                crop.PhysicalHeight,
+                                $"Checking: {Truncate(label, 24)}",
+                                OverlayAccent.Annotation,
+                                durationMs: 1100);
+
+                            string hitNote = pointerHit.HitInteractiveControl
+                                ? $"small control {pointerHit.ControlType} \"{pointerHit.Name}\" ({pointerHit.PhysicalBounds.Width:F0}x{pointerHit.PhysicalBounds.Height:F0}px)"
+                                : "unindexed/crowded region";
+
+                            Log($"Smart Zoom triggered for click_point \"{label}\" at ({mx}, {my}) [{hitNote}] — requesting 1:1 confirmation.");
+
+                            string promptText =
+                                $"Smart Zoom precision check (no click sent yet): ({mx}, {my}) for \"{label}\" landed on {hitNote}. " +
+                                $"Inspect the attached 1:1 native physical-pixel crop (outer margin numbers show exact full-screen model X in [{crop.ModelLeft}..{crop.ModelRight}] and Y in [{crop.ModelTop}..{crop.ModelBottom}]; amber border triangles mark your proposed ({mx}, {my})). " +
+                                $"Call click_point again with confirmed or refined (x, y) inside this region (or use click_element / type_into_element if an indexed element fits) to execute.";
+
+                            return ImageAndTextOutcome(promptText, crop.Base64Jpeg, isError: false);
+                        }
+                    }
+
+                    // Gate clicking Send / Post / Reply buttons inside mail and chat apps before SendInput.
+                    bool sendGuardHandledClick = false;
                     if (button == "left" && SendGuardPolicy.IsSendButtonClick(uiContext, mx, my, out string sendBtnName))
                     {
                         sendGuardHandledClick = true;
@@ -1734,9 +1802,6 @@ public sealed class AgentController : IAgentController
                         }
                     }
 
-                    // Auto-evade Navigator's own capture-excluded windows (temporarily hiding overlapping widgets without detaching anchors)
-                    await using var widgetEvasionScope = await EvadeNavigatorWindowsAsync(px, py);
-
                     var pointSurface = await CheckClickCommandSurfaceGuardAsync(
                         button, px, py, knownLabel: null, ct, FindSnapshotElementsAt(uiContext, mx, my).Select(e => e.Name).ToList());
                     if (!pointSurface.Allowed)
@@ -1747,7 +1812,7 @@ public sealed class AgentController : IAgentController
                     if (!pointSurface.WasApproved && button != "right" && (_settings.GateConsequentialClicks || _settings.GateMessagingSend))
                     {
                         // Read the label now, under the pointer, so that buttons missing from the turn's snapshot are covered.
-                        var underPointer = await _uiAutomation.HitTestPhysicalPointAsync(px, py, ct);
+                        var underPointer = pointerHit ?? await _uiAutomation.HitTestPhysicalPointAsync(px, py, ct);
                         pointerHit = underPointer;
 
                         // The live read is not enough by itself: in a real Chrome window it returns the whole page,
@@ -1790,50 +1855,13 @@ public sealed class AgentController : IAgentController
                         }
                     }
 
-                    // Guard 1: Per-point decision-time Z-order window stability & self-PID block
+                    // Guard 2: Per-point decision-time Z-order window stability & self-PID block
                     if (!VerifyWindowAtPointUnchanged(zOrderAtDecision, px, py, out string hwndDriftReason))
                     {
                         Log($"click_point ({mx},{my}) aborted by window guard: {hwndDriftReason}");
                         return TextOutcome(
                             $"Click at ({mx}, {my}) aborted safely before SendInput: {hwndDriftReason} Re-observe the fresh screenshot.",
                             isError: true, isDone: false, mutated: true, requestFreshScreenshot: true);
-                    }
-
-                    // Guard 2: Smart Zoom 1:1 native crop confirmation when display is downscaled and target is ungrounded/tiny
-                    ActiveZoomRegion? matchedZoom = _activeZoom is { } az && az.ContainsModelPoint(mx, my, turn) ? az : null;
-                    bool hasMagnificationGain = scaleMap.ScaleX > 1.05 || scaleMap.ScaleY > 1.05;
-                    if (_settings.AutoZoomUngroundedClicks && hasMagnificationGain && matchedZoom is null)
-                    {
-                        var hitInfo = pointerHit ?? await _uiAutomation.HitTestPhysicalPointAsync(px, py, ct);
-                        if (hitInfo.IsCrowdedOrTiny)
-                        {
-                            var crop = _screenCapture.CaptureNativeZoomCrop(scaleMap, mx, my, 640, 400, decisionFrame.NativeBgraPixels);
-                            _activeZoom = new ActiveZoomRegion(turn, crop.ModelLeft, crop.ModelTop, crop.ModelRight, crop.ModelBottom, decisionFrame);
-
-                            EmitState(AgentRunState.Annotating, dryRun: false);
-                            _overlay.ShowActionHud(shownLabel.Length > 0 ? $"Checking target: {Truncate(shownLabel, 30)}" : "Checking target", OverlayAccent.Annotation);
-                            _overlay.ShowBoundingBox(
-                                crop.PhysicalLeft,
-                                crop.PhysicalTop,
-                                crop.PhysicalWidth,
-                                crop.PhysicalHeight,
-                                $"Checking: {Truncate(label, 24)}",
-                                OverlayAccent.Annotation,
-                                durationMs: 1100);
-
-                            string hitNote = hitInfo.HitInteractiveControl
-                                ? $"small control {hitInfo.ControlType} \"{hitInfo.Name}\" ({hitInfo.PhysicalBounds.Width:F0}x{hitInfo.PhysicalBounds.Height:F0}px)"
-                                : "unindexed/crowded region";
-
-                            Log($"Smart Zoom triggered for click_point \"{label}\" at ({mx}, {my}) [{hitNote}] — requesting 1:1 confirmation.");
-
-                            string promptText =
-                                $"Smart Zoom precision check (no click sent yet): ({mx}, {my}) for \"{label}\" landed on {hitNote}. " +
-                                $"Inspect the attached 1:1 native physical-pixel crop (outer margin numbers show exact full-screen model X in [{crop.ModelLeft}..{crop.ModelRight}] and Y in [{crop.ModelTop}..{crop.ModelBottom}]; amber border triangles mark your proposed ({mx}, {my})). " +
-                                $"Call click_point again with confirmed or refined (x, y) inside this region (or use click_element / type_into_element if an indexed element fits) to execute.";
-
-                            return ImageAndTextOutcome(promptText, crop.Base64Jpeg, isError: false);
-                        }
                     }
 
                     // Show click-through preview (OverlayWindow has WDA_EXCLUDEFROMCAPTURE so GDI drift guard never sees it!)
@@ -3045,11 +3073,25 @@ public sealed class AgentController : IAgentController
             surface =>
             {
                 bool runsCommand = willSubmit && surface.Kind is CommandSurfaceKind.Terminal or CommandSurfaceKind.RunDialog;
+                if (runsCommand && string.IsNullOrWhiteSpace(text))
+                {
+                    return new GuardCard(
+                        Title: $"Press Enter in {surface.DisplayName}?",
+                        ContentLabel: "KEY TO PRESS",
+                        Content: "Enter",
+                        Reason: "This can run whatever is already on the line, and Navigator can't show the command line here. Check that window first.",
+                        UndoNote: "Can't be undone once it runs",
+                        WaitingStatus: $"Needs your OK to press Enter in {surface.DisplayName}.",
+                        TargetName: surface.DisplayName,
+                        TimeoutSeconds: _settings.ApprovalTimeoutSeconds);
+                }
+
+                string existingLineNote = runsCommand ? " Anything already on the line will run with it." : string.Empty;
                 return new GuardCard(
                     Title: runsCommand ? $"Run this in {surface.DisplayName}?" : $"Type this into {surface.DisplayName}?",
                     ContentLabel: runsCommand ? "COMMAND TO RUN" : "TEXT TO TYPE",
                     Content: text,
-                    Reason: $"{surface.Risk}{thenEnter}{lineBreaks}",
+                    Reason: $"{surface.Risk}{thenEnter}{lineBreaks}{existingLineNote}",
                     UndoNote: "Can't be undone once it runs",
                     WaitingStatus: runsCommand
                         ? $"Needs your OK to run a command in {surface.DisplayName}."
@@ -3155,7 +3197,9 @@ public sealed class AgentController : IAgentController
             names.Add((await _uiAutomation.QueryLiveFocusSummaryAsync(ct))?.Name);
             terminalHint = names.FirstOrDefault(n => CommandSurfacePolicy.Classify(windowAtPoint, n).Kind == CommandSurfaceKind.Terminal);
 
-            if (terminalHint is null && CommandSurfacePolicy.MayHostTerminalPane(windowAtPoint.ProcessName))
+            if (terminalHint is null
+                && string.IsNullOrWhiteSpace(knownLabel)
+                && CommandSurfacePolicy.MayHostTerminalPane(windowAtPoint.ProcessName))
             {
                 string app = UserFacingFormatter.FormatAppName(windowAtPoint.ProcessName);
                 return await RequestWindowApprovalAsync(
