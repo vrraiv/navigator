@@ -827,7 +827,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        ClearPendingUserAction(clearHighlight: true);
+        ClearPendingUserAction(clearHighlight: true, notifyController: true);
         _agentController?.ResetThread("user clicked New Thread");
         _pendingCursorContextTask = null;
         NewThreadButton.Visibility = Visibility.Collapsed;
@@ -1207,7 +1207,8 @@ public partial class MainWindow : Window
         ClearPendingUserAction(clearHighlight: true, notifyController: false);
         _ = StartAgentRunAsync(
             fromVoice: false,
-            overrideInstruction: continueInstruction);
+            overrideInstruction: continueInstruction,
+            isHandoffContinue: true);
     }
 
     private void UserActionDismissButton_Click(object sender, RoutedEventArgs e)
@@ -1236,10 +1237,13 @@ public partial class MainWindow : Window
         await StartAgentRunAsync(fromVoice: false);
     }
 
-    private async Task StartAgentRunAsync(bool fromVoice = false, string? overrideInstruction = null)
+    private async Task StartAgentRunAsync(
+        bool fromVoice = false,
+        string? overrideInstruction = null,
+        bool isHandoffContinue = false)
     {
         ClearPendingVoiceRoutine();
-        ClearPendingUserAction(clearHighlight: true);
+        ClearPendingUserAction(clearHighlight: true, notifyController: !isHandoffContinue);
         string instruction = string.IsNullOrWhiteSpace(overrideInstruction)
             ? InstructionTextBox.Text.Trim()
             : overrideInstruction.Trim();
@@ -1344,7 +1348,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        ClearPendingUserAction(clearHighlight: true);
+        ClearPendingUserAction(clearHighlight: true, notifyController: true);
         bool dryRun = DryRunCheckBox.IsChecked == true;
         IntPtr targetHwnd = _lastExternalForegroundWindow;
 
@@ -1410,7 +1414,7 @@ public partial class MainWindow : Window
             }
 
             _overlayWindow.ClearAnnotations();
-            ClearPendingUserAction(clearHighlight: true);
+            ClearPendingUserAction(clearHighlight: true, notifyController: true);
             if (!wasActive)
             {
                 return;

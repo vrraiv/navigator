@@ -3606,9 +3606,12 @@ public sealed class AgentController : IAgentController
         string appName = string.IsNullOrWhiteSpace(rawProc)
             ? string.Empty
             : UserFacingFormatter.FormatAppName(rawProc);
-        string winTitle = !string.IsNullOrWhiteSpace(liveWin.Title)
-            ? liveWin.Title.Trim()
-            : (uiContext.WindowTitle ?? string.Empty).Trim();
+        bool isBrowser = SendGuardPolicy.IsBrowserProcess(rawProc);
+        string winTitle = isBrowser
+            ? string.Empty
+            : (!string.IsNullOrWhiteSpace(liveWin.Title)
+                ? liveWin.Title.Trim()
+                : (uiContext.WindowTitle ?? string.Empty).Trim());
 
         return new UserActionHandoff(
             Message: summary,

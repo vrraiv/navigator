@@ -84,7 +84,8 @@ public sealed class UxPolishTests
         Assert.NotNull(handoff);
         Assert.Equal("Open Manulife claims", handoff!.OriginalInstruction);
         Assert.Equal("Chrome", handoff.TargetAppName);
-        Assert.Equal("Sign in - Google Chrome", handoff.TargetWindowTitle);
+        // Browser window titles are page-controlled (document.title) so they are omitted from the heading.
+        Assert.Null(handoff.TargetWindowTitle);
         Assert.Equal("Your turn", handoff.HighlightLabel);
         Assert.NotNull(handoff.HighlightAnnotationId);
         Assert.StartsWith("handoff-", handoff.HighlightAnnotationId!, StringComparison.Ordinal);
@@ -99,7 +100,7 @@ public sealed class UxPolishTests
         Assert.Equal("Your turn", pinned.Label);
 
         var toast = Assert.Single(overlay.Toasts);
-        Assert.Equal("PAUSED IN CHROME · Sign in - Google Chrome", toast.Title);
+        Assert.Equal("PAUSED IN CHROME", toast.Title);
     }
 
     [Fact]
@@ -456,14 +457,14 @@ public sealed class UxPolishTests
     }
 
     [Fact]
-    public void UserActionHandoff_FormatBannerHeading_UsesOsAppAndWindow()
+    public void UserActionHandoff_FormatBannerHeading_UsesOsAppAndNonBrowserWindow()
     {
         Assert.Equal(
-            "PAUSED IN CHROME · Sign in - Google Chrome",
-            UserActionHandoff.FormatBannerHeading("Chrome", "Sign in - Google Chrome"));
+            "PAUSED IN EXCEL · Book1 - Excel",
+            UserActionHandoff.FormatBannerHeading("Excel", "Book1 - Excel"));
         Assert.Equal(
-            "PAUSED IN EXCEL",
-            UserActionHandoff.FormatBannerHeading("Excel", ""));
+            "PAUSED IN CHROME",
+            UserActionHandoff.FormatBannerHeading("Chrome", null));
         Assert.Equal(
             "PAUSED — MANUAL STEP",
             UserActionHandoff.FormatBannerHeading(null, null));
