@@ -1138,9 +1138,12 @@ public partial class MainWindow : Window
 
         ClearPendingVoiceRoutine();
         _pendingUserAction = handoff;
+        UserActionBannerHeading.Text = UserActionHandoff.FormatBannerHeading(
+            handoff.TargetAppName,
+            handoff.TargetWindowTitle);
         UserActionBannerText.Text = string.IsNullOrWhiteSpace(handoff.Message)
-            ? "Complete this step, then click Done — Continue."
-            : handoff.Message.Trim();
+            ? "Check the page before entering details, then click Done — Continue."
+            : $"Assistant note: {handoff.Message.Trim()}";
         UserActionBanner.Visibility = Visibility.Visible;
 
         if (_isCompactMode)
@@ -1148,7 +1151,7 @@ public partial class MainWindow : Window
             SetCompactMode(false);
         }
 
-        // Bring Navigator into view without stealing keyboard focus from the login form.
+        // Bring Navigator into view without activating it so keyboard focus stays in the target app (never in InstructionTextBox).
         if (!IsVisible)
         {
             bool prevShowActivated = ShowActivated;
@@ -1162,9 +1165,10 @@ public partial class MainWindow : Window
                 ShowActivated = prevShowActivated;
             }
         }
-        else if (WindowState == WindowState.Minimized)
+
+        if (_hwnd != IntPtr.Zero && (WindowState == WindowState.Minimized || NativeMethods.IsIconic(_hwnd)))
         {
-            WindowState = WindowState.Normal;
+            NativeMethods.ShowWindow(_hwnd, NativeMethods.SW_SHOWNOACTIVATE);
         }
 
         try
@@ -1177,7 +1181,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private void ClearPendingUserAction(bool clearHighlight = true)
+    private void ClearPendingUserAction(bool clearHighlight = true, bool notifyController = false)
     {
         if (clearHighlight && !string.IsNullOrWhiteSpace(_pendingUserAction?.HighlightAnnotationId))
         {
@@ -1186,6 +1190,10 @@ public partial class MainWindow : Window
 
         _pendingUserAction = null;
         UserActionBanner.Visibility = Visibility.Collapsed;
+        if (notifyController)
+        {
+            _agentController?.ClearPendingUserAction();
+        }
     }
 
     private void UserActionContinueButton_Click(object sender, RoutedEventArgs e)
@@ -1195,15 +1203,16 @@ public partial class MainWindow : Window
             return;
         }
 
-        ClearPendingUserAction(clearHighlight: true);
+        string continueInstruction = UserActionHandoff.BuildContinueInstruction(_pendingUserAction?.OriginalInstruction);
+        ClearPendingUserAction(clearHighlight: true, notifyController: false);
         _ = StartAgentRunAsync(
             fromVoice: false,
-            overrideInstruction: "I've completed the step you asked for — please continue.");
+            overrideInstruction: continueInstruction);
     }
 
     private void UserActionDismissButton_Click(object sender, RoutedEventArgs e)
     {
-        ClearPendingUserAction(clearHighlight: true);
+        ClearPendingUserAction(clearHighlight: true, notifyController: true);
         if (_runCts is null)
         {
             double cost = _agentController?.SessionUsage.EstimatedCostUsd ?? 0.0;

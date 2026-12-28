@@ -494,17 +494,19 @@
                                         Click="UserActionDismissButton_Click" />
                             </StackPanel>
                             <StackPanel VerticalAlignment="Center">
-                                <TextBlock Text="YOUR TURN"
+                                <TextBlock x:Name="UserActionBannerHeading"
+                                           Text="PAUSED — MANUAL STEP"
                                            Foreground="#FBBF24"
                                            FontFamily="Segoe UI Variable Text, Segoe UI"
                                            FontSize="10"
                                            FontWeight="Bold"
+                                           TextTrimming="CharacterEllipsis"
                                            Margin="0,0,0,2" />
                                 <TextBlock x:Name="UserActionBannerText"
-                                           Text="Complete this step, then click Done — Continue."
-                                           Foreground="#FEF3C7"
+                                           Text="Check the window before entering details, then click Done — Continue."
+                                           Foreground="#FDE68A"
                                            FontFamily="Segoe UI Variable Text, Segoe UI"
-                                           FontSize="12"
+                                           FontSize="11.5"
                                            TextWrapping="Wrap"
                                            MaxHeight="56"
                                            TextTrimming="CharacterEllipsis" />

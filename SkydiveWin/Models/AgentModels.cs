@@ -23,8 +23,49 @@ public enum AgentRunState
 
 public sealed record UserActionHandoff(
     string Message,
+    string OriginalInstruction = "",
+    string? TargetAppName = null,
+    string? TargetWindowTitle = null,
     string? HighlightLabel = null,
-    string? HighlightAnnotationId = null);
+    string? HighlightAnnotationId = null)
+{
+    public const string ContinuePrefix = "I have finished the manual step. Continue with my original request: ";
+
+    public static string BuildContinueInstruction(string? originalInstruction)
+    {
+        string trimmed = (originalInstruction ?? string.Empty).Trim();
+        if (trimmed.StartsWith(ContinuePrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            trimmed = trimmed[ContinuePrefix.Length..].Trim();
+        }
+
+        return trimmed.Length > 0
+            ? ContinuePrefix + trimmed
+            : "I have finished the manual step. Please continue with my previous request.";
+    }
+
+    public static string FormatBannerHeading(string? targetAppName, string? targetWindowTitle)
+    {
+        string app = (targetAppName ?? string.Empty).Trim();
+        string title = (targetWindowTitle ?? string.Empty).Trim();
+        if (title.Length > 64)
+        {
+            title = title[..63] + "…";
+        }
+
+        if (app.Length > 0 && title.Length > 0)
+        {
+            return $"PAUSED IN {app.ToUpperInvariant()} · {title}";
+        }
+
+        if (app.Length > 0)
+        {
+            return $"PAUSED IN {app.ToUpperInvariant()}";
+        }
+
+        return "PAUSED — MANUAL STEP";
+    }
+}
 
 public enum OverlayAccent
 {

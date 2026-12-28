@@ -895,7 +895,7 @@ public sealed class ClaudeAgentClient : IDisposable
                - For web forms and email compose dialogs (e.g., Gmail "To" -> "Subject" -> "Message Body"), prefer `commit: "tab"` (or `"enter"` when committing an autocomplete chip, followed by `Tab`). Keyboard `Tab` traversal avoids floating autocomplete dropdowns covering the next field and avoids layout-shift misclicks.
                - Once a field is already reported as `focused` (for example after `Tab`), use `type_text(text, expected_focus, commit)` — which verifies focus matches `expected_focus` before typing.
                - If an autocomplete dropdown or popup is occluding the next field, commit or dismiss it (`Enter`, `Tab`, or `Escape` via `press_key`) rather than clicking through it.
-               - Navigator refuses to type into password fields and into fields for card or bank details. When you reach one (or any login screen, 2FA prompt, or CAPTCHA), stop and call `done` with `needs_user_action: true` so Navigator alerts the user and lets them take over. Include `highlight_element_id` + `highlight_snapshot_id` (or `highlight_x`, `highlight_y`, `highlight_width`, `highlight_height` in {dims} coordinates) and a short `highlight_label` (e.g. `"Sign in here"`) when the form or field is visible so Navigator can highlight it with a click-through box.
+               - Navigator refuses to type into password fields and into fields for card or bank details. When you reach one (or any login screen, 2FA prompt, or CAPTCHA), stop and call `done` with `needs_user_action: true` so Navigator alerts the user and lets them take over. Include `highlight_element_id` + `highlight_snapshot_id` (or `highlight_x`, `highlight_y`, `highlight_width`, `highlight_height` in {dims} coordinates) when the form or field is visible so Navigator can highlight it with a click-through box.
                - After you have read local files with `query_powershell`, typing into a browser or a mail or chat app asks the user for approval first.
             3. RAW PIXEL CLICKS & 1:1 ZOOM:
                - Use `click_point(x, y, label)` only when the target control is NOT in the UIA `elements` list. Always include a short 2-4 word `label` for the transparent screen overlay.
@@ -1289,8 +1289,7 @@ public sealed class ClaudeAgentClient : IDisposable
                 ["highlight_x"] = IntProp($"Optional top-left X coordinate (0..{modelWidth}) of the area to highlight when needs_user_action is true."),
                 ["highlight_y"] = IntProp($"Optional top-left Y coordinate (0..{modelHeight}) of the area to highlight when needs_user_action is true."),
                 ["highlight_width"] = IntProp("Optional width of the area to highlight (in model coordinates)."),
-                ["highlight_height"] = IntProp("Optional height of the area to highlight (in model coordinates)."),
-                ["highlight_label"] = StringProp("Optional short 2-5 word badge on the highlight (e.g. 'Sign in here', 'Enter 2FA code').")
+                ["highlight_height"] = IntProp("Optional height of the area to highlight (in model coordinates).")
             },
             required: ["summary"],
             cacheEphemeral: true));

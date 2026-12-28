@@ -92,6 +92,7 @@ internal static class NativeMethods
     public const int VK_MEDIA_PLAY_PAUSE = 0xB3;
 
     // ShowWindow
+    public const int SW_SHOWNOACTIVATE = 4;
     public const int SW_MINIMIZE = 6;
     public const int SW_RESTORE = 9;
 

@@ -26,6 +26,7 @@ public interface IAgentController
 
     Task ContinueAsync(CancellationToken cancellationToken);
     void ResetThread(string? reason = null);
+    void ClearPendingUserAction();
     void RecordExternalUsage(
         long inputTokens,
         long outputTokens,
