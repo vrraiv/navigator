@@ -243,10 +243,10 @@ public sealed class AgentController : IAgentController
         _activeZoom = null;
         _motionAbortTracker = default;
 
-        // Refresh the per-request settings snapshot when idle (never while a run is active).
+        // Refresh the per-request settings snapshot when idle (re-reading hand edits from disk, never while running).
         if (_settingsStore is not null && Volatile.Read(ref _runningFlag) == 0)
         {
-            _settings = _settingsStore.Current;
+            _settings = _settingsStore.ReloadFromDisk();
         }
 
         string targetProc = ResolveTargetProcessName(preferredTargetWindow, selectedRegion, cursorContext);
@@ -446,10 +446,11 @@ public sealed class AgentController : IAgentController
             throw new InvalidOperationException("An agent run is already in progress.");
         }
 
-        // Snapshot live settings once for this entire request so mid-run saves apply on the next request only.
+        // Snapshot live settings once for this entire request (re-reading hand edits while idle BEFORE locking)
+        // so mid-run saves apply on the next request only.
         if (_settingsStore is not null)
         {
-            _settings = _settingsStore.Current;
+            _settings = _settingsStore.ReloadFromDisk();
         }
 
         // Hold OS write-deny locks (FileShare.Read) on user-settings.json and usage-ledger.jsonl while running
@@ -1477,17 +1478,6 @@ public sealed class AgentController : IAgentController
                             isError: true, isDone: false, mutated: false);
                     }
 
-                    // Check typed text itself (e.g. Open/Save dialog paths) without an extra window probe;
-                    // window-title protection runs on the single probe inside CheckTypingGuardsAsync.
-                    var protectedTypedText = ProtectedFilePolicy.ClassifyText(text);
-                    if (protectedTypedText != ProtectedFileKind.None)
-                    {
-                        NoteProtectedFileRefused(protectedTypedText, $"type_into_element #{elementId}");
-                        return TextOutcome(
-                            $"{ProtectedFilePolicy.RefusalMessage(protectedTypedText)} Zero characters were typed.",
-                            isError: true, isDone: false, mutated: false);
-                    }
-
                     string badge = $"Type into {Truncate(resolved.ElementLabel, 22)}";
                     EmitState(AgentRunState.Typing, dryRun);
                     _overlay.ShowActionHud($"Typing into {Truncate(resolved.ElementLabel, 30)}", dryRun ? OverlayAccent.DryRun : OverlayAccent.TypeOrKey);
@@ -1711,15 +1701,6 @@ public sealed class AgentController : IAgentController
                         NoteSensitiveFieldSkipped(sensitiveFocus, "type_text", turn);
                         return TextOutcome(
                             $"{SensitiveFieldPolicy.RefusalMessage(sensitiveFocus)} Zero characters were typed.",
-                            isError: true, isDone: false, mutated: false);
-                    }
-
-                    var protectedTypeText = ProtectedFilePolicy.ClassifyText(text);
-                    if (protectedTypeText != ProtectedFileKind.None)
-                    {
-                        NoteProtectedFileRefused(protectedTypeText, "type_text");
-                        return TextOutcome(
-                            $"{ProtectedFilePolicy.RefusalMessage(protectedTypeText)} Zero characters were typed.",
                             isError: true, isDone: false, mutated: false);
                     }
 
@@ -3397,21 +3378,9 @@ public sealed class AgentController : IAgentController
             }
         }
 
-        bool usedInitial = false;
-        Func<WindowProbeInfo> cachedForeground = () =>
-        {
-            if (!usedInitial)
-            {
-                usedInitial = true;
-                return foreground;
-            }
-
-            return _windowProbe.GetForeground();
-        };
-
         string keyName = UserFacingFormatter.FormatKeyForDisplay(key);
         return await CheckCommandSurfaceGuardAsync(
-            cachedForeground,
+            _windowProbe.GetForeground,
             focusedName,
             _ => true,
             surface => new GuardCard(
@@ -3692,16 +3661,8 @@ public sealed class AgentController : IAgentController
     private static ProtectedFileKind ClassifyProtectedFileInput(
         WindowProbeInfo window,
         string? elementName,
-        string? typedText)
-    {
-        ProtectedFileKind byWindow = ProtectedFilePolicy.ClassifyWindowOrElement(window.Title, elementName);
-        if (byWindow != ProtectedFileKind.None)
-        {
-            return byWindow;
-        }
-
-        return ProtectedFilePolicy.ClassifyText(typedText);
-    }
+        string? typedText) =>
+        ProtectedFilePolicy.ClassifyInput(window.WindowClass, window.Title, elementName, typedText);
 
     private void NoteProtectedFileRefused(ProtectedFileKind kind, string where)
     {

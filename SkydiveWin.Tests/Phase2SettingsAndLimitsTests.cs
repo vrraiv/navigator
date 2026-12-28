@@ -156,6 +156,220 @@ public sealed class Phase2SettingsAndLimitsTests
     }
 
     [Fact]
+    public void UserSettingsStore_SingleBadTypedKeySkipsOnlyThatKeyAndPreservesLoweredLimits()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            string basePath = Path.Combine(dir, "appsettings.json");
+            string userPath = Path.Combine(dir, "user-settings.json");
+
+            File.WriteAllText(basePath, """{ "Model": "claude-haiku-5-5", "MaxTurns": 40, "MaxDailyCostUsd": 5.00 }""");
+            File.WriteAllText(userPath, """{ "MaxDailyCostUsd": 1.00, "MaxTurns": "20" }""");
+
+            var warnings = new List<string>();
+            var store = new UserSettingsStore(basePath, userPath, onWarning: w => warnings.Add(w));
+            AppSettings merged = store.Current;
+
+            Assert.True(store.LoadedWithWarning);
+            Assert.Single(warnings);
+            Assert.Contains("MaxTurns", warnings[0], StringComparison.Ordinal);
+            // Lowered valid limit MUST survive even though MaxTurns had the wrong JSON type!
+            Assert.Equal(1.00, merged.MaxDailyCostUsd, precision: 6);
+            Assert.Equal(40, merged.MaxTurns);
+        }
+        finally
+        {
+            DeleteTempDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task HandEditToUserSettingsWhileIdle_AppliesAtNextRequestWithoutRestart()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            string basePath = Path.Combine(dir, "appsettings.json");
+            string userPath = Path.Combine(dir, "user-settings.json");
+            File.WriteAllText(basePath, """{ "Model": "claude-haiku-5-5", "Effort": "low", "OverlayPreviewDelayMs": 50 }""");
+            var store = new UserSettingsStore(basePath, userPath, ensureUserFileExists: true);
+
+            var efforts = new List<string?>();
+            using var client = new ClaudeAgentClient(new StubResponseHandler(body =>
+            {
+                JsonObject req = JsonNode.Parse(body)!.AsObject();
+                efforts.Add(req["output_config"]?["effort"]?.GetValue<string>());
+                return """
+                {
+                  "id": "m_done", "type": "message", "role": "assistant", "model": "claude-haiku-5-5", "stop_reason": "tool_use",
+                  "content": [{ "type": "tool_use", "id": "td", "name": "done", "input": { "summary": "Done." } }],
+                  "usage": { "input_tokens": 500, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 20 }
+                }
+                """;
+            }));
+
+            var controller = new AgentController(
+                store.Current, new FixedFrameCapture(), new StubNotepadUia(), InputService.CreateSuppressed(),
+                new SilentOverlay(), client, apiKeyProvider: () => "sk-ant-test",
+                windowProbe: new FixedProbe("notepad", "Notes - Notepad"),
+                settingsStore: store);
+
+            await controller.RunAsync("First run", dryRun: false, IntPtr.Zero, CancellationToken.None);
+            Assert.Equal(["low"], efforts);
+
+            // User edits user-settings.json on disk while idle (no restart, no Settings UI yet).
+            File.WriteAllText(userPath, """{ "Effort": "high" }""");
+
+            await controller.RunAsync("Second run", dryRun: false, IntPtr.Zero, CancellationToken.None);
+            Assert.Equal(["low", "high"], efforts);
+        }
+        finally
+        {
+            DeleteTempDir(dir);
+        }
+    }
+
+    [Fact]
+    public void ProtectedFilePolicy_AllowsUnrelatedAppSettingsAndOrdinaryChat_AndNormalizesKeyChords()
+    {
+        // Unrelated .NET appsettings.json is NOT blocked by PowerShellSafety or ProtectedFilePolicy.
+        Assert.False(PowerShellSafety.ContainsBlockedSensitivePath(@"C:\projects\navigator\SkydiveWin\appsettings.json"));
+        Assert.False(PowerShellSafety.ContainsBlockedSensitivePath(@"C:\projects\webapp\appsettings.json"));
+        Assert.Equal(ProtectedFileKind.None, ProtectedFilePolicy.ClassifyWindowOrElement("appsettings.json - Visual Studio Code", "Editor"));
+
+        // Installed Navigator appsettings.json under AppData\Local\Navigator\app IS blocked.
+        Assert.True(PowerShellSafety.ContainsBlockedSensitivePath(@"C:\Users\x\AppData\Local\Navigator\app\appsettings.json"));
+        Assert.Equal(ProtectedFileKind.Settings, ProtectedFilePolicy.ClassifyText(@"C:\Users\x\AppData\Local\Navigator\app\appsettings.json"));
+
+        // Mentioning user-settings.json in Slack or README is allowed; typing it in an Open/Save dialog is refused.
+        Assert.Equal(
+            ProtectedFileKind.None,
+            ProtectedFilePolicy.ClassifyInput("Chrome_WidgetWin_1", "Slack - Google Chrome", "Message #general", "Check user-settings.json for your limits"));
+        Assert.Equal(
+            ProtectedFileKind.None,
+            ProtectedFilePolicy.ClassifyInput("Chrome_WidgetWin_1", "README.md - Visual Studio Code", "Editor", "Overrides live in user-settings.json"));
+        Assert.Equal(
+            ProtectedFileKind.Settings,
+            ProtectedFilePolicy.ClassifyInput("#32770", "Open", "File name:", @"C:\Users\x\AppData\Local\Navigator\user-settings.json"));
+        Assert.Equal(
+            ProtectedFileKind.Ledger,
+            ProtectedFilePolicy.ClassifyInput("Chrome_WidgetWin_1", "Visual Studio Code", "Quick Open", "usage-ledger.jsonl"));
+
+        // Key-chord normalization catches aliases and reversed modifier ordering.
+        foreach (string chord in new[] { "RCtrl+S", "Shift+Ctrl+S", "Ctrl+Backspace", "Ctrl+Delete", "Shift+Delete", "Shift+Insert", "LCtrl+V" })
+        {
+            Assert.True(ProtectedFilePolicy.KeyCanModifyFile(chord), $"Expected '{chord}' to be treated as modifying.");
+        }
+
+        Assert.False(ProtectedFilePolicy.KeyCanModifyFile("Ctrl+C"));
+        Assert.False(ProtectedFilePolicy.KeyCanModifyFile("Escape"));
+    }
+
+    [Fact]
+    public void WatcherAtSpendLimit_StaysArmedWithoutFalseTriggerAndPausesOnce()
+    {
+        var settings = new AppSettings
+        {
+            Model = "claude-sonnet-5-6",
+            MaxSessionCostUsd = 0.05,
+            MaxDailyCostUsd = 5.00
+        };
+        var tracker = new SpendLimitTracker();
+        tracker.RecordSpend(0.05); // session limit reached
+
+        using var watcherService = new ScreenWatcherService(settings, spendTracker: tracker);
+        var pauseNotices = new List<string>();
+        watcherService.WatcherSpendLimitPaused += (_, msg) => pauseNotices.Add(msg);
+
+        var state = new ScreenWatcherState
+        {
+            Id = "watch-1",
+            Title = "Build terminal",
+            Mode = ScreenWatchMode.Change,
+            TargetWindowHandle = new IntPtr(10),
+            WindowTitle = "Terminal",
+            Condition = "Build succeeded",
+            VerifyWithAi = true,
+            CreatedAtUtc = DateTimeOffset.UtcNow,
+            ExpiresAtUtc = DateTimeOffset.UtcNow.AddMinutes(30)
+        };
+
+        // First check at limit: returns false (skips AI check), disarms until change, emits ONE pause notice.
+        Assert.False(watcherService.CanRunAiVerificationUnderSpendLimit(state, settings));
+        Assert.True(state.DisarmedUntilChange);
+        Assert.True(state.PausedForSpendLimit);
+        Assert.Single(pauseNotices);
+
+        // Repeated check while still capped does NOT spam duplicate pause notices.
+        Assert.False(watcherService.CanRunAiVerificationUnderSpendLimit(state, settings));
+        Assert.Single(pauseNotices);
+
+        // Once limit is raised above current spend, watcher automatically unpauses and can verify again.
+        var raisedSettings = settings.Clone();
+        raisedSettings.MaxSessionCostUsd = 1.00;
+        Assert.True(watcherService.CanRunAiVerificationUnderSpendLimit(state, raisedSettings));
+        Assert.False(state.PausedForSpendLimit);
+    }
+
+    [Fact]
+    public async Task SingleInstanceGuard_BlocksSecondInstanceAndSignalsPrimary()
+    {
+        string uniqueId = Guid.NewGuid().ToString("N");
+        string mutexName = $@"Local\Navigator_TestMutex_{uniqueId}";
+        string eventName = $@"Local\Navigator_TestEvent_{uniqueId}";
+        var signaled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var primary = SingleInstanceGuard.TryAcquire(
+            mutexName,
+            eventName,
+            onSecondInstanceSignaled: () => signaled.TrySetResult(true));
+        Assert.True(primary.IsPrimaryInstance);
+
+        // Windows Mutex is re-entrant on the owning thread, so test second-instance acquisition from another thread.
+        bool secondaryIsPrimary = await Task.Run(() =>
+        {
+            using var secondary = SingleInstanceGuard.TryAcquire(mutexName, eventName);
+            return secondary.IsPrimaryInstance;
+        });
+        Assert.False(secondaryIsPrimary);
+
+        bool gotSignal = await signaled.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.True(gotSignal);
+    }
+
+    [Fact]
+    public void UserSettingsStore_AcquireRunWriteLock_RecreatesAndLocksDeletedFileWithWarning()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            string basePath = Path.Combine(dir, "appsettings.json");
+            string userPath = Path.Combine(dir, "user-settings.json");
+            File.WriteAllText(basePath, """{ "Model": "claude-haiku-5-5" }""");
+
+            var warnings = new List<string>();
+            var store = new UserSettingsStore(basePath, userPath, onWarning: w => warnings.Add(w));
+            Assert.False(File.Exists(userPath));
+
+            using (store.AcquireRunWriteLock())
+            {
+                Assert.True(File.Exists(userPath));
+                Assert.Contains(warnings, w => w.Contains("recreated", StringComparison.OrdinalIgnoreCase));
+                Assert.Throws<IOException>(() => File.WriteAllText(userPath, """{ "MaxDailyCostUsd": 999 }"""));
+                Assert.Throws<IOException>(() => File.WriteAllText(basePath, """{ "MaxDailyCostUsd": 999 }"""));
+            }
+
+            // Released after lock disposes.
+            File.WriteAllText(userPath, """{ "MaxTurns": 50 }""");
+        }
+        finally
+        {
+            DeleteTempDir(dir);
+        }
+    }
+
+    [Fact]
     public async Task EachSpendLimit_RequestSessionAndDaily_StopsRunAndIncludesWatcherChecks()
     {
         string dir = CreateTempDir();
@@ -561,13 +775,14 @@ public sealed class Phase2SettingsAndLimitsTests
             var tracker = new SpendLimitTracker(ledger);
 
             bool externalSettingsWriteBlocked = false;
+            bool externalBaseSettingsWriteBlocked = false;
             bool externalLedgerWriteBlocked = false;
             bool externalReadStillAllowed = false;
 
             using var client = new ClaudeAgentClient(new StubResponseHandler(_ =>
             {
                 // Simulate an obscure external editor (with no filename in its title) trying to overwrite
-                // user-settings.json or truncate usage-ledger.jsonl while an agent run is active!
+                // user-settings.json, base appsettings.json, or truncate usage-ledger.jsonl while an agent run is active!
                 try
                 {
                     File.WriteAllText(userPath, """{ "MaxDailyCostUsd": 250.0 }""");
@@ -575,6 +790,15 @@ public sealed class Phase2SettingsAndLimitsTests
                 catch (IOException)
                 {
                     externalSettingsWriteBlocked = true;
+                }
+
+                try
+                {
+                    File.WriteAllText(basePath, """{ "MaxDailyCostUsd": 250.0 }""");
+                }
+                catch (IOException)
+                {
+                    externalBaseSettingsWriteBlocked = true;
                 }
 
                 try
@@ -610,6 +834,7 @@ public sealed class Phase2SettingsAndLimitsTests
             await controller.RunAsync("Test run write locks", dryRun: false, IntPtr.Zero, CancellationToken.None);
 
             Assert.True(externalSettingsWriteBlocked, "OS run lock must block external writes to user-settings.json during an active run.");
+            Assert.True(externalBaseSettingsWriteBlocked, "OS run lock must block external writes to base appsettings.json during an active run.");
             Assert.True(externalLedgerWriteBlocked, "OS run lock must block external writes/truncation of usage-ledger.jsonl during an active run.");
             Assert.True(externalReadStillAllowed, "Shared readers must still be able to read while the run lock is held.");
             Assert.Equal(0.05, tracker.DailySpendUsd, precision: 6);

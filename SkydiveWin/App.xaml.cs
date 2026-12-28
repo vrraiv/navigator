@@ -24,6 +24,7 @@ public partial class App : Application
     private UsageLedger? _usageLedger;
     private UserSettingsStore? _settingsStore;
     private SpendLimitTracker? _spendTracker;
+    private SingleInstanceGuard? _singleInstance;
 
     protected override async void OnStartup(StartupEventArgs e)
     {
@@ -34,6 +35,19 @@ public partial class App : Application
                            || e.Args.Contains("--verify-live", StringComparer.OrdinalIgnoreCase);
 
         MainWindow? mainWindowRef = null;
+        if (!isOverlayVerify)
+        {
+            _singleInstance = SingleInstanceGuard.TryAcquire(
+                onSecondInstanceSignaled: () => mainWindowRef?.RestoreAndActivateFromSecondInstance());
+            if (!_singleInstance.IsPrimaryInstance)
+            {
+                _singleInstance.Dispose();
+                _singleInstance = null;
+                Shutdown(0);
+                return;
+            }
+        }
+
         AppSettings settings;
         if (isOverlayVerify)
         {
@@ -42,7 +56,11 @@ public partial class App : Application
         else
         {
             _settingsStore = new UserSettingsStore(
-                onWarning: msg => mainWindowRef?.WriteDiagnosticLog(msg),
+                onWarning: msg =>
+                {
+                    mainWindowRef?.WriteDiagnosticLog(msg);
+                    mainWindowRef?.AppendActivity(msg);
+                },
                 ensureUserFileExists: true);
             settings = _settingsStore.Current;
         }
@@ -86,6 +104,7 @@ public partial class App : Application
         if (!string.IsNullOrWhiteSpace(_settingsStore?.LastLoadWarning))
         {
             mainWindow.WriteDiagnosticLog(_settingsStore.LastLoadWarning);
+            mainWindow.AppendActivity(_settingsStore.LastLoadWarning);
         }
         _artifactManager.AttachBridgeTargets(mainWindow.Overlay, screenCapture.GetCurrentScaleMap);
         var approvalService = new OverlayApprovalService(mainWindow.KillSwitch);
@@ -177,6 +196,7 @@ public partial class App : Application
         _voiceService?.Dispose();
         _claudeClient?.Dispose();
         _usageLedger?.TryFlush();
+        _singleInstance?.Dispose();
         base.OnExit(e);
     }
 

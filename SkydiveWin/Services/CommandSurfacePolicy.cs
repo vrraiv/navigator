@@ -204,16 +204,20 @@ public static class CommandSurfacePolicy
             : name.ToLowerInvariant();
     }
 
-    private static string NormalizeChord(string? keyCombo)
+    public static string NormalizeChord(string? keyCombo)
     {
         var parts = (keyCombo ?? string.Empty)
             .Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Select(p => p.ToLowerInvariant() switch
             {
-                "control" or "lctrl" or "rctrl" => "ctrl",
+                "control" or "lctrl" or "rctrl" or "lcontrol" or "rcontrol" => "ctrl",
                 "lshift" or "rshift" => "shift",
-                "menu" or "lalt" or "ralt" => "alt",
-                "windows" or "lwin" or "meta" or "super" or "cmd" => "win",
+                "menu" or "lalt" or "ralt" or "lmenu" or "rmenu" => "alt",
+                "lwin" or "rwin" or "super" or "cmd" => "win",
+                "back" => "backspace",
+                "del" => "delete",
+                "return" => "enter",
+                "ins" => "insert",
                 var other => other
             })
             .ToList();

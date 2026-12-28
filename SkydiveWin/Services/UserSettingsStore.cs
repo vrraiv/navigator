@@ -1,4 +1,5 @@
 using System.IO;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -8,12 +9,14 @@ namespace SkydiveWin.Services;
 
 /// <summary>
 /// Manages Navigator's per-user settings file (%LocalAppData%\Navigator\user-settings.json), layered property-by-property
-/// over the app's base appsettings.json defaults. Always runs AppSettings.SanitizeInPlace() on the merged result.
+/// over the app's base appsettings.json defaults. Applies each key individually so one mistyped property never wipes
+/// valid settings (such as a lowered spend limit), and always runs AppSettings.SanitizeInPlace() on the merged result.
 ///
 /// Safety guarantees:
-/// - Never hot-reloads external disk edits during a session; active runs snapshot Current at request start.
-/// - Holds an OS-level FileShare.Read handle during active agent runs (AcquireRunWriteLock) so external editors
-///   or processes cannot modify user-settings.json while Navigator is running a task.
+/// - ReloadFromDisk() runs only when idle (before a request starts), never during an active run.
+/// - AcquireRunWriteLock() holds OS FileShare.Read locks on BOTH user-settings.json (OpenOrCreate) and the base
+///   appsettings.json file for the duration of an active agent run so no external editor or process can modify them
+///   while Navigator is acting.
 /// </summary>
 public sealed class UserSettingsStore
 {
@@ -36,11 +39,18 @@ public sealed class UserSettingsStore
         WriteIndented = true
     };
 
+    private static readonly Dictionary<string, PropertyInfo> WritableProperties =
+        typeof(AppSettings)
+            .GetProperties(BindingFlags.Public | BindingFlags.Instance)
+            .Where(p => p.CanRead && p.CanWrite && p.GetIndexParameters().Length == 0)
+            .ToDictionary(p => p.Name, p => p, StringComparer.OrdinalIgnoreCase);
+
     private readonly object _sync = new();
     private readonly Action<string>? _onWarning;
-    private AppSettings _baseDefaults;
+    private readonly AppSettings _baseDefaults;
     private AppSettings _current;
     private FileStream? _runLockStream;
+    private FileStream? _baseRunLockStream;
     private int _runLockRefCount;
 
     public string? BaseSettingsPath { get; }
@@ -48,7 +58,7 @@ public sealed class UserSettingsStore
     public bool LoadedWithWarning { get; private set; }
     public string? LastLoadWarning { get; private set; }
 
-    /// <summary>Returns an immutable per-request snapshot of the active merged settings.</summary>
+    /// <summary>Returns an immutable snapshot of the active merged settings.</summary>
     public AppSettings Current
     {
         get
@@ -77,8 +87,14 @@ public sealed class UserSettingsStore
         _onWarning = onWarning;
 
         _baseDefaults = AppSettings.LoadFromBasePath(BaseSettingsPath);
-        _current = LoadMergedLocked(out bool hadWarning);
+        _current = LoadMergedLocked(out bool hadWarning, out string? warning);
         LoadedWithWarning = hadWarning;
+        LastLoadWarning = warning;
+
+        if (warning is not null)
+        {
+            NotifyWarning(warning);
+        }
 
         if (ensureUserFileExists)
         {
@@ -98,6 +114,7 @@ public sealed class UserSettingsStore
     /// </summary>
     public void EnsureFileExists()
     {
+        string? warn = null;
         lock (_sync)
         {
             try
@@ -117,14 +134,53 @@ public sealed class UserSettingsStore
             }
             catch (Exception ex)
             {
-                NotifyWarning($"Could not initialize user settings file '{UserSettingsPath}': {ex.Message}");
+                warn = $"Could not initialize user settings file '{UserSettingsPath}': {ex.Message}";
             }
+        }
+
+        if (warn is not null)
+        {
+            NotifyWarning(warn);
         }
     }
 
     /// <summary>
-    /// Applies a settings update from inside Navigator (e.g., Phase 3 Settings window), persists it atomically
-    /// to user-settings.json, clamps all values, and notifies listeners. Active runs keep their pre-run snapshot.
+    /// Re-reads user-settings.json from disk when idle (never while a run write-lock is held) so hand edits
+    /// take effect on the next request without restarting Navigator.
+    /// </summary>
+    public AppSettings ReloadFromDisk()
+    {
+        AppSettings snapshot;
+        string? warning = null;
+
+        lock (_sync)
+        {
+            if (_runLockRefCount > 0)
+            {
+                return _current.Clone();
+            }
+
+            _current = LoadMergedLocked(out bool hadWarning, out warning);
+            LoadedWithWarning = hadWarning;
+            if (warning is not null)
+            {
+                LastLoadWarning = warning;
+            }
+
+            snapshot = _current.Clone();
+        }
+
+        if (warning is not null)
+        {
+            NotifyWarning(warning);
+        }
+
+        return snapshot;
+    }
+
+    /// <summary>
+    /// Applies a settings update from inside Navigator (e.g., Phase 3 Settings window), persists it to
+    /// user-settings.json, clamps all values, and notifies listeners. Active runs keep their pre-run snapshot.
     /// </summary>
     public AppSettings SaveChanges(Action<AppSettings> mutator)
     {
@@ -147,43 +203,80 @@ public sealed class UserSettingsStore
     }
 
     /// <summary>
-    /// Holds a FileAccess.ReadWrite, FileShare.Read handle on user-settings.json for the duration of an active
-    /// agent run so no external process (Notepad, VS Code, browser Save As, etc.) can open the file for writing
-    /// while the agent is acting, while in-process SaveChanges() can still update the file cleanly for the next request.
+    /// Holds OS FileShare.Read handles on user-settings.json (OpenOrCreate) and BaseSettingsPath (appsettings.json)
+    /// for the duration of an active agent run so no external process can modify either file while the agent is acting,
+    /// while in-process SaveChanges() can still update user-settings.json cleanly for the next request.
     /// </summary>
     public IDisposable AcquireRunWriteLock()
     {
-        string? warn = null;
+        var warnings = new List<string>();
         bool acquired = false;
         lock (_sync)
         {
-            if (_runLockStream is not null)
+            if (_runLockRefCount > 0)
             {
                 _runLockRefCount++;
                 acquired = true;
             }
-            else if (File.Exists(UserSettingsPath))
+            else
             {
                 try
                 {
+                    string? dir = Path.GetDirectoryName(UserSettingsPath);
+                    if (!string.IsNullOrWhiteSpace(dir))
+                    {
+                        Directory.CreateDirectory(dir);
+                    }
+
+                    bool existedBefore = File.Exists(UserSettingsPath);
                     _runLockStream = new FileStream(
                         UserSettingsPath,
-                        FileMode.Open,
+                        FileMode.OpenOrCreate,
                         FileAccess.ReadWrite,
                         FileShare.Read);
-                    _runLockRefCount = 1;
+
+                    if (!existedBefore)
+                    {
+                        byte[] emptyObj = Utf8NoBom.GetBytes("{}\n");
+                        _runLockStream.Write(emptyObj, 0, emptyObj.Length);
+                        _runLockStream.Flush();
+                        warnings.Add($"User settings file '{UserSettingsPath}' was missing; recreated empty file to lock during run.");
+                    }
+
                     acquired = true;
                 }
                 catch (Exception ex)
                 {
-                    warn = $"Could not acquire run write-lock on '{UserSettingsPath}': {ex.Message}";
+                    warnings.Add($"Could not acquire run write-lock on '{UserSettingsPath}': {ex.Message}");
+                }
+
+                if (!string.IsNullOrWhiteSpace(BaseSettingsPath) && File.Exists(BaseSettingsPath))
+                {
+                    try
+                    {
+                        _baseRunLockStream = new FileStream(
+                            BaseSettingsPath,
+                            FileMode.Open,
+                            FileAccess.Read,
+                            FileShare.Read);
+                        acquired = true;
+                    }
+                    catch (Exception ex)
+                    {
+                        warnings.Add($"Could not acquire run write-lock on '{BaseSettingsPath}': {ex.Message}");
+                    }
+                }
+
+                if (acquired)
+                {
+                    _runLockRefCount = 1;
                 }
             }
         }
 
-        if (warn is not null)
+        foreach (string w in warnings)
         {
-            NotifyWarning(warn);
+            NotifyWarning(w);
         }
 
         return acquired ? new RunLockRelease(this) : NoOpLock.Instance;
@@ -199,28 +292,48 @@ public sealed class UserSettingsStore
             }
 
             _runLockRefCount--;
-            if (_runLockRefCount == 0 && _runLockStream is not null)
+            if (_runLockRefCount == 0)
             {
-                try
+                if (_runLockStream is not null)
                 {
-                    _runLockStream.Flush();
-                    _runLockStream.Dispose();
+                    try
+                    {
+                        _runLockStream.Flush();
+                        _runLockStream.Dispose();
+                    }
+                    catch
+                    {
+                        // Ignore close errors on release.
+                    }
+                    finally
+                    {
+                        _runLockStream = null;
+                    }
                 }
-                catch
+
+                if (_baseRunLockStream is not null)
                 {
-                    // Ignore close errors on release.
-                }
-                finally
-                {
-                    _runLockStream = null;
+                    try
+                    {
+                        _baseRunLockStream.Dispose();
+                    }
+                    catch
+                    {
+                        // Ignore close errors on release.
+                    }
+                    finally
+                    {
+                        _baseRunLockStream = null;
+                    }
                 }
             }
         }
     }
 
-    private AppSettings LoadMergedLocked(out bool hadWarning)
+    private AppSettings LoadMergedLocked(out bool hadWarning, out string? warningMessage)
     {
         hadWarning = false;
+        warningMessage = null;
         AppSettings merged = _baseDefaults.Clone();
         merged.SanitizeInPlace();
 
@@ -241,15 +354,11 @@ public sealed class UserSettingsStore
             if (userNode is not JsonObject userObj)
             {
                 hadWarning = true;
-                NotifyWarning($"User settings file '{UserSettingsPath}' is not a JSON object; using defaults.");
+                warningMessage = "Ignored user-settings.json because it is not a JSON object; using defaults.";
                 return merged;
             }
 
-            JsonObject mergedObj = JsonSerializer.SerializeToNode(merged)!.AsObject();
-            var existingKeys = mergedObj
-                .Select(kv => kv.Key)
-                .ToDictionary(k => k, k => k, StringComparer.OrdinalIgnoreCase);
-
+            var invalidKeys = new List<string>();
             foreach (var kv in userObj)
             {
                 // Support "StartingModel" as an alias for "Model".
@@ -257,27 +366,45 @@ public sealed class UserSettingsStore
                     ? nameof(AppSettings.Model)
                     : kv.Key;
 
-                if (existingKeys.TryGetValue(targetKey, out string? canonicalKey))
+                if (!WritableProperties.TryGetValue(targetKey, out PropertyInfo? prop))
                 {
-                    mergedObj[canonicalKey] = kv.Value?.DeepClone();
+                    continue;
+                }
+
+                try
+                {
+                    object? value = kv.Value is null
+                        ? null
+                        : kv.Value.Deserialize(prop.PropertyType, ReadOptions);
+
+                    if (value is null && prop.PropertyType.IsValueType && Nullable.GetUnderlyingType(prop.PropertyType) is null)
+                    {
+                        invalidKeys.Add(kv.Key);
+                        continue;
+                    }
+
+                    prop.SetValue(merged, value);
+                }
+                catch
+                {
+                    invalidKeys.Add(kv.Key);
                 }
             }
 
-            AppSettings? deserialized = mergedObj.Deserialize<AppSettings>(ReadOptions);
-            if (deserialized is null)
+            merged.SanitizeInPlace();
+
+            if (invalidKeys.Count > 0)
             {
                 hadWarning = true;
-                NotifyWarning($"User settings file '{UserSettingsPath}' could not be deserialized; using defaults.");
-                return merged;
+                warningMessage = $"Ignored invalid value(s) in user-settings.json ({string.Join(", ", invalidKeys)}); kept defaults for those setting(s).";
             }
 
-            deserialized.SanitizeInPlace();
-            return deserialized;
+            return merged;
         }
         catch (Exception ex)
         {
             hadWarning = true;
-            NotifyWarning($"User settings file '{UserSettingsPath}' is malformed ({ex.Message}); using defaults.");
+            warningMessage = $"User settings file could not be read ({ex.Message}); using defaults.";
             return merged;
         }
     }
@@ -339,7 +466,6 @@ public sealed class UserSettingsStore
 
     private void NotifyWarning(string message)
     {
-        LastLoadWarning ??= message;
         try
         {
             _onWarning?.Invoke(message);

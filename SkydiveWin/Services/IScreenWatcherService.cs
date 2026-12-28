@@ -64,6 +64,7 @@ public interface IScreenWatcherService
     int ActiveWatcherCount { get; }
     event Action<int>? ActiveWatcherCountChanged;
     event Action<ScreenWatcherTriggerEvent>? WatcherTriggered;
+    event Action<string, string>? WatcherSpendLimitPaused { add { } remove { } }
     event Action<WatcherUsageEvent>? WatcherUsageRecorded;
     event Action<long, long, double>? WatcherUsageIncurred;
 

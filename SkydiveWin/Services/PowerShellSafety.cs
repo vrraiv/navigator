@@ -142,8 +142,7 @@ public static class PowerShellSafety
         "secrets.json",
         "consolehost_history.txt",
         "user-settings.json",
-        "usage-ledger.jsonl",
-        "appsettings.json"
+        "usage-ledger.jsonl"
     ];
 
     public static readonly string[] BlockedSensitiveExtensions =

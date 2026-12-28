@@ -43,6 +43,7 @@ public sealed class ScreenWatcherState
     public int ConsecutiveStableFrames { get; set; }
     public bool PendingAiVerification { get; set; }
     public bool DisarmedUntilChange { get; set; }
+    public bool PausedForSpendLimit { get; set; }
 }
 
 /// <summary>
@@ -90,6 +91,7 @@ public sealed class ScreenWatcherService : IScreenWatcherService, IDisposable
 
     public event Action<int>? ActiveWatcherCountChanged;
     public event Action<ScreenWatcherTriggerEvent>? WatcherTriggered;
+    public event Action<string, string>? WatcherSpendLimitPaused;
     public event Action<WatcherUsageEvent>? WatcherUsageRecorded;
     public event Action<long, long, double>? WatcherUsageIncurred;
 
@@ -664,50 +666,48 @@ public sealed class ScreenWatcherService : IScreenWatcherService, IDisposable
                 watcher.PendingAiVerification = false;
                 try
                 {
-                    AppSettings activeSettings = _settingsStore?.Current ?? _settings;
-                    SpendLimitCheckResult? limitCheck = _spendTracker?.CheckWatcherLimits(activeSettings);
-                    if (limitCheck is { IsExceeded: true })
+                    AppSettings activeSettings = _settingsStore?.ReloadFromDisk() ?? _settings;
+                    if (!CanRunAiVerificationUnderSpendLimit(watcher, activeSettings))
                     {
-                        summary = $"{summary} (AI check skipped — spend limit reached.)";
+                        // Keep the watcher armed (do not fire a false trigger or remove it) while spend is capped.
+                        return;
                     }
-                    else
+
+                    // Capture a higher-resolution region (up to 1568px) ONLY when running the AI check so 4K text stays legible.
+                    var hiRes = CaptureWindowRegionPrintWindow(watcher, maxLongEdge: 1568);
+                    var (aiBgra, aiW, aiH) = hiRes is { } hr && !IsUniformColorBuffer(hr.Bgra, hr.Width, hr.Height)
+                        ? hr
+                        : (bgra, w, h);
+
+                    byte[] jpeg = ScreenCaptureService.EncodeJpegFromBgra(aiBgra, aiW, aiH, quality: 78);
+                    string b64 = Convert.ToBase64String(jpeg);
+                    string verifyModel = string.IsNullOrWhiteSpace(activeSettings.WatcherVerifyModel)
+                        ? "claude-haiku-5-5"
+                        : activeSettings.WatcherVerifyModel;
+
+                    var aiRes = await _claudeClient.SendToollessWatcherCheckAsync(
+                        apiKey,
+                        verifyModel,
+                        b64,
+                        watcher.Title,
+                        watcher.Condition,
+                        ct);
+
+                    CostEstimate estimate = RecordWatcherCheckUsage(verifyModel, aiRes);
+                    costUsd = estimate.EffectiveCostUsd;
+                    isPriceKnown = estimate.IsPriceKnown;
+
+                    if (!aiRes.Triggered)
                     {
-                        // Capture a higher-resolution region (up to 1568px) ONLY when running the AI check so 4K text stays legible.
-                        var hiRes = CaptureWindowRegionPrintWindow(watcher, maxLongEdge: 1568);
-                        var (aiBgra, aiW, aiH) = hiRes is { } hr && !IsUniformColorBuffer(hr.Bgra, hr.Width, hr.Height)
-                            ? hr
-                            : (bgra, w, h);
+                        // Condition not yet satisfied: disarm until pixels actually change again so identical frames are never re-billed.
+                        watcher.ConsecutiveStableFrames = 0;
+                        watcher.DisarmedUntilChange = true;
+                        return;
+                    }
 
-                        byte[] jpeg = ScreenCaptureService.EncodeJpegFromBgra(aiBgra, aiW, aiH, quality: 78);
-                        string b64 = Convert.ToBase64String(jpeg);
-                        string verifyModel = string.IsNullOrWhiteSpace(activeSettings.WatcherVerifyModel)
-                            ? "claude-haiku-5-5"
-                            : activeSettings.WatcherVerifyModel;
-
-                        var aiRes = await _claudeClient.SendToollessWatcherCheckAsync(
-                            apiKey,
-                            verifyModel,
-                            b64,
-                            watcher.Title,
-                            watcher.Condition,
-                            ct);
-
-                        CostEstimate estimate = RecordWatcherCheckUsage(verifyModel, aiRes);
-                        costUsd = estimate.EffectiveCostUsd;
-                        isPriceKnown = estimate.IsPriceKnown;
-
-                        if (!aiRes.Triggered)
-                        {
-                            // Condition not yet satisfied: disarm until pixels actually change again so identical frames are never re-billed.
-                            watcher.ConsecutiveStableFrames = 0;
-                            watcher.DisarmedUntilChange = true;
-                            return;
-                        }
-
-                        if (!string.IsNullOrWhiteSpace(aiRes.Summary))
-                        {
-                            summary = aiRes.Summary;
-                        }
+                    if (!string.IsNullOrWhiteSpace(aiRes.Summary))
+                    {
+                        summary = aiRes.Summary;
                     }
                 }
                 catch
@@ -734,6 +734,34 @@ public sealed class ScreenWatcherService : IScreenWatcherService, IDisposable
             WindowClosed: false,
             CostUsd: costUsd,
             IsPriceKnown: isPriceKnown));
+    }
+
+    /// <summary>
+    /// Checks whether an AI-verified watcher may issue its API check under current session/daily limits.
+    /// When capped, keeps the watcher armed and disarms until change (emitting a single pause notice) rather
+    /// than firing a false trigger and deleting the watcher.
+    /// </summary>
+    public bool CanRunAiVerificationUnderSpendLimit(ScreenWatcherState watcher, AppSettings? settingsOverride = null)
+    {
+        AppSettings activeSettings = settingsOverride ?? _settingsStore?.Current ?? _settings;
+        SpendLimitCheckResult? limitCheck = _spendTracker?.CheckWatcherLimits(activeSettings);
+        if (limitCheck is { IsExceeded: true })
+        {
+            watcher.ConsecutiveStableFrames = 0;
+            watcher.DisarmedUntilChange = true;
+            if (!watcher.PausedForSpendLimit)
+            {
+                watcher.PausedForSpendLimit = true;
+                WatcherSpendLimitPaused?.Invoke(
+                    watcher.Title,
+                    $"Paused AI check for \"{watcher.Title}\" — {limitCheck.UserMessage}");
+            }
+
+            return false;
+        }
+
+        watcher.PausedForSpendLimit = false;
+        return true;
     }
 
     /// <summary>
