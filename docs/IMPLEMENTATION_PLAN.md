@@ -16,13 +16,13 @@ There are three known problems with cost today:
 
 ## Roles and working rules
 
-Neon (Antigravity) implements each phase. Claude Code reviews each pull request. The owner decides open questions, runs the live checks that need a person and merges.
+Neon (Antigravity) implements Phase 1, and the owner assigns each later phase when it starts. Claude Code reviews each pull request. The owner decides open questions, runs the live checks that need a person and merges.
 
 - **One pull request per phase, against `main`.** Each phase merges before the next one branches. CI runs only on pull requests that target `main`.
 - **Tests never read the real desktop.** Every controller built in a test takes a stand-in window probe. The older send-guard tests failed on the build server for this reason.
 - **CI must pass on the pull request itself**, not only locally.
 - **Each phase names its live checks** and who runs them, and they are reported on the pull request before it merges.
-- **Findings go in `REVIEW_NOTES.md`** at the root of the owner's checkout, one entry per pass.
+- **Review findings go on the pull request** as comments, one per pass, with a file and line for each.
 
 ## Phase 1: accurate cost
 
@@ -93,7 +93,13 @@ Further tests:
 
 ### Acceptance
 
-The owner compares one UTC day of the ledger with the Console's cost for Navigator's own API key, about 24 hours later, because Console data can take that long to arrive. The two should agree closely. If they do not, the difference is investigated before Phase 2 uses dollars as a limit.
+The owner compares one UTC day of the ledger with the Console's figures for Navigator's own API key, about 24 hours later, because Console data can take that long to arrive.
+
+- **The day must exercise the fix.** It includes at least one Haiku thread that crosses 100,000 prompt tokens and at least one request on another model. A day of short Haiku threads would test only the lower tier.
+- **Tokens and dollars are compared separately.** The token totals by type test whether the ledger is complete. The dollar total tests the price table.
+- **Check first what the Console can filter.** It has not been confirmed that the Console's Cost page filters by API key. If only the Usage page does, the acceptance is the token match together with a total priced by hand from the table above.
+
+If the figures do not agree closely, the difference is investigated before Phase 2 uses dollars as a limit.
 
 ### Not in this phase
 
@@ -101,9 +107,10 @@ The settings file, the session and daily limits, the model picker and any new sc
 
 ## Phase 2: settings file and limits
 
-- **Build:** A per-user settings file under `%LocalAppData%\Navigator\`, layered over the defaults in `appsettings.json`. The value limits now in `AppSettings.Load` run on the merged result. Add a session limit and a daily limit that include watcher checks; the daily limit reads the ledger. Add a starting model. A change applies at the next request, never during a run, and the pull request lists any setting that needs a restart.
+- **Build:** A per-user settings file under `%LocalAppData%\Navigator\`, layered over the defaults in `appsettings.json`. The value limits now in `AppSettings.Load` run on the merged result. Add a session limit and a daily limit that include watcher checks; the daily limit reads the ledger. Add a starting model, which applies to the next new thread because a running thread keeps its model. Every other change applies at the next request, never during a run, and the pull request lists any setting that needs a restart.
 - **Unit tests:** Layering, value limits, a malformed file, and each limit stopping a run.
-- **Safety tests:** The agent cannot raise its own limits. `query_powershell` and `recycle_files` are refused on the settings file and the ledger, and typed text aimed at them is covered by the existing guards.
+- **Safety tests:** The agent cannot raise its own limits. `query_powershell` and `recycle_files` are refused on the settings file and the ledger.
+- **Open requirement:** The existing guards do not ask before typing into an ordinary editor, so the agent could open the settings file in Notepad and raise a limit, or edit the ledger and reset the daily limit. The pull request must say how both files are protected when they are edited outside the settings window, and include a test for it.
 - **Live check (owner):** Reinstall with `install-local.ps1` and confirm the settings and ledger survive.
 
 ## Phase 3: settings window
