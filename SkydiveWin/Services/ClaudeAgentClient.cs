@@ -809,7 +809,7 @@ public sealed class ClaudeAgentClient : IDisposable
                  * Use `recycle_files` to move unwanted files or shortcuts safely to the Windows Recycle Bin (always prefer this over `run_powershell_mutate` when deleting user files/shortcuts).
                  * Use `run_powershell_mutate` ONLY for mutating scripts that cannot be done via `recycle_files`; it always prompts the user for explicit approval.
                - Clicking a button that pays, grants a permission, deletes or submits asks the user for approval first, and so does `recycle_files` for a folder or more than 3 items. If the user declines, do not look for another way to do the same thing.
-               - Typing, clicking OK or pressing keys such as `Enter` in a terminal, the Run dialog or a window running as administrator asks the user for approval first, so prefer the PowerShell tools above for commands. If you must type a command, send it in one call with `commit: "enter"` so the user approves the exact text once.
+               - Typing, clicking OK or pressing keys such as `Enter` in a terminal, the Run dialog or a window running as administrator asks the user for approval first, so prefer the PowerShell tools above for commands. Leave `commit` at `"none"` (and do not include trailing line breaks) whenever the user only asks to type, enter, or draft text without running or submitting it. Only pass `commit: "enter"` when the user explicitly asked to run or submit the command (sending it in one call so the user approves the exact text once).
             5. VISUAL ANNOTATIONS, OVERLAY VISIBILITY & SELECTED AREAS:
                - Call `screenshot` if a screenshot was omitted as unchanged and you explicitly need a fresh image.
                - Use `draw_annotation` when asked to highlight, underline, bracket, point out, spotlight, or place click-through `margin_note` explanations on screen (documents, papers, tables, charts, images, UI controls) without clicking. Set `persist: true` so annotations stay pinned on screen (tracking window movement) until the user clears them. For static text/margin notes over a PDF or article, prefer `style: "margin_note"` with optional `(from_x, from_y)` pointing to the equation or sentence — it renders with paper-adaptive ink styling and zero window chrome! Call `clear_annotations` when asked to remove pinned highlights.
@@ -855,7 +855,7 @@ public sealed class ClaudeAgentClient : IDisposable
         {
             ["type"] = "string",
             ["enum"] = new JsonArray("none", "enter", "tab"),
-            ["description"] = "Optional key pressed after typing ('tab' advances to next form field; 'enter' submits/commits; default 'none')."
+            ["description"] = "Optional key pressed after typing ('tab' advances to next form field; 'enter' submits or runs — use ONLY when the user asked to run/submit; default 'none')."
         };
 
         var tools = new JsonArray
