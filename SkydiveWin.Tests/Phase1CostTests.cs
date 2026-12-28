@@ -296,7 +296,7 @@ public sealed class Phase1CostTests
         try
         {
             var errors = new List<string>();
-            var ledger = new UsageLedger(tempLedgerPath, onError: msg => errors.Add(msg), maxRetries: 1, retryDelayMs: 5);
+            var ledger = new UsageLedger(tempLedgerPath, onError: msg => errors.Add(msg), maxRetries: 0);
             CostEstimate est = ModelPricing.Estimate("claude-haiku-5-5", 4_000, 300, 4_000, 80_000);
             UsageLedgerEntry entry1 = UsageLedgerEntry.FromEstimate(DateTimeOffset.UtcNow, UsageRequestSource.Agent, est, 4_000, 4_000, 80_000, 300);
             UsageLedgerEntry entry2 = UsageLedgerEntry.FromEstimate(DateTimeOffset.UtcNow, UsageRequestSource.Watcher, est, 4_000, 4_000, 80_000, 300);
@@ -331,6 +331,90 @@ public sealed class Phase1CostTests
             Assert.Equal("watcher", JsonNode.Parse(allLines[1])!["source"]!.GetValue<string>());
             Assert.Equal("agent", JsonNode.Parse(allLines[2])!["source"]!.GetValue<string>());
             Assert.Equal("agent", JsonNode.Parse(allLines[3])!["source"]!.GetValue<string>());
+        }
+        finally
+        {
+            if (File.Exists(tempLedgerPath)) File.Delete(tempLedgerPath);
+        }
+    }
+
+    [Fact]
+    public async Task UsageLedger_BackgroundRetryFlushesWithoutBlockingCaller()
+    {
+        string tempLedgerPath = Path.Combine(Path.GetTempPath(), $"nav-bgretry-{Guid.NewGuid():N}.jsonl");
+        try
+        {
+            var errors = new List<string>();
+            var ledger = new UsageLedger(tempLedgerPath, onError: msg => errors.Add(msg), maxRetries: 6, retryDelayMs: 40);
+            CostEstimate est = ModelPricing.Estimate("claude-haiku-5-5", 4_000, 300, 4_000, 80_000);
+            UsageLedgerEntry entry1 = UsageLedgerEntry.FromEstimate(DateTimeOffset.UtcNow, UsageRequestSource.Agent, est, 4_000, 4_000, 80_000, 300);
+            UsageLedgerEntry entry2 = UsageLedgerEntry.FromEstimate(DateTimeOffset.UtcNow, UsageRequestSource.Watcher, est, 4_000, 4_000, 80_000, 300);
+
+            ledger.Append(entry1);
+
+            // Hold exclusive lock; Append must return immediately (not sleep ~840ms for 6 retries) and schedule off-thread retry.
+            using (new FileStream(tempLedgerPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                ledger.Append(entry2);
+                sw.Stop();
+
+                Assert.True(sw.ElapsedMilliseconds < 250, $"Append blocked caller for {sw.ElapsedMilliseconds}ms");
+                Assert.Single(errors);
+                Assert.Equal(1, ledger.PendingCount);
+            }
+
+            // Without calling Append again, background retry should flush entry2 once the lock is released.
+            var deadline = DateTime.UtcNow.AddSeconds(2);
+            while (ledger.PendingCount > 0 && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(20);
+            }
+
+            Assert.Equal(0, ledger.PendingCount);
+            string[] lines = File.ReadAllLines(tempLedgerPath);
+            Assert.Equal(2, lines.Length);
+            Assert.Equal("watcher", JsonNode.Parse(lines[1])!["source"]!.GetValue<string>());
+        }
+        finally
+        {
+            if (File.Exists(tempLedgerPath)) File.Delete(tempLedgerPath);
+        }
+    }
+
+    [Fact]
+    public void UsageLedger_LogsWhenBufferDropsOldestEntry()
+    {
+        string tempLedgerPath = Path.Combine(Path.GetTempPath(), $"nav-drop-{Guid.NewGuid():N}.jsonl");
+        try
+        {
+            var errors = new List<string>();
+            var ledger = new UsageLedger(tempLedgerPath, onError: msg => errors.Add(msg), maxRetries: 0, maxPendingLines: 2);
+            CostEstimate est = ModelPricing.Estimate("claude-haiku-5-5", 4_000, 300, 4_000, 80_000);
+            UsageLedgerEntry seed = UsageLedgerEntry.FromEstimate(DateTimeOffset.UtcNow, UsageRequestSource.Agent, est, 100, 0, 0, 10);
+            UsageLedgerEntry dropped = UsageLedgerEntry.FromEstimate(DateTimeOffset.UtcNow, UsageRequestSource.Agent, est, 1_000, 0, 0, 10);
+            UsageLedgerEntry kept1 = UsageLedgerEntry.FromEstimate(DateTimeOffset.UtcNow, UsageRequestSource.Agent, est, 2_000, 0, 0, 10);
+            UsageLedgerEntry kept2 = UsageLedgerEntry.FromEstimate(DateTimeOffset.UtcNow, UsageRequestSource.Agent, est, 3_000, 0, 0, 10);
+
+            ledger.Append(seed);
+
+            using (new FileStream(tempLedgerPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                ledger.Append(dropped);
+                ledger.Append(kept1);
+                ledger.Append(kept2); // exceeds maxPendingLines=2 -> drops oldest and logs warning
+                Assert.Equal(2, ledger.PendingCount);
+            }
+
+            Assert.Contains(errors, e => e.Contains("dropped oldest entry", StringComparison.OrdinalIgnoreCase));
+            Assert.True(ledger.TryFlush());
+            Assert.Equal(0, ledger.PendingCount);
+
+            string[] lines = File.ReadAllLines(tempLedgerPath);
+            Assert.Equal(3, lines.Length);
+            Assert.Equal(100, JsonNode.Parse(lines[0])!["inputTokens"]!.GetValue<long>());
+            Assert.Equal(2_000, JsonNode.Parse(lines[1])!["inputTokens"]!.GetValue<long>());
+            Assert.Equal(3_000, JsonNode.Parse(lines[2])!["inputTokens"]!.GetValue<long>());
         }
         finally
         {
@@ -636,26 +720,26 @@ public sealed class Phase1CostTests
             using var cts = new CancellationTokenSource();
 
             // Realistic Anthropic SSE: message_start has placeholder output_tokens=1, while real output arrives
-            // via content_block_delta (here 400 thinking + 400 text + 400 tool JSON = 1,200 chars -> 300 est. tokens)
+            // via content_block_delta (here 300 thinking + 300 text + 300 tool JSON = 900 chars -> 300 est. tokens at ~3 chars/token)
             // before cancellation cuts off the stream prior to message_delta.
-            string thinking400 = new('t', 400);
-            string text400 = new('a', 400);
-            string json400 = new('j', 400);
+            string thinking300 = new('t', 300);
+            string text300 = new('a', 300);
+            string json300 = new('j', 300);
             string firstChunk =
                 "event: message_start\n" +
                 "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_c\",\"model\":\"claude-sonnet-5-6-20260401\",\"usage\":{\"input_tokens\":4000,\"cache_creation_input_tokens\":4000,\"cache_read_input_tokens\":80000,\"output_tokens\":1}}}\n\n" +
                 "event: content_block_start\n" +
                 "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n" +
                 "event: content_block_delta\n" +
-                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"" + thinking400 + "\"}}\n\n" +
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"" + thinking300 + "\"}}\n\n" +
                 "event: content_block_start\n" +
                 "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
                 "event: content_block_delta\n" +
-                "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"" + text400 + "\"}}\n\n" +
+                "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"" + text300 + "\"}}\n\n" +
                 "event: content_block_start\n" +
                 "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"render_artifact\"}}\n\n" +
                 "event: content_block_delta\n" +
-                "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"" + json400 + "\"}}\n\n";
+                "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"" + json300 + "\"}}\n\n";
 
             var handler = new CancelAfterFirstChunkSseHandler(firstChunk, cts);
             using var client = new ClaudeAgentClient(handler);

@@ -586,8 +586,9 @@ public sealed class ClaudeAgentClient : IDisposable
                 if (!sawMessageDeltaOutputTokens && streamedOutputChars > 0)
                 {
                     // Anthropic sends cumulative output_tokens only in message_delta at stream end;
-                    // when cancelled or disconnected mid-generation, estimate output from streamed content (~4 chars/token).
-                    long estimatedFromStream = Math.Max(1, (streamedOutputChars + 3) / 4);
+                    // when cancelled or disconnected mid-generation, estimate output from streamed content (~3 chars/token
+                    // for the newer tokenizer's ~30% higher token density; redacted/unstreamed thinking is not counted).
+                    long estimatedFromStream = Math.Max(1, (streamedOutputChars + 2) / 3);
                     if (estimatedFromStream > effectiveOutputTokens)
                     {
                         effectiveOutputTokens = estimatedFromStream;
