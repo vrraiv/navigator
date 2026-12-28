@@ -24,7 +24,8 @@ public sealed record UsageLedgerEntry(
     [property: JsonPropertyName("costUsd")] double? CostUsd,
     [property: JsonPropertyName("limitCostUsd")] double LimitCostUsd,
     [property: JsonPropertyName("priceKnown")] bool PriceKnown,
-    [property: JsonPropertyName("interrupted")] bool Interrupted = false)
+    [property: JsonPropertyName("interrupted")] bool Interrupted = false,
+    [property: JsonPropertyName("outputEstimated")] bool OutputEstimated = false)
 {
     public static UsageLedgerEntry FromEstimate(
         DateTimeOffset utcNow,
@@ -34,7 +35,8 @@ public sealed record UsageLedgerEntry(
         long cacheWriteTokens,
         long cacheReadTokens,
         long outputTokens,
-        bool interrupted = false) =>
+        bool interrupted = false,
+        bool outputEstimated = false) =>
         new(
             Utc: utcNow.ToUniversalTime().ToString("O"),
             Source: source == UsageRequestSource.Watcher ? "watcher" : "agent",
@@ -48,7 +50,8 @@ public sealed record UsageLedgerEntry(
             CostUsd: estimate.KnownCostUsd,
             LimitCostUsd: estimate.LimitCostUsd,
             PriceKnown: estimate.IsPriceKnown,
-            Interrupted: interrupted);
+            Interrupted: interrupted,
+            OutputEstimated: outputEstimated);
 
     private static string SanitizeModelId(string? modelId)
     {
@@ -71,9 +74,12 @@ public interface IUsageLedger
 /// <summary>
 /// Append-only JSON Lines ledger of API token usage and estimated cost, stored under %LocalAppData%\Navigator\
 /// (outside app\) so reinstalls preserve history. Holds strictly usage telemetry — never prompt or screen text.
+/// Opens with FileShare.ReadWrite, retries briefly on lock contention (e.g. Excel), logs deferred writes,
+/// and buffers unwritten lines in memory to flush on the next append or shutdown.
 /// </summary>
 public sealed class UsageLedger : IUsageLedger
 {
+    private const int MaxPendingLines = 500;
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -82,14 +88,36 @@ public sealed class UsageLedger : IUsageLedger
     };
 
     private readonly object _sync = new();
+    private readonly List<string> _pendingLines = new();
+    private readonly Action<string>? _onError;
+    private readonly int _maxRetries;
+    private readonly int _retryDelayMs;
 
     public string FilePath { get; }
 
-    public UsageLedger(string? filePath = null)
+    public int PendingCount
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _pendingLines.Count;
+            }
+        }
+    }
+
+    public UsageLedger(
+        string? filePath = null,
+        Action<string>? onError = null,
+        int maxRetries = 3,
+        int retryDelayMs = 40)
     {
         FilePath = string.IsNullOrWhiteSpace(filePath)
             ? GetDefaultLedgerPath()
             : filePath;
+        _onError = onError;
+        _maxRetries = Math.Clamp(maxRetries, 0, 10);
+        _retryDelayMs = Math.Clamp(retryDelayMs, 0, 250);
     }
 
     public static string GetDefaultLedgerPath() =>
@@ -106,7 +134,58 @@ public sealed class UsageLedger : IUsageLedger
         }
 
         string line = JsonSerializer.Serialize(entry, JsonOptions);
+        string? errorMessage;
         lock (_sync)
+        {
+            if (_pendingLines.Count >= MaxPendingLines)
+            {
+                _pendingLines.RemoveAt(0);
+            }
+
+            _pendingLines.Add(line);
+            TryFlushLocked(out errorMessage);
+        }
+
+        if (errorMessage is not null)
+        {
+            NotifyError(errorMessage);
+        }
+    }
+
+    public bool TryFlush()
+    {
+        string? errorMessage;
+        bool flushed;
+        lock (_sync)
+        {
+            if (_pendingLines.Count == 0)
+            {
+                return true;
+            }
+
+            flushed = TryFlushLocked(out errorMessage);
+        }
+
+        if (errorMessage is not null)
+        {
+            NotifyError(errorMessage);
+        }
+
+        return flushed;
+    }
+
+    private bool TryFlushLocked(out string? errorMessage)
+    {
+        errorMessage = null;
+        if (_pendingLines.Count == 0)
+        {
+            return true;
+        }
+
+        byte[] payload = Utf8NoBom.GetBytes(string.Join("\n", _pendingLines) + "\n");
+        Exception? lastException = null;
+
+        for (int attempt = 0; attempt <= _maxRetries; attempt++)
         {
             try
             {
@@ -116,12 +195,45 @@ public sealed class UsageLedger : IUsageLedger
                     Directory.CreateDirectory(dir);
                 }
 
-                File.AppendAllText(FilePath, line + "\n", Utf8NoBom);
+                using var fs = new FileStream(
+                    FilePath,
+                    FileMode.Append,
+                    FileAccess.Write,
+                    FileShare.ReadWrite | FileShare.Delete);
+                fs.Write(payload, 0, payload.Length);
+                fs.Flush();
+
+                _pendingLines.Clear();
+                return true;
             }
-            catch
+            catch (IOException ex)
             {
-                // Ledger persistence is best-effort and must never crash an agent turn or watcher check.
+                lastException = ex;
+                if (attempt < _maxRetries && _retryDelayMs > 0)
+                {
+                    Thread.Sleep(_retryDelayMs);
+                }
             }
+            catch (Exception ex)
+            {
+                lastException = ex;
+                break;
+            }
+        }
+
+        errorMessage = $"Usage ledger write deferred ({_pendingLines.Count} pending) for '{FilePath}': {lastException?.Message}";
+        return false;
+    }
+
+    private void NotifyError(string message)
+    {
+        try
+        {
+            _onError?.Invoke(message);
+        }
+        catch
+        {
+            // Logging a ledger error must never disrupt an agent turn or watcher check.
         }
     }
 }

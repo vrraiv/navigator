@@ -28,7 +28,8 @@ public sealed record ApiTokenUsage(
     long OutputTokens,
     long CacheCreationInputTokens,
     long CacheReadInputTokens,
-    string? ResponseModel = null);
+    string? ResponseModel = null,
+    bool OutputEstimated = false);
 
 public sealed record ClaudeTurnResponse(
     string StopReason,
@@ -382,6 +383,8 @@ public sealed class ClaudeAgentClient : IDisposable
         long outputTokens = 0;
         long cacheCreationTokens = 0;
         long cacheReadTokens = 0;
+        bool sawMessageDeltaOutputTokens = false;
+        long streamedOutputChars = 0;
 
         var builders = new SortedDictionary<int, SseBlockBuilder>();
         bool sawMessageStop = false;
@@ -576,16 +579,32 @@ public sealed class ClaudeAgentClient : IDisposable
         }
         finally
         {
-            if (!returnedNormally
-                && onInterruptedUsage is not null
-                && (inputTokens > 0 || outputTokens > 0 || cacheCreationTokens > 0 || cacheReadTokens > 0))
+            if (!returnedNormally && onInterruptedUsage is not null)
             {
-                onInterruptedUsage(new ApiTokenUsage(
-                    inputTokens,
-                    outputTokens,
-                    cacheCreationTokens,
-                    cacheReadTokens,
-                    responseModel));
+                bool outputEstimated = false;
+                long effectiveOutputTokens = outputTokens;
+                if (!sawMessageDeltaOutputTokens && streamedOutputChars > 0)
+                {
+                    // Anthropic sends cumulative output_tokens only in message_delta at stream end;
+                    // when cancelled or disconnected mid-generation, estimate output from streamed content (~4 chars/token).
+                    long estimatedFromStream = Math.Max(1, (streamedOutputChars + 3) / 4);
+                    if (estimatedFromStream > effectiveOutputTokens)
+                    {
+                        effectiveOutputTokens = estimatedFromStream;
+                        outputEstimated = true;
+                    }
+                }
+
+                if (inputTokens > 0 || effectiveOutputTokens > 0 || cacheCreationTokens > 0 || cacheReadTokens > 0)
+                {
+                    onInterruptedUsage(new ApiTokenUsage(
+                        inputTokens,
+                        effectiveOutputTokens,
+                        cacheCreationTokens,
+                        cacheReadTokens,
+                        responseModel,
+                        OutputEstimated: outputEstimated));
+                }
             }
         }
 
@@ -675,6 +694,7 @@ public sealed class ClaudeAgentClient : IDisposable
                         if (!string.IsNullOrEmpty(initThinking))
                         {
                             b.TextOrThinking.Append(initThinking);
+                            streamedOutputChars += initThinking.Length;
                         }
                         string? initSig = cb["signature"]?.GetValue<string>();
                         if (!string.IsNullOrEmpty(initSig))
@@ -691,6 +711,7 @@ public sealed class ClaudeAgentClient : IDisposable
                         if (!string.IsNullOrEmpty(initText))
                         {
                             b.TextOrThinking.Append(initText);
+                            streamedOutputChars += initText.Length;
                         }
                         builders[idx] = b;
                         onProgress?.Invoke(new ClaudeStreamProgress(ClaudeStreamProgressKind.Text));
@@ -728,17 +749,38 @@ public sealed class ClaudeAgentClient : IDisposable
                     switch (dType)
                     {
                         case "thinking_delta":
-                            b.TextOrThinking.Append(delta["thinking"]?.GetValue<string>());
+                        {
+                            string? chunk = delta["thinking"]?.GetValue<string>();
+                            if (!string.IsNullOrEmpty(chunk))
+                            {
+                                b.TextOrThinking.Append(chunk);
+                                streamedOutputChars += chunk.Length;
+                            }
                             break;
+                        }
                         case "signature_delta":
                             b.Signature.Append(delta["signature"]?.GetValue<string>());
                             break;
                         case "text_delta":
-                            b.TextOrThinking.Append(delta["text"]?.GetValue<string>());
+                        {
+                            string? chunk = delta["text"]?.GetValue<string>();
+                            if (!string.IsNullOrEmpty(chunk))
+                            {
+                                b.TextOrThinking.Append(chunk);
+                                streamedOutputChars += chunk.Length;
+                            }
                             break;
+                        }
                         case "input_json_delta":
-                            b.PartialJson.Append(delta["partial_json"]?.GetValue<string>());
+                        {
+                            string? chunk = delta["partial_json"]?.GetValue<string>();
+                            if (!string.IsNullOrEmpty(chunk))
+                            {
+                                b.PartialJson.Append(chunk);
+                                streamedOutputChars += chunk.Length;
+                            }
                             break;
+                        }
                     }
                     return false;
                 }
@@ -757,6 +799,7 @@ public sealed class ClaudeAgentClient : IDisposable
                         if (u["output_tokens"] is JsonNode ot)
                         {
                             outputTokens = ot.GetValue<long>();
+                            sawMessageDeltaOutputTokens = true;
                         }
                         if (u["input_tokens"] is JsonNode it)
                         {

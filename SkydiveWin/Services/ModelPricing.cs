@@ -127,12 +127,16 @@ public static class ModelPricing
 
     /// <summary>
     /// Estimates cost for one API request.
-    /// Override rule:
-    /// - Overrides apply only when <paramref name="overridesApply"/> is true (configured primary model).
-    /// - All four overrides set: flat custom rate set (Tier = Override, IsPriceKnown = true), bypassing table & tiering.
-    /// - 1–3 overrides set on a known model: replace only those rate components on the request's selected tier (Tier = Override, IsPriceKnown = true).
-    /// - 1–3 overrides set on an unknown model: price remains unknown (Tier = Unknown, IsPriceKnown = false); unset
-    ///   components use HighestTableRates for the spend-limit bound.
+    /// Resolution &amp; override rule:
+    /// - Resolves <paramref name="modelId"/> (typically the API's echoed serving model ID) against the built-in price
+    ///   table first, then falls back to <paramref name="fallbackModelId"/> (the requested model ID) if the echoed ID
+    ///   does not resolve. The echoed ID (when present) is preserved on <see cref="CostEstimate.RequestedModelId"/>.
+    /// - Built-in table rows are always authoritative (preserving tiered pricing such as Haiku 5.5's &gt;100k tier);
+    ///   price overrides apply only to models that are not in the built-in table when <paramref name="overridesApply"/>
+    ///   is true (the configured primary model).
+    /// - Unknown model with all four overrides set: priced at those custom rates (Tier = Override, IsPriceKnown = true).
+    /// - Unknown model with 0–3 overrides set: reported as "price unknown" (Tier = Unknown, IsPriceKnown = false);
+    ///   unset components use HighestTableRates for the spend-limit bound.
     /// </summary>
     public static CostEstimate Estimate(
         string? modelId,
@@ -141,16 +145,38 @@ public static class ModelPricing
         long cacheWriteTokens,
         long cacheReadTokens,
         ModelPriceOverrides? overrides = null,
-        bool overridesApply = false)
+        bool overridesApply = false,
+        string? fallbackModelId = null)
     {
-        string requested = (modelId ?? string.Empty).Trim();
+        string primary = (modelId ?? string.Empty).Trim();
+        string fallback = (fallbackModelId ?? string.Empty).Trim();
+        string reported = primary.Length > 0 ? primary : fallback;
         long safeInput = Math.Max(0, inputTokens);
         long safeWrite = Math.Max(0, cacheWriteTokens);
         long safeRead = Math.Max(0, cacheReadTokens);
         long safeOutput = Math.Max(0, outputTokens);
         long promptTokens = safeInput + safeWrite + safeRead;
 
-        ModelPriceRow? row = FindRow(requested);
+        ModelPriceRow? row = FindRow(primary) ?? FindRow(fallback);
+        if (row is not null)
+        {
+            bool isLongContext = row.LongContextThresholdTokens.HasValue
+                && row.LongContextRates is not null
+                && promptTokens > row.LongContextThresholdTokens.Value;
+            ModelRateSet tierRates = isLongContext ? row.LongContextRates! : row.BaseRates;
+
+            double knownCost = tierRates.ComputeCostUsd(safeInput, safeWrite, safeRead, safeOutput);
+            return new CostEstimate(
+                RequestedModelId: reported,
+                CanonicalModelId: row.CanonicalId,
+                IsPriceKnown: true,
+                Tier: isLongContext ? PricingTier.LongContext : PricingTier.Base,
+                Rates: tierRates,
+                LimitCostUsd: knownCost,
+                KnownCostUsd: knownCost);
+        }
+
+        // Model not in the built-in table: apply primary-model overrides if configured, otherwise HighestTableRates.
         ModelPriceOverrides activeOverrides = overridesApply && overrides is not null
             ? overrides
             : ModelPriceOverrides.None;
@@ -164,8 +190,8 @@ public static class ModelPricing
                 activeOverrides.OutputPerMillion!.Value);
             double cost = customRates.ComputeCostUsd(safeInput, safeWrite, safeRead, safeOutput);
             return new CostEstimate(
-                RequestedModelId: requested,
-                CanonicalModelId: row?.CanonicalId,
+                RequestedModelId: reported,
+                CanonicalModelId: null,
                 IsPriceKnown: true,
                 Tier: PricingTier.Override,
                 Rates: customRates,
@@ -173,43 +199,6 @@ public static class ModelPricing
                 KnownCostUsd: cost);
         }
 
-        if (row is not null)
-        {
-            bool isLongContext = row.LongContextThresholdTokens.HasValue
-                && row.LongContextRates is not null
-                && promptTokens > row.LongContextThresholdTokens.Value;
-            ModelRateSet tierRates = isLongContext ? row.LongContextRates! : row.BaseRates;
-
-            if (activeOverrides.HasAny)
-            {
-                var mergedRates = new ModelRateSet(
-                    activeOverrides.InputPerMillion ?? tierRates.InputPerMillion,
-                    activeOverrides.CacheWritePerMillion ?? tierRates.CacheWritePerMillion,
-                    activeOverrides.CacheReadPerMillion ?? tierRates.CacheReadPerMillion,
-                    activeOverrides.OutputPerMillion ?? tierRates.OutputPerMillion);
-                double mergedCost = mergedRates.ComputeCostUsd(safeInput, safeWrite, safeRead, safeOutput);
-                return new CostEstimate(
-                    RequestedModelId: requested,
-                    CanonicalModelId: row.CanonicalId,
-                    IsPriceKnown: true,
-                    Tier: PricingTier.Override,
-                    Rates: mergedRates,
-                    LimitCostUsd: mergedCost,
-                    KnownCostUsd: mergedCost);
-            }
-
-            double knownCost = tierRates.ComputeCostUsd(safeInput, safeWrite, safeRead, safeOutput);
-            return new CostEstimate(
-                RequestedModelId: requested,
-                CanonicalModelId: row.CanonicalId,
-                IsPriceKnown: true,
-                Tier: isLongContext ? PricingTier.LongContext : PricingTier.Base,
-                Rates: tierRates,
-                LimitCostUsd: knownCost,
-                KnownCostUsd: knownCost);
-        }
-
-        // Unknown model: report "price unknown" and cost spend limits conservatively at HighestTableRates.
         var fallbackRates = activeOverrides.HasAny
             ? new ModelRateSet(
                 activeOverrides.InputPerMillion ?? HighestTableRates.InputPerMillion,
@@ -220,7 +209,7 @@ public static class ModelPricing
 
         double limitCost = fallbackRates.ComputeCostUsd(safeInput, safeWrite, safeRead, safeOutput);
         return new CostEstimate(
-            RequestedModelId: requested,
+            RequestedModelId: reported,
             CanonicalModelId: null,
             IsPriceKnown: false,
             Tier: PricingTier.Unknown,

@@ -727,15 +727,13 @@ public sealed class ScreenWatcherService : IScreenWatcherService, IDisposable
     /// </summary>
     public CostEstimate RecordWatcherCheckUsage(string requestedModel, WatcherAiCheckResult aiRes)
     {
-        string billedModel = string.IsNullOrWhiteSpace(aiRes.ResponseModel)
-            ? requestedModel
-            : aiRes.ResponseModel;
         CostEstimate estimate = _settings.EstimateCostForModel(
-            billedModel,
+            requestedModel,
             aiRes.InputTokens,
             aiRes.OutputTokens,
             aiRes.CacheCreationInputTokens,
-            aiRes.CacheReadInputTokens);
+            aiRes.CacheReadInputTokens,
+            responseModelId: aiRes.ResponseModel);
 
         _usageLedger?.Append(UsageLedgerEntry.FromEstimate(
             DateTimeOffset.UtcNow,

@@ -768,16 +768,14 @@ public sealed class AgentController : IAgentController
                 }
                 turnSw.Stop();
 
-                // 5. Update token, TTFT, generation speed & dollar cost telemetry (billed via ModelPricing for the serving model)
-                string billedModel = string.IsNullOrWhiteSpace(response.ResponseModel)
-                    ? activeModel
-                    : response.ResponseModel;
+                // 5. Update token, TTFT, generation speed & dollar cost telemetry (resolve echoed model first, fall back to requested model)
                 CostEstimate turnEstimate = _settings.EstimateCostForModel(
-                    billedModel,
+                    activeModel,
                     response.InputTokens,
                     response.OutputTokens,
                     response.CacheCreationInputTokens,
-                    response.CacheReadInputTokens);
+                    response.CacheReadInputTokens,
+                    responseModelId: response.ResponseModel);
 
                 lock (_usageLock)
                 {
@@ -796,7 +794,7 @@ public sealed class AgentController : IAgentController
 
                 if (!turnEstimate.IsPriceKnown)
                 {
-                    Log($"Cost note: model '{billedModel}' has {CostEstimate.PriceUnknownText} (limit estimate ${turnEstimate.LimitCostUsd:F5}).");
+                    Log($"Cost note: model '{turnEstimate.RequestedModelId}' has {CostEstimate.PriceUnknownText} (limit estimate ${turnEstimate.LimitCostUsd:F5}).");
                 }
 
                 _usageLedger?.Append(UsageLedgerEntry.FromEstimate(
@@ -1075,15 +1073,13 @@ public sealed class AgentController : IAgentController
 
     private void RecordInterruptedTurnUsage(string requestedModel, ApiTokenUsage partial)
     {
-        string billedModel = string.IsNullOrWhiteSpace(partial.ResponseModel)
-            ? requestedModel
-            : partial.ResponseModel;
         CostEstimate estimate = _settings.EstimateCostForModel(
-            billedModel,
+            requestedModel,
             partial.InputTokens,
             partial.OutputTokens,
             partial.CacheCreationInputTokens,
-            partial.CacheReadInputTokens);
+            partial.CacheReadInputTokens,
+            responseModelId: partial.ResponseModel);
 
         RecordExternalUsage(
             partial.InputTokens,
@@ -1102,7 +1098,8 @@ public sealed class AgentController : IAgentController
             partial.CacheCreationInputTokens,
             partial.CacheReadInputTokens,
             partial.OutputTokens,
-            interrupted: true));
+            interrupted: true,
+            outputEstimated: partial.OutputEstimated));
     }
 
     private void SaveThreadState(

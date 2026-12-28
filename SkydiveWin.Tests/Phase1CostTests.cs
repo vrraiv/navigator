@@ -109,41 +109,71 @@ public sealed class Phase1CostTests
     }
 
     [Fact]
-    public void ModelPricing_OverrideRules_CoverFullPartialUnknownAndNonPrimary()
+    public void ModelPricing_OverrideRules_ApplyOnlyToUnknownPrimaryModelAndPreserveEchoedId()
     {
-        // 1. All four overrides set on an unknown primary model -> priced cleanly as Override, ignores >100k tier.
+        // 1. Overrides NEVER override a model in the built-in table (preserving Haiku 5.5's >100k tier).
+        var knownWithOverrides = new AppSettings
+        {
+            Model = "claude-haiku-5-5",
+            InputCostPerMillionTokens = 0.01,
+            CacheWriteCostPerMillionTokens = 0.01,
+            CacheReadCostPerMillionTokens = 0.01,
+            OutputCostPerMillionTokens = 0.01
+        };
+        CostEstimate haikuBase = knownWithOverrides.EstimateCostForModel("claude-haiku-5-5", 4_000, 300, 4_000, 80_000);
+        Assert.True(haikuBase.IsPriceKnown);
+        Assert.Equal(PricingTier.Base, haikuBase.Tier);
+        Assert.Equal(0.00185, haikuBase.KnownCostUsd!.Value, precision: 9);
+
+        CostEstimate haikuLong = knownWithOverrides.EstimateCostForModel("claude-haiku-5-5", 4_000, 300, 4_000, 95_000);
+        Assert.True(haikuLong.IsPriceKnown);
+        Assert.Equal(PricingTier.LongContext, haikuLong.Tier);
+        Assert.Equal(0.0100, haikuLong.KnownCostUsd!.Value, precision: 9);
+
+        // Partial override on a known model is also ignored so table tiers stay intact.
+        var knownWithPartial = new AppSettings
+        {
+            Model = "claude-haiku-5-5",
+            OutputCostPerMillionTokens = 9.0
+        };
+        CostEstimate haikuPartial = knownWithPartial.EstimateCostForModel("claude-haiku-5-5-20260301", 4_000, 300, 4_000, 95_000);
+        Assert.Equal(PricingTier.LongContext, haikuPartial.Tier);
+        Assert.Equal(0.0100, haikuPartial.KnownCostUsd!.Value, precision: 9);
+
+        // 2. All four overrides set on an unknown primary model -> priced cleanly as Override,
+        //    even when the API echoes a different/dated ID for that unknown model.
         var customSettings = new AppSettings
         {
-            Model = "claude-custom-enterprise",
+            Model = "claude-custom",
             InputCostPerMillionTokens = 2.0,
             CacheWriteCostPerMillionTokens = 2.5,
             CacheReadCostPerMillionTokens = 0.2,
             OutputCostPerMillionTokens = 10.0
         };
-        CostEstimate fullCustom = customSettings.EstimateCostForModel("claude-custom-enterprise", 50_000, 1_000, 0, 80_000);
-        Assert.True(fullCustom.IsPriceKnown);
-        Assert.Equal(PricingTier.Override, fullCustom.Tier);
-        Assert.Equal((50_000 * 2.0 + 80_000 * 0.2 + 1_000 * 10.0) / 1_000_000.0, fullCustom.KnownCostUsd!.Value, precision: 9);
+        CostEstimate echoedCustom = customSettings.EstimateCostForModel(
+            requestedModelId: "claude-custom",
+            inputTokens: 50_000,
+            outputTokens: 1_000,
+            cacheWriteTokens: 0,
+            cacheReadTokens: 0,
+            responseModelId: "claude-custom-20270101");
+        Assert.True(echoedCustom.IsPriceKnown);
+        Assert.Equal(PricingTier.Override, echoedCustom.Tier);
+        Assert.Equal("claude-custom-20270101", echoedCustom.RequestedModelId);
+        Assert.Null(echoedCustom.CanonicalModelId);
+        Assert.Equal(0.11, echoedCustom.KnownCostUsd!.Value, precision: 9);
 
-        // Overrides do NOT apply when pricing a different model (e.g. EscalationModel or WatcherVerifyModel).
-        CostEstimate otherModel = customSettings.EstimateCostForModel("claude-haiku-5-5", 4_000, 300, 4_000, 80_000);
-        Assert.Equal(PricingTier.Base, otherModel.Tier);
-        Assert.Equal(0.00185, otherModel.KnownCostUsd!.Value, precision: 9);
+        // Overrides do NOT apply when pricing a different model (known OR unknown).
+        CostEstimate otherKnown = customSettings.EstimateCostForModel("claude-haiku-5-5", 4_000, 300, 4_000, 80_000);
+        Assert.Equal(PricingTier.Base, otherKnown.Tier);
+        Assert.Equal(0.00185, otherKnown.KnownCostUsd!.Value, precision: 9);
 
-        // 2. Partial override on a known tiered model replaces only that component on the request's selected tier.
-        var partialKnown = new AppSettings
-        {
-            Model = "claude-haiku-5-5",
-            OutputCostPerMillionTokens = 9.0
-        };
-        CostEstimate partialLong = partialKnown.EstimateCostForModel("claude-haiku-5-5-20260301", 4_000, 300, 4_000, 95_000);
-        Assert.True(partialLong.IsPriceKnown);
-        Assert.Equal(PricingTier.Override, partialLong.Tier);
-        // Prompt = 103,000 (>100k): Input 0.50, Write 0.625, Read 0.05, Output overridden to 9.0.
-        double expectedPartialLong = (4_000 * 0.50 + 4_000 * 0.625 + 95_000 * 0.05 + 300 * 9.0) / 1_000_000.0;
-        Assert.Equal(expectedPartialLong, partialLong.KnownCostUsd!.Value, precision: 9);
+        CostEstimate otherUnknown = customSettings.EstimateCostForModel("claude-other-unknown", 50_000, 1_000, 0, 0);
+        Assert.False(otherUnknown.IsPriceKnown);
+        Assert.Equal(PricingTier.Unknown, otherUnknown.Tier);
+        Assert.Equal(0.44, otherUnknown.LimitCostUsd, precision: 9);
 
-        // 3. Partial override on an unknown model stays "price unknown" until all four rates are supplied.
+        // 3. Partial override on an unknown primary model stays "price unknown" until all four rates are supplied.
         var partialUnknown = new AppSettings
         {
             Model = "claude-future-9-9",
@@ -157,13 +187,155 @@ public sealed class Phase1CostTests
         // 4. Negative or NaN overrides are ignored.
         var invalidOverrides = new AppSettings
         {
-            Model = "claude-haiku-5-5",
+            Model = "claude-custom",
             InputCostPerMillionTokens = -5.0,
+            CacheWriteCostPerMillionTokens = 2.5,
+            CacheReadCostPerMillionTokens = 0.2,
             OutputCostPerMillionTokens = double.NaN
         };
-        CostEstimate sanitized = invalidOverrides.EstimateCostForModel("claude-haiku-5-5", 4_000, 300, 4_000, 80_000);
-        Assert.Equal(PricingTier.Base, sanitized.Tier);
-        Assert.Equal(0.00185, sanitized.KnownCostUsd!.Value, precision: 9);
+        CostEstimate sanitized = invalidOverrides.EstimateCostForModel("claude-custom", 50_000, 1_000, 0, 0);
+        Assert.False(sanitized.IsPriceKnown);
+        Assert.Equal(PricingTier.Unknown, sanitized.Tier);
+        Assert.Equal(0.44, sanitized.LimitCostUsd, precision: 9);
+    }
+
+    [Fact]
+    public async Task EchoedUnrecognizedModel_FallsBackToRequestedTableRowAndLogsEchoedId()
+    {
+        string tempLedgerPath = Path.Combine(Path.GetTempPath(), $"nav-fallback-{Guid.NewGuid():N}.jsonl");
+        try
+        {
+            var ledger = new UsageLedger(tempLedgerPath);
+            var settings = new AppSettings
+            {
+                Model = "claude-haiku-5-5",
+                WatcherVerifyModel = "claude-haiku-5-5",
+                OverlayPreviewDelayMs = 50
+            };
+
+            // Echoed ID does not resolve in the table, while requested model (claude-haiku-5-5) does.
+            string agentJson = """
+            {
+              "id": "msg_fb_1",
+              "type": "message",
+              "role": "assistant",
+              "model": "claude-haiku-unlisted-20270101",
+              "stop_reason": "tool_use",
+              "content": [
+                { "type": "tool_use", "id": "t_done", "name": "done", "input": { "summary": "Done." } }
+              ],
+              "usage": {
+                "input_tokens": 4000,
+                "cache_creation_input_tokens": 4000,
+                "cache_read_input_tokens": 95000,
+                "output_tokens": 300
+              }
+            }
+            """;
+
+            using var client = new ClaudeAgentClient(new StubResponseHandler(_ => agentJson));
+            var controller = new AgentController(
+                settings,
+                new FixedFrameCapture(),
+                new StubUia("notepad", "Notes"),
+                InputService.CreateSuppressed(),
+                new SilentOverlay(),
+                client,
+                apiKeyProvider: () => "sk-ant-test",
+                windowProbe: new FixedProbe(),
+                usageLedger: ledger);
+
+            await controller.RunAsync("Fallback test", dryRun: false, IntPtr.Zero, CancellationToken.None);
+
+            Assert.False(controller.SessionUsage.HasUnknownPrice);
+            Assert.Equal(0.0100, controller.SessionUsage.EstimatedCostUsd, precision: 9);
+
+            // Watcher path should behave identically.
+            using var watcher = new ScreenWatcherService(settings, client, apiKeyProvider: () => "sk-ant-test", usageLedger: ledger);
+            CostEstimate watcherEst = watcher.RecordWatcherCheckUsage(
+                "claude-haiku-5-5",
+                new WatcherAiCheckResult(true, "Done", 4_000, 300, 4_000, 95_000, "claude-haiku-unlisted-20270101"));
+            Assert.True(watcherEst.IsPriceKnown);
+            Assert.Equal("claude-haiku-5-5", watcherEst.CanonicalModelId);
+            Assert.Equal(0.0100, watcherEst.KnownCostUsd!.Value, precision: 9);
+
+            // Both ledger lines record the echoed ID under "model" and the resolved fallback under "canonicalModel".
+            string[] lines = File.ReadAllLines(tempLedgerPath);
+            Assert.Equal(2, lines.Length);
+            foreach (string rawLine in lines)
+            {
+                JsonObject line = JsonNode.Parse(rawLine)!.AsObject();
+                Assert.Equal("claude-haiku-unlisted-20270101", line["model"]!.GetValue<string>());
+                Assert.Equal("claude-haiku-5-5", line["canonicalModel"]!.GetValue<string>());
+                Assert.True(line["priceKnown"]!.GetValue<bool>());
+                Assert.Equal("long_context", line["tier"]!.GetValue<string>());
+                Assert.Equal(0.0100, line["costUsd"]!.GetValue<double>(), precision: 9);
+            }
+
+            // Conversely, when the echoed ID DOES resolve to a known row, the echoed ID wins over the requested ID.
+            CostEstimate echoedWins = settings.EstimateCostForModel(
+                requestedModelId: "claude-haiku-5-5",
+                inputTokens: 4_000,
+                outputTokens: 300,
+                cacheWriteTokens: 4_000,
+                cacheReadTokens: 80_000,
+                responseModelId: "claude-sonnet-4-6-20250929");
+            Assert.Equal("claude-sonnet-4-6", echoedWins.CanonicalModelId);
+            Assert.Equal(0.0555, echoedWins.KnownCostUsd!.Value, precision: 9);
+        }
+        finally
+        {
+            if (File.Exists(tempLedgerPath)) File.Delete(tempLedgerPath);
+        }
+    }
+
+    [Fact]
+    public void UsageLedger_AllowsConcurrentReadWriteReaderAndBuffersOnExclusiveLock()
+    {
+        string tempLedgerPath = Path.Combine(Path.GetTempPath(), $"nav-lock-{Guid.NewGuid():N}.jsonl");
+        try
+        {
+            var errors = new List<string>();
+            var ledger = new UsageLedger(tempLedgerPath, onError: msg => errors.Add(msg), maxRetries: 1, retryDelayMs: 5);
+            CostEstimate est = ModelPricing.Estimate("claude-haiku-5-5", 4_000, 300, 4_000, 80_000);
+            UsageLedgerEntry entry1 = UsageLedgerEntry.FromEstimate(DateTimeOffset.UtcNow, UsageRequestSource.Agent, est, 4_000, 4_000, 80_000, 300);
+            UsageLedgerEntry entry2 = UsageLedgerEntry.FromEstimate(DateTimeOffset.UtcNow, UsageRequestSource.Watcher, est, 4_000, 4_000, 80_000, 300);
+            UsageLedgerEntry entry3 = UsageLedgerEntry.FromEstimate(DateTimeOffset.UtcNow, UsageRequestSource.Agent, est, 4_000, 4_000, 80_000, 300);
+
+            // Seed the file, then hold a shared ReadWrite reader (like an editor/tail) — Append must succeed immediately.
+            ledger.Append(entry1);
+            using (new FileStream(tempLedgerPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                ledger.Append(entry2);
+            }
+
+            Assert.Empty(errors);
+            Assert.Equal(0, ledger.PendingCount);
+            Assert.Equal(2, File.ReadAllLines(tempLedgerPath).Length);
+
+            // Now hold an EXCLUSIVE lock (FileShare.None, like Excel) — Append must log, keep the entry buffered, and not throw.
+            using (new FileStream(tempLedgerPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                ledger.Append(entry3);
+                Assert.Single(errors);
+                Assert.Equal(1, ledger.PendingCount);
+            }
+
+            // Once the lock is released, the next Append (or TryFlush) flushes the buffered entry in order without dropping it.
+            ledger.Append(entry1);
+            Assert.Equal(0, ledger.PendingCount);
+
+            string[] allLines = File.ReadAllLines(tempLedgerPath);
+            Assert.Equal(4, allLines.Length);
+            Assert.Equal("agent", JsonNode.Parse(allLines[0])!["source"]!.GetValue<string>());
+            Assert.Equal("watcher", JsonNode.Parse(allLines[1])!["source"]!.GetValue<string>());
+            Assert.Equal("agent", JsonNode.Parse(allLines[2])!["source"]!.GetValue<string>());
+            Assert.Equal("agent", JsonNode.Parse(allLines[3])!["source"]!.GetValue<string>());
+        }
+        finally
+        {
+            if (File.Exists(tempLedgerPath)) File.Delete(tempLedgerPath);
+        }
     }
 
     [Fact]
@@ -445,6 +617,7 @@ public sealed class Phase1CostTests
             JsonObject entry = JsonNode.Parse(File.ReadAllLines(tempLedgerPath).Single())!.AsObject();
             Assert.Equal("agent", entry["source"]!.GetValue<string>());
             Assert.True(entry["interrupted"]!.GetValue<bool>());
+            Assert.False(entry["outputEstimated"]!.GetValue<bool>());
             Assert.Equal(0.00185, entry["costUsd"]!.GetValue<double>(), precision: 9);
         }
         finally
@@ -454,7 +627,7 @@ public sealed class Phase1CostTests
     }
 
     [Fact]
-    public async Task CancelledSseStream_StillRecordsReportedUsageAndWritesLedgerLine()
+    public async Task CancelledSseStream_EstimatesOutputFromStreamedContentWhenMessageDeltaNeverArrived()
     {
         string tempLedgerPath = Path.Combine(Path.GetTempPath(), $"nav-cancel-{Guid.NewGuid():N}.jsonl");
         try
@@ -462,9 +635,27 @@ public sealed class Phase1CostTests
             var ledger = new UsageLedger(tempLedgerPath);
             using var cts = new CancellationTokenSource();
 
+            // Realistic Anthropic SSE: message_start has placeholder output_tokens=1, while real output arrives
+            // via content_block_delta (here 400 thinking + 400 text + 400 tool JSON = 1,200 chars -> 300 est. tokens)
+            // before cancellation cuts off the stream prior to message_delta.
+            string thinking400 = new('t', 400);
+            string text400 = new('a', 400);
+            string json400 = new('j', 400);
             string firstChunk =
                 "event: message_start\n" +
-                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_c\",\"model\":\"claude-sonnet-5-6-20260401\",\"usage\":{\"input_tokens\":4000,\"cache_creation_input_tokens\":4000,\"cache_read_input_tokens\":80000,\"output_tokens\":300}}}\n\n";
+                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_c\",\"model\":\"claude-sonnet-5-6-20260401\",\"usage\":{\"input_tokens\":4000,\"cache_creation_input_tokens\":4000,\"cache_read_input_tokens\":80000,\"output_tokens\":1}}}\n\n" +
+                "event: content_block_start\n" +
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n" +
+                "event: content_block_delta\n" +
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"" + thinking400 + "\"}}\n\n" +
+                "event: content_block_start\n" +
+                "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
+                "event: content_block_delta\n" +
+                "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"" + text400 + "\"}}\n\n" +
+                "event: content_block_start\n" +
+                "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"render_artifact\"}}\n\n" +
+                "event: content_block_delta\n" +
+                "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"" + json400 + "\"}}\n\n";
 
             var handler = new CancelAfterFirstChunkSseHandler(firstChunk, cts);
             using var client = new ClaudeAgentClient(handler);
@@ -482,11 +673,15 @@ public sealed class Phase1CostTests
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
                 controller.RunAsync("Cancelled mid-stream", dryRun: false, IntPtr.Zero, cts.Token));
 
+            Assert.Equal(300, controller.SessionUsage.OutputTokens);
             Assert.Equal(0.029, controller.SessionUsage.EstimatedCostUsd, precision: 9);
+
             JsonObject entry = JsonNode.Parse(File.ReadAllLines(tempLedgerPath).Single())!.AsObject();
             Assert.Equal("agent", entry["source"]!.GetValue<string>());
             Assert.Equal("claude-sonnet-5-6", entry["canonicalModel"]!.GetValue<string>());
+            Assert.Equal(300, entry["outputTokens"]!.GetValue<long>());
             Assert.True(entry["interrupted"]!.GetValue<bool>());
+            Assert.True(entry["outputEstimated"]!.GetValue<bool>());
             Assert.Equal(0.029, entry["costUsd"]!.GetValue<double>(), precision: 9);
         }
         finally

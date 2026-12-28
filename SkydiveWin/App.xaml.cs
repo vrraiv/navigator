@@ -21,6 +21,7 @@ public partial class App : Application
     private ArtifactWidgetManager? _artifactManager;
     private ScreenWatcherService? _screenWatcher;
     private RoutineService? _routineService;
+    private UsageLedger? _usageLedger;
 
     protected override async void OnStartup(StartupEventArgs e)
     {
@@ -37,7 +38,11 @@ public partial class App : Application
         bool isOverlayVerify = e.Args.Contains("--verify-overlay", StringComparer.OrdinalIgnoreCase);
         bool isVerification = isOverlayVerify
                            || e.Args.Contains("--verify-live", StringComparer.OrdinalIgnoreCase);
-        IUsageLedger? usageLedger = isOverlayVerify ? null : new UsageLedger();
+        MainWindow? mainWindowRef = null;
+        _usageLedger = isOverlayVerify
+            ? null
+            : new UsageLedger(onError: msg => mainWindowRef?.WriteDiagnosticLog(msg));
+        IUsageLedger? usageLedger = _usageLedger;
         _screenWatcher = new ScreenWatcherService(settings, _claudeClient, usageLedger: usageLedger);
         _routineService = new RoutineService();
 
@@ -56,6 +61,7 @@ public partial class App : Application
             uiAutomation: uiAutomation,
             screenWatcher: _screenWatcher,
             routineService: _routineService);
+        mainWindowRef = mainWindow;
         _artifactManager.AttachBridgeTargets(mainWindow.Overlay, screenCapture.GetCurrentScaleMap);
         var approvalService = new OverlayApprovalService(mainWindow.KillSwitch);
         var agentController = new AgentController(
@@ -143,6 +149,7 @@ public partial class App : Application
         _sharedAnchorTracker?.Dispose();
         _voiceService?.Dispose();
         _claudeClient?.Dispose();
+        _usageLedger?.TryFlush();
         base.OnExit(e);
     }
 

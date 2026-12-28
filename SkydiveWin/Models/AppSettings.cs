@@ -263,14 +263,20 @@ public sealed class AppSettings
     }
 
     public SkydiveWin.Services.CostEstimate EstimateCostForModel(
-        string? modelId,
+        string? requestedModelId,
         long inputTokens,
         long outputTokens,
         long cacheWriteTokens,
-        long cacheReadTokens)
+        long cacheReadTokens,
+        string? responseModelId = null)
     {
-        string effectiveModel = string.IsNullOrWhiteSpace(modelId) ? (Model ?? string.Empty) : modelId;
-        bool isPrimaryModel = SkydiveWin.Services.ModelPricing.IsSameConfiguredModel(effectiveModel, Model);
+        string requested = string.IsNullOrWhiteSpace(requestedModelId)
+            ? (Model ?? string.Empty)
+            : requestedModelId.Trim();
+        string? echoed = string.IsNullOrWhiteSpace(responseModelId)
+            ? null
+            : responseModelId.Trim();
+        bool isPrimaryModel = SkydiveWin.Services.ModelPricing.IsSameConfiguredModel(requested, Model);
         var overrides = SkydiveWin.Services.ModelPriceOverrides.CreateSanitized(
             InputCostPerMillionTokens,
             CacheWriteCostPerMillionTokens,
@@ -278,13 +284,14 @@ public sealed class AppSettings
             OutputCostPerMillionTokens);
 
         return SkydiveWin.Services.ModelPricing.Estimate(
-            effectiveModel,
-            inputTokens,
-            outputTokens,
-            cacheWriteTokens,
-            cacheReadTokens,
+            modelId: echoed ?? requested,
+            inputTokens: inputTokens,
+            outputTokens: outputTokens,
+            cacheWriteTokens: cacheWriteTokens,
+            cacheReadTokens: cacheReadTokens,
             overrides: overrides,
-            overridesApply: isPrimaryModel);
+            overridesApply: isPrimaryModel,
+            fallbackModelId: requested);
     }
 
     public double EstimateCostUsd(long inputTokens, long outputTokens, long cacheWriteTokens, long cacheReadTokens) =>
