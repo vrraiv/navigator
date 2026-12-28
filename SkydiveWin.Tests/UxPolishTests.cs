@@ -9,7 +9,7 @@ namespace SkydiveWin.Tests;
 public sealed class UxPolishTests
 {
     [Fact]
-    public void DoneToolSchema_ExposesNeedsUserActionAndHighlightFieldsWithSummaryOnlyRequired()
+    public void DoneToolSchema_ExposesNeedsUserActionAndHighlightBoundsWithoutUntrustedBadgeLabel()
     {
         JsonArray tools = ClaudeAgentClient.BuildCachedToolsArray(1408, 792, includeInteractiveArtifactTools: false);
         JsonObject doneTool = tools
@@ -29,11 +29,11 @@ public sealed class UxPolishTests
         Assert.NotNull(props["highlight_y"]);
         Assert.NotNull(props["highlight_width"]);
         Assert.NotNull(props["highlight_height"]);
-        Assert.NotNull(props["highlight_label"]);
+        Assert.Null(props["highlight_label"]);
     }
 
     [Fact]
-    public async Task DoneWithNeedsUserAction_PinsHighlightEmitsWaitingStateAndRaisesHandoff()
+    public async Task DoneWithNeedsUserAction_PinsClampedHighlightEmitsOsAttributionAndPreservesGoal()
     {
         string responseJson = """
         {
@@ -53,8 +53,7 @@ public sealed class UxPolishTests
                 "highlight_x": 400,
                 "highlight_y": 200,
                 "highlight_width": 320,
-                "highlight_height": 220,
-                "highlight_label": "Sign in here"
+                "highlight_height": 220
               }
             }
           ],
@@ -83,8 +82,11 @@ public sealed class UxPolishTests
         await controller.RunAsync("Open Manulife claims", dryRun: false, IntPtr.Zero, CancellationToken.None);
 
         Assert.NotNull(handoff);
-        Assert.Contains("sign in", handoff!.Message, StringComparison.OrdinalIgnoreCase);
-        Assert.Equal("Sign in here", handoff.HighlightLabel);
+        Assert.Equal("Open Manulife claims", handoff!.OriginalInstruction);
+        Assert.Equal("Chrome", handoff.TargetAppName);
+        // Browser window titles are page-controlled (document.title) so they are omitted from the heading.
+        Assert.Null(handoff.TargetWindowTitle);
+        Assert.Equal("Your turn", handoff.HighlightLabel);
         Assert.NotNull(handoff.HighlightAnnotationId);
         Assert.StartsWith("handoff-", handoff.HighlightAnnotationId!, StringComparison.Ordinal);
 
@@ -95,12 +97,111 @@ public sealed class UxPolishTests
         Assert.Equal(AnnotationStyle.Box, pinned.Style);
         Assert.True(pinned.Persist);
         Assert.Equal(OverlayAccent.Annotation, pinned.Accent);
-        Assert.Equal("Sign in here", pinned.Label);
-        Assert.True(pinned.PhysicalWidth > 200);
-        Assert.True(pinned.PhysicalHeight > 150);
+        Assert.Equal("Your turn", pinned.Label);
 
         var toast = Assert.Single(overlay.Toasts);
-        Assert.Equal("Your turn", toast.Title);
+        Assert.Equal("PAUSED IN CHROME", toast.Title);
+    }
+
+    [Fact]
+    public async Task ContinueAfterHandoff_PreservesOriginalGoalAndSurvivesIdleTimeout()
+    {
+        var requestBodies = new List<string>();
+        int call = 0;
+        var handler = new StubResponseHandler(body =>
+        {
+            requestBodies.Add(body);
+            call++;
+            return call == 1
+                ? """
+                {
+                  "id": "m1", "type": "message", "role": "assistant", "model": "claude-haiku-5-5", "stop_reason": "tool_use",
+                  "content": [{ "type": "tool_use", "id": "t1", "name": "done", "input": { "summary": "Sign in first.", "needs_user_action": true } }],
+                  "usage": { "input_tokens": 1000, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 30 }
+                }
+                """
+                : """
+                {
+                  "id": "m2", "type": "message", "role": "assistant", "model": "claude-haiku-5-5", "stop_reason": "tool_use",
+                  "content": [{ "type": "tool_use", "id": "t2", "name": "done", "input": { "summary": "Enter 2FA code.", "needs_user_action": true } }],
+                  "usage": { "input_tokens": 1000, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 30 }
+                }
+                """;
+        });
+
+        var handoffs = new List<UserActionHandoff>();
+        using var client = new ClaudeAgentClient(handler);
+        var controller = new AgentController(
+            new AppSettings { Model = "claude-haiku-5-5", ThreadIdleResetMinutes = 15, OverlayPreviewDelayMs = 50 },
+            new FixedFrameCapture(),
+            new StubLoginUia(),
+            InputService.CreateSuppressed(),
+            new RecordingOverlay(),
+            client,
+            apiKeyProvider: () => "sk-ant-test",
+            windowProbe: new FixedBrowserProbe());
+
+        controller.UserActionNeeded += h => handoffs.Add(h);
+
+        await controller.RunAsync("Open Manulife claims", dryRun: false, IntPtr.Zero, CancellationToken.None);
+        Assert.Single(handoffs);
+
+        // Simulate 30 idle minutes while the user was finding their password/2FA code.
+        controller.SetThreadLastActivityForTest(DateTimeOffset.UtcNow.AddMinutes(-30));
+
+        string continuePrompt = UserActionHandoff.BuildContinueInstruction(handoffs[0].OriginalInstruction);
+        await controller.RunAsync(continuePrompt, dryRun: false, IntPtr.Zero, CancellationToken.None);
+
+        Assert.Equal(2, requestBodies.Count);
+        JsonObject req2 = JsonNode.Parse(requestBodies[1])!.AsObject();
+        JsonArray msgs2 = req2["messages"]!.AsArray();
+        // Thread was preserved (not reset): Turn 1 user + Turn 1 assistant + Turn 2 follow-up user = 3 messages.
+        Assert.Equal(3, msgs2.Count);
+        Assert.Contains("Open Manulife claims", requestBodies[1], StringComparison.Ordinal);
+
+        // Second handoff must keep the clean original goal without double-prefixing.
+        Assert.Equal(2, handoffs.Count);
+        Assert.Equal("Open Manulife claims", handoffs[1].OriginalInstruction);
+        Assert.Equal(
+            UserActionHandoff.ContinuePrefix + "Open Manulife claims",
+            UserActionHandoff.BuildContinueInstruction(handoffs[1].OriginalInstruction));
+    }
+
+    [Fact]
+    public async Task DismissingPendingUserAction_ReEnablesIdleThreadReset()
+    {
+        var requestBodies = new List<string>();
+        var handler = new StubResponseHandler(body =>
+        {
+            requestBodies.Add(body);
+            return """
+            {
+              "id": "m1", "type": "message", "role": "assistant", "model": "claude-haiku-5-5", "stop_reason": "tool_use",
+              "content": [{ "type": "tool_use", "id": "t1", "name": "done", "input": { "summary": "Sign in first.", "needs_user_action": true } }],
+              "usage": { "input_tokens": 1000, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 30 }
+            }
+            """;
+        });
+
+        using var client = new ClaudeAgentClient(handler);
+        var controller = new AgentController(
+            new AppSettings { Model = "claude-haiku-5-5", ThreadIdleResetMinutes = 15, OverlayPreviewDelayMs = 50 },
+            new FixedFrameCapture(),
+            new StubLoginUia(),
+            InputService.CreateSuppressed(),
+            new RecordingOverlay(),
+            client,
+            apiKeyProvider: () => "sk-ant-test",
+            windowProbe: new FixedBrowserProbe());
+
+        await controller.RunAsync("First task", dryRun: false, IntPtr.Zero, CancellationToken.None);
+        controller.ClearPendingUserAction();
+        controller.SetThreadLastActivityForTest(DateTimeOffset.UtcNow.AddMinutes(-30));
+
+        await controller.RunAsync("Brand new task", dryRun: false, IntPtr.Zero, CancellationToken.None);
+
+        JsonObject req2 = JsonNode.Parse(requestBodies[1])!.AsObject();
+        Assert.Single(req2["messages"]!.AsArray());
     }
 
     [Fact]
@@ -122,8 +223,7 @@ public sealed class UxPolishTests
                 "summary": "Enter your verification code to continue.",
                 "needs_user_action": true,
                 "highlight_element_id": 7,
-                "highlight_snapshot_id": 1,
-                "highlight_label": "Enter 2FA code"
+                "highlight_snapshot_id": 1
               }
             }
           ],
@@ -156,11 +256,11 @@ public sealed class UxPolishTests
         Assert.Equal(320, pinned.PhysicalY);
         Assert.Equal(280, pinned.PhysicalWidth);
         Assert.Equal(44, pinned.PhysicalHeight);
-        Assert.Equal("Enter 2FA code", pinned.Label);
+        Assert.Equal("Your turn", pinned.Label);
     }
 
     [Fact]
-    public async Task SensitiveFieldSkipped_AutomaticallyTriggersUserActionHandoffEvenWithoutFlag()
+    public async Task SensitiveFieldSkipped_RecentSkipReverifiesLiveBoundsAndPromotesDone()
     {
         int turn = 0;
         var handler = new StubResponseHandler(_ =>
@@ -212,7 +312,162 @@ public sealed class UxPolishTests
         Assert.Equal(410, pinned.PhysicalY);
         Assert.Equal(260, pinned.PhysicalWidth);
         Assert.Equal(38, pinned.PhysicalHeight);
-        Assert.Equal("Your turn", Assert.Single(overlay.Toasts).Title);
+        Assert.Equal("Enter password", pinned.Label);
+    }
+
+    [Fact]
+    public async Task SensitiveFieldMovedBeforeDone_PromotesBannerButDropsStaleHighlight()
+    {
+        int turn = 0;
+        var handler = new StubResponseHandler(_ =>
+        {
+            turn++;
+            return turn == 1
+                ? """
+                {
+                  "id": "m1", "type": "message", "role": "assistant", "model": "claude-haiku-5-5", "stop_reason": "tool_use",
+                  "content": [{ "type": "tool_use", "id": "t1", "name": "type_into_element", "input": { "element_id": 3, "snapshot_id": 1, "text": "hunter2" } }],
+                  "usage": { "input_tokens": 1000, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 40 }
+                }
+                """
+                : """
+                {
+                  "id": "m2", "type": "message", "role": "assistant", "model": "claude-haiku-5-5", "stop_reason": "tool_use",
+                  "content": [{ "type": "tool_use", "id": "t2", "name": "done", "input": { "summary": "Please enter your password." } }],
+                  "usage": { "input_tokens": 1000, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 40 }
+                }
+                """;
+        });
+
+        var overlay = new RecordingOverlay();
+        UserActionHandoff? handoff = null;
+        int resolveCalls = 0;
+        var uia = new StubLoginUia(
+            resolvedElementId: 3,
+            resolvedBoundsProvider: () =>
+            {
+                resolveCalls++;
+                // First resolve (during skip): y=410; second resolve (at done): page scrolled 120px away.
+                return resolveCalls == 1
+                    ? new Rect(500, 410, 260, 38)
+                    : new Rect(500, 290, 260, 38);
+            },
+            resolvedIsPassword: true);
+
+        using var client = new ClaudeAgentClient(handler);
+        var controller = new AgentController(
+            new AppSettings { Model = "claude-haiku-5-5", OverlayPreviewDelayMs = 50 },
+            new FixedFrameCapture(),
+            uia,
+            InputService.CreateSuppressed(),
+            overlay,
+            client,
+            apiKeyProvider: () => "sk-ant-test",
+            windowProbe: new FixedBrowserProbe());
+
+        controller.UserActionNeeded += h => handoff = h;
+
+        await controller.RunAsync("Log me in", dryRun: false, IntPtr.Zero, CancellationToken.None);
+
+        Assert.NotNull(handoff);
+        Assert.Null(handoff!.HighlightAnnotationId);
+        Assert.Empty(overlay.Annotations);
+    }
+
+    [Fact]
+    public async Task StaleSensitiveFieldFromEarlierTurn_DoesNotPromoteLaterUnrelatedDone()
+    {
+        int turn = 0;
+        var handler = new StubResponseHandler(_ =>
+        {
+            turn++;
+            return turn switch
+            {
+                1 => """
+                {
+                  "id": "m1", "type": "message", "role": "assistant", "model": "claude-haiku-5-5", "stop_reason": "tool_use",
+                  "content": [{ "type": "tool_use", "id": "t1", "name": "type_into_element", "input": { "element_id": 3, "snapshot_id": 1, "text": "hunter2" } }],
+                  "usage": { "input_tokens": 1000, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 40 }
+                }
+                """,
+                2 => """
+                {
+                  "id": "m2", "type": "message", "role": "assistant", "model": "claude-haiku-5-5", "stop_reason": "tool_use",
+                  "content": [{ "type": "tool_use", "id": "t2", "name": "wait", "input": { "duration_ms": 200, "reason": "Checking page" } }],
+                  "usage": { "input_tokens": 1000, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 30 }
+                }
+                """,
+                _ => """
+                {
+                  "id": "m3", "type": "message", "role": "assistant", "model": "claude-haiku-5-5", "stop_reason": "tool_use",
+                  "content": [{ "type": "tool_use", "id": "t3", "name": "done", "input": { "summary": "Finished checking another tab." } }],
+                  "usage": { "input_tokens": 1000, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 30 }
+                }
+                """
+            };
+        });
+
+        var overlay = new RecordingOverlay();
+        var states = new List<AgentRunState>();
+        UserActionHandoff? handoff = null;
+
+        using var client = new ClaudeAgentClient(handler);
+        var controller = new AgentController(
+            new AppSettings { Model = "claude-haiku-5-5", OverlayPreviewDelayMs = 50 },
+            new FixedFrameCapture(),
+            new StubLoginUia(resolvedElementId: 3, resolvedBounds: new Rect(500, 410, 260, 38), resolvedIsPassword: true),
+            InputService.CreateSuppressed(),
+            overlay,
+            client,
+            apiKeyProvider: () => "sk-ant-test",
+            windowProbe: new FixedBrowserProbe());
+
+        controller.StateChanged += (state, _, _) => states.Add(state);
+        controller.UserActionNeeded += h => handoff = h;
+
+        await controller.RunAsync("Check account", dryRun: false, IntPtr.Zero, CancellationToken.None);
+
+        Assert.Equal(3, turn);
+        Assert.Null(handoff);
+        Assert.Equal(AgentRunState.Idle, states[^1]);
+        Assert.Empty(overlay.Annotations);
+    }
+
+    [Fact]
+    public void ClampHighlightPhysicalRect_ClampsToDisplayAndTargetWindowAndDropsOffScreen()
+    {
+        var display = new Rect(0, 0, 1920, 1080);
+        var window = new Rect(200, 100, 800, 600);
+
+        // Oversized rect spanning beyond both display and window clamps cleanly to the window.
+        Rect? clampedBoth = AgentController.ClampHighlightPhysicalRect(new Rect(-100, -50, 3000, 2000), display, window);
+        Assert.NotNull(clampedBoth);
+        Assert.Equal(window, clampedBoth!.Value);
+
+        // Completely off-screen rect is dropped.
+        Assert.Null(AgentController.ClampHighlightPhysicalRect(new Rect(2500, 200, 300, 200), display, window));
+
+        // Rect on-screen but outside the target window is dropped.
+        Assert.Null(AgentController.ClampHighlightPhysicalRect(new Rect(1200, 200, 300, 200), display, window));
+
+        // Display-only clamp trims overhang cleanly.
+        Rect? dispOnly = AgentController.ClampHighlightPhysicalRect(new Rect(1700, 900, 500, 400), display);
+        Assert.NotNull(dispOnly);
+        Assert.Equal(new Rect(1700, 900, 220, 180), dispOnly!.Value);
+    }
+
+    [Fact]
+    public void UserActionHandoff_FormatBannerHeading_UsesOsAppAndNonBrowserWindow()
+    {
+        Assert.Equal(
+            "PAUSED IN EXCEL · Book1 - Excel",
+            UserActionHandoff.FormatBannerHeading("Excel", "Book1 - Excel"));
+        Assert.Equal(
+            "PAUSED IN CHROME",
+            UserActionHandoff.FormatBannerHeading("Chrome", null));
+        Assert.Equal(
+            "PAUSED — MANUAL STEP",
+            UserActionHandoff.FormatBannerHeading(null, null));
     }
 
     [Fact]
@@ -291,7 +546,8 @@ public sealed class UxPolishTests
     private sealed class StubLoginUia(
         int? resolvedElementId = null,
         Rect? resolvedBounds = null,
-        bool resolvedIsPassword = false) : IUiAutomationService
+        bool resolvedIsPassword = false,
+        Func<Rect?>? resolvedBoundsProvider = null) : IUiAutomationService
     {
         public Task<ForegroundUiContext> ExtractForegroundContextAsync(ScreenScaleMap scaleMap, IntPtr preferredFallbackWindow, CancellationToken cancellationToken) =>
             Task.FromResult(new ForegroundUiContext
@@ -304,7 +560,8 @@ public sealed class UxPolishTests
 
         public Task<ResolvedLiveElement> ResolveLiveElementForActionAsync(int snapshotId, int elementId, ScreenScaleMap scaleMap, CancellationToken ct)
         {
-            if (resolvedElementId.HasValue && elementId == resolvedElementId.Value && resolvedBounds is { } b)
+            Rect? bounds = resolvedBoundsProvider is not null ? resolvedBoundsProvider() : resolvedBounds;
+            if (resolvedElementId.HasValue && elementId == resolvedElementId.Value && bounds is { } b)
             {
                 return Task.FromResult(new ResolvedLiveElement(
                     Success: true,

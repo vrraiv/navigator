@@ -87,11 +87,18 @@ public sealed class AgentController : IAgentController
     private bool _threadPausedAtTurnLimit;
     private DateTimeOffset _threadLastActivityUtc;
     private string _threadAnchorProcessName = string.Empty;
+    private sealed record SkippedSensitiveFieldContext(
+        int Turn,
+        SensitiveFieldKind Kind,
+        int? ElementId,
+        int? SnapshotId,
+        System.Windows.Rect RecordedPhysicalBounds);
+
     private string _threadActiveModel = string.Empty;
+    private string _threadOriginalGoal = string.Empty;
+    private bool _threadAwaitingUserAction;
     private SelectedScreenRegion? _currentRunSelectedRegion;
-    private bool _sensitiveFieldEncounteredInRun;
-    private SensitiveFieldKind _lastSensitiveFieldKind = SensitiveFieldKind.None;
-    private System.Windows.Rect? _lastSensitiveFieldPhysicalRect;
+    private SkippedSensitiveFieldContext? _lastSensitiveField;
 
     public AgentController(
         AppSettings settings,
@@ -190,6 +197,8 @@ public sealed class AgentController : IAgentController
         _threadPausedAtTurnLimit = false;
         _threadAnchorProcessName = string.Empty;
         _threadActiveModel = string.Empty;
+        _threadOriginalGoal = string.Empty;
+        _threadAwaitingUserAction = false;
         _threadReadLocalData = false;
         _egressApprovedPages.Clear();
         _activeZoom = null;
@@ -198,6 +207,16 @@ public sealed class AgentController : IAgentController
         {
             Log($"Conversation thread reset ({reason}).");
         }
+    }
+
+    public void ClearPendingUserAction()
+    {
+        _threadAwaitingUserAction = false;
+    }
+
+    public void SetThreadLastActivityForTest(DateTimeOffset utc)
+    {
+        _threadLastActivityUtc = utc;
     }
 
     public Task RunAsync(
@@ -214,12 +233,21 @@ public sealed class AgentController : IAgentController
 
         string targetProc = ResolveTargetProcessName(preferredTargetWindow, selectedRegion, cursorContext);
         bool shouldReset = ShouldAutoResetThread(startNewThread, dryRun, targetProc);
+        _threadAwaitingUserAction = false;
         if (shouldReset)
         {
             ResetThread(startNewThread ? "new thread requested" : null);
         }
 
         bool isFollowUp = _threadHistory is { Count: > 0 };
+        if (!isFollowUp)
+        {
+            _threadOriginalGoal = instruction.Trim();
+        }
+        else if (!instruction.TrimStart().StartsWith(UserActionHandoff.ContinuePrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            _threadOriginalGoal = instruction.Trim();
+        }
         _egressApprovedPages.Clear();
         _recycleItemsThisRequest = 0;
         if (!isFollowUp)
@@ -301,7 +329,8 @@ public sealed class AgentController : IAgentController
             return true;
         }
 
-        if (_threadLastActivityUtc != default
+        if (!_threadAwaitingUserAction
+            && _threadLastActivityUtc != default
             && (DateTimeOffset.UtcNow - _threadLastActivityUtc) > TimeSpan.FromMinutes(_settings.ThreadIdleResetMinutes))
         {
             Log($"Resetting conversation thread after {_settings.ThreadIdleResetMinutes}m idle.");
@@ -310,7 +339,8 @@ public sealed class AgentController : IAgentController
 
         bool hasActiveOverlays = _overlay.PersistentAnnotationCount > 0
                               || (_artifactPresenter?.ActiveArtifactCount ?? 0) > 0;
-        if (!hasActiveOverlays
+        if (!_threadAwaitingUserAction
+            && !hasActiveOverlays
             && !string.IsNullOrWhiteSpace(_threadAnchorProcessName)
             && !string.IsNullOrWhiteSpace(targetProcessName)
             && !IsTransientWindowsShellProcess(targetProcessName)
@@ -467,9 +497,7 @@ public sealed class AgentController : IAgentController
             bool forceNextScreenshot = isFollowUpPrompt;
             SelectedScreenRegion? pendingSelectedRegion = selectedRegion;
             _currentRunSelectedRegion = selectedRegion;
-            _sensitiveFieldEncounteredInRun = false;
-            _lastSensitiveFieldKind = SensitiveFieldKind.None;
-            _lastSensitiveFieldPhysicalRect = null;
+            _lastSensitiveField = null;
             CursorPointContext? pendingCursorContext = cursorContext;
             IntPtr regionAnchorHwnd = selectedRegion?.AnchorWindowHandle ?? IntPtr.Zero;
             int lastCompletedTurn = startTurnOffset;
@@ -888,21 +916,25 @@ public sealed class AgentController : IAgentController
                     Log("Completed (no further tool actions requested).");
                     EmitActivity(Truncate(finalNote, 240));
                     SaveThreadState(history, pendingToolResults, instruction, dryRun, activeTargetWindow, activeScaleMap, lastImageTurn, lastCompletedTurn, pausedAtTurnLimit: false, currentAnchorProc, activeModel);
-                    if (_sensitiveFieldEncounteredInRun)
+                    if (IsRecentSensitiveFieldSkip(turn))
                     {
-                        string autoLabel = _lastSensitiveFieldKind == SensitiveFieldKind.Payment
-                            ? "Enter payment details"
-                            : "Your turn";
-                        string? highlightId = TryPinPhysicalRectHighlight(
-                            _lastSensitiveFieldPhysicalRect,
+                        string autoLabel = FormatFixedHandoffBadge(_lastSensitiveField?.Kind ?? SensitiveFieldKind.None);
+                        string? highlightId = await TryPinReverifiedSensitiveFieldHighlightAsync(
                             frame,
                             regionAnchorHwnd,
                             decisionRootHwnd,
-                            autoLabel);
+                            autoLabel,
+                            cancellationToken);
+                        var handoff = BuildUserActionHandoff(finalNote, uiContext, autoLabel, highlightId);
+                        _threadAwaitingUserAction = true;
                         _overlay.HideActionHud();
-                        _overlay.ShowToast("Your turn", finalNote, OverlayAccent.Annotation, durationMs: 9000);
+                        _overlay.ShowToast(
+                            UserActionHandoff.FormatBannerHeading(handoff.TargetAppName, handoff.TargetWindowTitle),
+                            finalNote,
+                            OverlayAccent.Annotation,
+                            durationMs: 9000);
                         EmitState(AgentRunState.NeedsUserAction, dryRun);
-                        UserActionNeeded?.Invoke(new UserActionHandoff(finalNote, autoLabel, highlightId));
+                        UserActionNeeded?.Invoke(handoff);
                         return;
                     }
                     EmitState(AgentRunState.Idle, dryRun);
@@ -1016,6 +1048,7 @@ public sealed class AgentController : IAgentController
                     SaveThreadState(history, pendingToolResults, instruction, dryRun, activeTargetWindow, activeScaleMap, lastImageTurn, lastCompletedTurn, pausedAtTurnLimit: false, currentAnchorProc, activeModel);
                     if (pendingUserActionHandoff is not null)
                     {
+                        _threadAwaitingUserAction = true;
                         EmitState(AgentRunState.NeedsUserAction, dryRun);
                         UserActionNeeded?.Invoke(pendingUserActionHandoff);
                     }
@@ -1404,7 +1437,7 @@ public sealed class AgentController : IAgentController
                     var sensitiveTarget = SensitiveFieldPolicy.Classify(resolved.IsPassword, resolved.ElementLabel);
                     if (sensitiveTarget != SensitiveFieldKind.None)
                     {
-                        NoteSensitiveFieldSkipped(sensitiveTarget, $"type_into_element #{elementId}", resolved.LivePhysicalBounds);
+                        NoteSensitiveFieldSkipped(sensitiveTarget, $"type_into_element #{elementId}", turn, elementId, snapshotId, resolved.LivePhysicalBounds);
                         return TextOutcome(
                             $"{SensitiveFieldPolicy.RefusalMessage(sensitiveTarget)} Zero characters were typed.",
                             isError: true, isDone: false, mutated: false);
@@ -1520,7 +1553,7 @@ public sealed class AgentController : IAgentController
                     var sensitiveFocus = SensitiveFieldPolicy.Classify(focusCheck.ActualFocus?.IsPassword == true, focusCheck.ActualFocus?.Name);
                     if (sensitiveFocus != SensitiveFieldKind.None)
                     {
-                        NoteSensitiveFieldSkipped(sensitiveFocus, $"type_into_element #{elementId} (after focus)", resolved.LivePhysicalBounds);
+                        NoteSensitiveFieldSkipped(sensitiveFocus, $"type_into_element #{elementId} (after focus)", turn, elementId, snapshotId, resolved.LivePhysicalBounds);
                         return TextOutcome(
                             $"{SensitiveFieldPolicy.RefusalMessage(sensitiveFocus)} Zero characters were typed.",
                             isError: true, isDone: false, mutated: true, requestFreshScreenshot: true);
@@ -1630,7 +1663,7 @@ public sealed class AgentController : IAgentController
                     var sensitiveFocus = SensitiveFieldPolicy.Classify(liveFocus?.IsPassword == true, liveFocus?.Name, expectedFocus);
                     if (sensitiveFocus != SensitiveFieldKind.None)
                     {
-                        NoteSensitiveFieldSkipped(sensitiveFocus, "type_text");
+                        NoteSensitiveFieldSkipped(sensitiveFocus, "type_text", turn);
                         return TextOutcome(
                             $"{SensitiveFieldPolicy.RefusalMessage(sensitiveFocus)} Zero characters were typed.",
                             isError: true, isDone: false, mutated: false);
@@ -2061,7 +2094,7 @@ public sealed class AgentController : IAgentController
                         var sensitiveFocus = SensitiveFieldPolicy.Classify(focusNow?.IsPassword == true, focusNow?.Name);
                         if (sensitiveFocus != SensitiveFieldKind.None)
                         {
-                            NoteSensitiveFieldSkipped(sensitiveFocus, "press_key");
+                            NoteSensitiveFieldSkipped(sensitiveFocus, "press_key", turn);
                             return TextOutcome(SensitiveFieldPolicy.RefusalMessage(sensitiveFocus), isError: true, isDone: false, mutated: false);
                         }
                     }
@@ -2916,8 +2949,9 @@ public sealed class AgentController : IAgentController
                 case "done":
                 {
                     string summary = GetOptionalString(input, "summary") ?? "Task complete.";
+                    bool recentSensitiveSkip = IsRecentSensitiveFieldSkip(turn);
                     bool needsUserAction = GetOptionalBool(input, "needs_user_action") == true
-                        || _sensitiveFieldEncounteredInRun;
+                        || recentSensitiveSkip;
 
                     Log(needsUserAction ? $"Needs user action: {summary}" : $"Done: {summary}");
                     EmitActivity(summary);
@@ -2925,12 +2959,8 @@ public sealed class AgentController : IAgentController
 
                     if (needsUserAction)
                     {
-                        string highlightLabel = Truncate(
-                            GetOptionalString(input, "highlight_label")
-                            ?? (_lastSensitiveFieldKind == SensitiveFieldKind.Payment
-                                ? "Enter payment details"
-                                : "Your turn"),
-                            44);
+                        string highlightLabel = FormatFixedHandoffBadge(
+                            recentSensitiveSkip ? (_lastSensitiveField?.Kind ?? SensitiveFieldKind.None) : SensitiveFieldKind.None);
                         string? highlightId = await TryPinUserActionHighlightAsync(
                             input,
                             decisionFrame,
@@ -2938,9 +2968,11 @@ public sealed class AgentController : IAgentController
                             regionAnchorHwnd,
                             decisionRootHwnd,
                             highlightLabel,
+                            recentSensitiveSkip,
                             ct);
+                        var handoff = BuildUserActionHandoff(summary, uiContext, highlightLabel, highlightId);
                         _overlay.ShowToast(
-                            "Your turn",
+                            UserActionHandoff.FormatBannerHeading(handoff.TargetAppName, handoff.TargetWindowTitle),
                             summary,
                             OverlayAccent.Annotation,
                             durationMs: 9000);
@@ -2949,7 +2981,7 @@ public sealed class AgentController : IAgentController
                             IsError: false,
                             IsDone: true,
                             MutatedOrInvalidatedScreen: false,
-                            UserActionHandoff: new UserActionHandoff(summary, highlightLabel, highlightId));
+                            UserActionHandoff: handoff);
                     }
 
                     _overlay.ShowToast(
@@ -3530,17 +3562,64 @@ public sealed class AgentController : IAgentController
     }
 
     /// <summary>Tells the user that a field was skipped and that it is theirs to fill in.</summary>
-    private void NoteSensitiveFieldSkipped(SensitiveFieldKind kind, string where, System.Windows.Rect? physicalBounds = null)
+    private void NoteSensitiveFieldSkipped(
+        SensitiveFieldKind kind,
+        string where,
+        int turn,
+        int? elementId = null,
+        int? snapshotId = null,
+        System.Windows.Rect? physicalBounds = null)
     {
-        _sensitiveFieldEncounteredInRun = true;
-        _lastSensitiveFieldKind = kind;
-        if (physicalBounds is { IsEmpty: false, Width: > 4, Height: > 4 })
-        {
-            _lastSensitiveFieldPhysicalRect = physicalBounds;
-        }
+        _lastSensitiveField = new SkippedSensitiveFieldContext(
+            Turn: turn,
+            Kind: kind,
+            ElementId: elementId,
+            SnapshotId: snapshotId,
+            RecordedPhysicalBounds: physicalBounds is { IsEmpty: false, Width: > 4, Height: > 4 } b
+                ? b
+                : System.Windows.Rect.Empty);
         Log($"{where} refused: {kind} field.");
         EmitActivity(SensitiveFieldPolicy.UserNote(kind));
         _overlay.HideActionHud();
+    }
+
+    private bool IsRecentSensitiveFieldSkip(int currentTurn) =>
+        _lastSensitiveField is not null && (currentTurn - _lastSensitiveField.Turn) <= 1;
+
+    private static string FormatFixedHandoffBadge(SensitiveFieldKind kind) => kind switch
+    {
+        SensitiveFieldKind.Password => "Enter password",
+        SensitiveFieldKind.Payment => "Enter payment details",
+        _ => "Your turn"
+    };
+
+    private UserActionHandoff BuildUserActionHandoff(
+        string summary,
+        ForegroundUiContext uiContext,
+        string highlightLabel,
+        string? highlightAnnotationId)
+    {
+        WindowProbeInfo liveWin = _windowProbe.GetForeground();
+        string rawProc = !string.IsNullOrWhiteSpace(liveWin.ProcessName)
+            ? liveWin.ProcessName
+            : uiContext.ProcessName;
+        string appName = string.IsNullOrWhiteSpace(rawProc)
+            ? string.Empty
+            : UserFacingFormatter.FormatAppName(rawProc);
+        bool isBrowser = SendGuardPolicy.IsBrowserProcess(rawProc);
+        string winTitle = isBrowser
+            ? string.Empty
+            : (!string.IsNullOrWhiteSpace(liveWin.Title)
+                ? liveWin.Title.Trim()
+                : (uiContext.WindowTitle ?? string.Empty).Trim());
+
+        return new UserActionHandoff(
+            Message: summary,
+            OriginalInstruction: _threadOriginalGoal,
+            TargetAppName: string.IsNullOrWhiteSpace(appName) ? null : appName,
+            TargetWindowTitle: string.IsNullOrWhiteSpace(winTitle) ? null : Truncate(winTitle, 72),
+            HighlightLabel: highlightLabel,
+            HighlightAnnotationId: highlightAnnotationId);
     }
 
     private async Task<string?> TryPinUserActionHighlightAsync(
@@ -3550,6 +3629,7 @@ public sealed class AgentController : IAgentController
         IntPtr regionAnchorHwnd,
         IntPtr decisionRootHwnd,
         string label,
+        bool recentSensitiveSkip,
         CancellationToken ct)
     {
         System.Windows.Rect? physicalRect = null;
@@ -3603,8 +3683,96 @@ public sealed class AgentController : IAgentController
             }
         }
 
-        physicalRect ??= _lastSensitiveFieldPhysicalRect;
+        if (physicalRect is null && recentSensitiveSkip)
+        {
+            return await TryPinReverifiedSensitiveFieldHighlightAsync(
+                frame,
+                regionAnchorHwnd,
+                decisionRootHwnd,
+                label,
+                ct);
+        }
+
         return TryPinPhysicalRectHighlight(physicalRect, frame, regionAnchorHwnd, decisionRootHwnd, label);
+    }
+
+    /// <summary>
+    /// Re-resolves a recently skipped sensitive element at handoff time and drops the highlight
+    /// if the field disappeared, became occluded, or moved away after scrolling/navigation.
+    /// </summary>
+    private async Task<string?> TryPinReverifiedSensitiveFieldHighlightAsync(
+        ScreenCaptureFrame frame,
+        IntPtr regionAnchorHwnd,
+        IntPtr decisionRootHwnd,
+        string label,
+        CancellationToken ct)
+    {
+        if (_lastSensitiveField is not { ElementId: int elId, SnapshotId: int snapId } sf)
+        {
+            return null;
+        }
+
+        try
+        {
+            var live = await _uiAutomation.ResolveLiveElementForActionAsync(snapId, elId, frame.ScaleMap, ct);
+            if (!live.Success
+                || live.IsOccluded
+                || live.LivePhysicalBounds.IsEmpty
+                || live.LivePhysicalBounds.Width < 8
+                || live.LivePhysicalBounds.Height < 8)
+            {
+                return null;
+            }
+
+            if (SensitiveFieldPolicy.Classify(live.IsPassword, live.ElementLabel) == SensitiveFieldKind.None)
+            {
+                return null;
+            }
+
+            if (!sf.RecordedPhysicalBounds.IsEmpty)
+            {
+                double dx = Math.Abs(live.LivePhysicalBounds.Left - sf.RecordedPhysicalBounds.Left);
+                double dy = Math.Abs(live.LivePhysicalBounds.Top - sf.RecordedPhysicalBounds.Top);
+                if (dx > 24 || dy > 24)
+                {
+                    return null;
+                }
+            }
+
+            return TryPinPhysicalRectHighlight(live.LivePhysicalBounds, frame, regionAnchorHwnd, decisionRootHwnd, label);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public static System.Windows.Rect? ClampHighlightPhysicalRect(
+        System.Windows.Rect candidate,
+        System.Windows.Rect displayBounds,
+        System.Windows.Rect? windowBounds = null)
+    {
+        if (candidate.IsEmpty || candidate.Width < 8 || candidate.Height < 8)
+        {
+            return null;
+        }
+
+        var clamped = System.Windows.Rect.Intersect(candidate, displayBounds);
+        if (clamped.IsEmpty || clamped.Width < 16 || clamped.Height < 16)
+        {
+            return null;
+        }
+
+        if (windowBounds is { IsEmpty: false, Width: >= 16, Height: >= 16 } wb)
+        {
+            clamped = System.Windows.Rect.Intersect(clamped, wb);
+            if (clamped.IsEmpty || clamped.Width < 16 || clamped.Height < 16)
+            {
+                return null;
+            }
+        }
+
+        return clamped;
     }
 
     private string? TryPinPhysicalRectHighlight(
@@ -3614,7 +3782,43 @@ public sealed class AgentController : IAgentController
         IntPtr decisionRootHwnd,
         string label)
     {
-        if (physicalRect is not { IsEmpty: false, Width: >= 8, Height: >= 8 } r)
+        if (physicalRect is not { IsEmpty: false, Width: >= 8, Height: >= 8 } raw)
+        {
+            return null;
+        }
+
+        var displayBounds = new System.Windows.Rect(
+            frame.ScaleMap.OriginX,
+            frame.ScaleMap.OriginY,
+            frame.ScaleMap.PhysicalWidth,
+            frame.ScaleMap.PhysicalHeight);
+
+        System.Windows.Rect? initialClamped = ClampHighlightPhysicalRect(raw, displayBounds);
+        if (initialClamped is not { } dispRect)
+        {
+            return null;
+        }
+
+        int centerPx = (int)Math.Round(dispRect.Left + dispRect.Width / 2.0);
+        int centerPy = (int)Math.Round(dispRect.Top + dispRect.Height / 2.0);
+        IntPtr anchorHwnd = ResolveAnnotationAnchorWindow(
+            centerPx,
+            centerPy,
+            regionAnchorHwnd,
+            decisionRootHwnd);
+
+        System.Windows.Rect? windowBounds = null;
+        if (anchorHwnd != IntPtr.Zero
+            && NativeMethods.IsWindow(anchorHwnd)
+            && NativeMethods.GetWindowRect(anchorHwnd, out var wr)
+            && wr.Width >= 16
+            && wr.Height >= 16)
+        {
+            windowBounds = new System.Windows.Rect(wr.Left, wr.Top, wr.Width, wr.Height);
+        }
+
+        System.Windows.Rect? finalRect = ClampHighlightPhysicalRect(raw, displayBounds, windowBounds);
+        if (finalRect is not { } r)
         {
             return null;
         }
@@ -3623,12 +3827,6 @@ public sealed class AgentController : IAgentController
         int py = (int)Math.Round(r.Top);
         int pw = Math.Max(16, (int)Math.Round(r.Width));
         int ph = Math.Max(16, (int)Math.Round(r.Height));
-
-        IntPtr anchorHwnd = ResolveAnnotationAnchorWindow(
-            px + pw / 2,
-            py + ph / 2,
-            regionAnchorHwnd,
-            decisionRootHwnd);
 
         int localSampleX = px - frame.ScaleMap.OriginX;
         int localSampleY = py - frame.ScaleMap.OriginY;
