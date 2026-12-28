@@ -117,6 +117,11 @@ public partial class MainWindow : Window
             _screenWatcher.ActiveWatcherCountChanged += _ => Dispatcher.InvokeAsync(() =>
                 UpdateInfoPopover(_agentController?.SessionUsage ?? TokenUsageSnapshot.Zero));
             _screenWatcher.WatcherTriggered += OnScreenWatcherTriggered;
+            _screenWatcher.WatcherSpendLimitPaused += (title, message) => Dispatcher.InvokeAsync(() =>
+            {
+                AppendActivity(message);
+                _overlayWindow.ShowToast("Watcher paused", message, OverlayAccent.DryRun, durationMs: 6000);
+            });
             _screenWatcher.WatcherUsageRecorded += evt =>
                 _agentController?.RecordExternalUsage(
                     evt.InputTokens,
@@ -125,7 +130,8 @@ public partial class MainWindow : Window
                     evt.CacheWriteTokens,
                     evt.CacheReadTokens,
                     evt.Estimate.IsPriceKnown,
-                    evt.Estimate.KnownCostUsd);
+                    evt.Estimate.KnownCostUsd,
+                    recordInSpendTracker: false);
         }
         _dismissBar.ClearRequested += OnClearAnnotationsRequested;
 
@@ -621,6 +627,28 @@ public partial class MainWindow : Window
                 OverlayAccent.Annotation,
                 durationMs: 3200);
         }
+    }
+
+    public void RestoreAndActivateFromSecondInstance()
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.InvokeAsync(RestoreAndActivateFromSecondInstance);
+            return;
+        }
+
+        if (!IsVisible)
+        {
+            Show();
+        }
+
+        if (WindowState == WindowState.Minimized)
+        {
+            WindowState = WindowState.Normal;
+        }
+
+        Activate();
+        InstructionTextBox.Focus();
     }
 
     private void ToggleAmbientVisibility()

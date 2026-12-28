@@ -43,6 +43,7 @@ public sealed class ScreenWatcherState
     public int ConsecutiveStableFrames { get; set; }
     public bool PendingAiVerification { get; set; }
     public bool DisarmedUntilChange { get; set; }
+    public bool PausedForSpendLimit { get; set; }
 }
 
 /// <summary>
@@ -61,6 +62,8 @@ public sealed class ScreenWatcherService : IScreenWatcherService, IDisposable
     private readonly List<ScreenWatcherState> _watchers = new();
     private readonly ClaudeAgentClient? _claudeClient;
     private readonly AppSettings _settings;
+    private readonly UserSettingsStore? _settingsStore;
+    private readonly SpendLimitTracker? _spendTracker;
     private readonly IUsageLedger? _usageLedger;
     private readonly Func<string?> _apiKeyProvider;
     private readonly TimeSpan _pollInterval;
@@ -88,6 +91,7 @@ public sealed class ScreenWatcherService : IScreenWatcherService, IDisposable
 
     public event Action<int>? ActiveWatcherCountChanged;
     public event Action<ScreenWatcherTriggerEvent>? WatcherTriggered;
+    public event Action<string, string>? WatcherSpendLimitPaused;
     public event Action<WatcherUsageEvent>? WatcherUsageRecorded;
     public event Action<long, long, double>? WatcherUsageIncurred;
 
@@ -96,9 +100,13 @@ public sealed class ScreenWatcherService : IScreenWatcherService, IDisposable
         ClaudeAgentClient? claudeClient = null,
         Func<string?>? apiKeyProvider = null,
         TimeSpan? pollInterval = null,
-        IUsageLedger? usageLedger = null)
+        IUsageLedger? usageLedger = null,
+        UserSettingsStore? settingsStore = null,
+        SpendLimitTracker? spendTracker = null)
     {
         _settings = settings;
+        _settingsStore = settingsStore;
+        _spendTracker = spendTracker;
         _claudeClient = claudeClient;
         _apiKeyProvider = apiKeyProvider ?? AppSettings.ResolveAnthropicApiKey;
         _pollInterval = pollInterval ?? DefaultPollInterval;
@@ -648,6 +656,14 @@ public sealed class ScreenWatcherService : IScreenWatcherService, IDisposable
             string? apiKey = _apiKeyProvider();
             if (!string.IsNullOrWhiteSpace(apiKey))
             {
+                AppSettings activeSettings = _settingsStore?.ReloadFromDisk() ?? _settings;
+                if (!CanRunAiVerificationUnderSpendLimit(watcher, activeSettings))
+                {
+                    // Keep the watcher armed with PendingAiVerification so it re-checks once spend resets/increases
+                    // without burning the 1/min AI check slot or firing a false trigger.
+                    return;
+                }
+
                 if (!TryAcquireAiCheckSlot(now))
                 {
                     // Rate-limited (<60s since last AI check): retain pending verification so Change-mode triggers are never dropped.
@@ -666,9 +682,9 @@ public sealed class ScreenWatcherService : IScreenWatcherService, IDisposable
 
                     byte[] jpeg = ScreenCaptureService.EncodeJpegFromBgra(aiBgra, aiW, aiH, quality: 78);
                     string b64 = Convert.ToBase64String(jpeg);
-                    string verifyModel = string.IsNullOrWhiteSpace(_settings.WatcherVerifyModel)
+                    string verifyModel = string.IsNullOrWhiteSpace(activeSettings.WatcherVerifyModel)
                         ? "claude-haiku-5-5"
-                        : _settings.WatcherVerifyModel;
+                        : activeSettings.WatcherVerifyModel;
 
                     var aiRes = await _claudeClient.SendToollessWatcherCheckAsync(
                         apiKey,
@@ -722,18 +738,48 @@ public sealed class ScreenWatcherService : IScreenWatcherService, IDisposable
     }
 
     /// <summary>
+    /// Checks whether an AI-verified watcher may issue its API check under current session/daily limits.
+    /// When capped, keeps the watcher armed with PendingAiVerification (emitting a single pause notice) so it
+    /// re-checks automatically once spend resets or increases, even if the screen stays still.
+    /// </summary>
+    public bool CanRunAiVerificationUnderSpendLimit(ScreenWatcherState watcher, AppSettings? settingsOverride = null)
+    {
+        AppSettings activeSettings = settingsOverride ?? _settingsStore?.Current ?? _settings;
+        SpendLimitCheckResult? limitCheck = _spendTracker?.CheckWatcherLimits(activeSettings);
+        if (limitCheck is { IsExceeded: true })
+        {
+            watcher.PendingAiVerification = true;
+            if (!watcher.PausedForSpendLimit)
+            {
+                watcher.PausedForSpendLimit = true;
+                WatcherSpendLimitPaused?.Invoke(
+                    watcher.Title,
+                    $"Paused AI check for \"{watcher.Title}\" — {limitCheck.UserMessage}");
+            }
+
+            return false;
+        }
+
+        watcher.PausedForSpendLimit = false;
+        return true;
+    }
+
+    /// <summary>
     /// Prices a watcher verification call through the same ModelPricing path as AgentController,
-    /// writes one ledger line (source = "watcher"), and raises usage notifications.
+    /// writes one ledger line (source = "watcher"), updates the shared SpendLimitTracker, and raises usage notifications.
     /// </summary>
     public CostEstimate RecordWatcherCheckUsage(string requestedModel, WatcherAiCheckResult aiRes)
     {
-        CostEstimate estimate = _settings.EstimateCostForModel(
+        AppSettings activeSettings = _settingsStore?.Current ?? _settings;
+        CostEstimate estimate = activeSettings.EstimateCostForModel(
             requestedModel,
             aiRes.InputTokens,
             aiRes.OutputTokens,
             aiRes.CacheCreationInputTokens,
             aiRes.CacheReadInputTokens,
             responseModelId: aiRes.ResponseModel);
+
+        _spendTracker?.RecordSpend(estimate.EffectiveCostUsd);
 
         _usageLedger?.Append(UsageLedgerEntry.FromEstimate(
             DateTimeOffset.UtcNow,

@@ -22,12 +22,49 @@ public partial class App : Application
     private ScreenWatcherService? _screenWatcher;
     private RoutineService? _routineService;
     private UsageLedger? _usageLedger;
+    private UserSettingsStore? _settingsStore;
+    private SpendLimitTracker? _spendTracker;
+    private SingleInstanceGuard? _singleInstance;
 
     protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
 
-        var settings = AppSettings.Load();
+        bool isOverlayVerify = e.Args.Contains("--verify-overlay", StringComparer.OrdinalIgnoreCase);
+        bool isVerification = isOverlayVerify
+                           || e.Args.Contains("--verify-live", StringComparer.OrdinalIgnoreCase);
+
+        MainWindow? mainWindowRef = null;
+        if (!isOverlayVerify)
+        {
+            _singleInstance = SingleInstanceGuard.TryAcquire(
+                onSecondInstanceSignaled: () => mainWindowRef?.RestoreAndActivateFromSecondInstance());
+            if (!_singleInstance.IsPrimaryInstance)
+            {
+                _singleInstance.Dispose();
+                _singleInstance = null;
+                Shutdown(0);
+                return;
+            }
+        }
+
+        AppSettings settings;
+        if (isOverlayVerify)
+        {
+            settings = AppSettings.Load();
+        }
+        else
+        {
+            _settingsStore = new UserSettingsStore(
+                onWarning: msg =>
+                {
+                    mainWindowRef?.WriteDiagnosticLog(msg);
+                    mainWindowRef?.AppendActivity(msg);
+                },
+                ensureUserFileExists: true);
+            settings = _settingsStore.Current;
+        }
+
         var screenCapture = new ScreenCaptureService(settings.JpegQuality, settings.CaptureMaxLongEdge);
         var uiAutomation = new UiAutomationService(settings.MaxUiElements);
         var inputService = new InputService();
@@ -35,15 +72,17 @@ public partial class App : Application
         _voiceService = new VoiceService(settings.WhisperModel);
         _sharedAnchorTracker = new WindowAnchorTracker();
         _artifactManager = new ArtifactWidgetManager(Dispatcher, _sharedAnchorTracker);
-        bool isOverlayVerify = e.Args.Contains("--verify-overlay", StringComparer.OrdinalIgnoreCase);
-        bool isVerification = isOverlayVerify
-                           || e.Args.Contains("--verify-live", StringComparer.OrdinalIgnoreCase);
-        MainWindow? mainWindowRef = null;
         _usageLedger = isOverlayVerify
             ? null
             : new UsageLedger(onError: msg => mainWindowRef?.WriteDiagnosticLog(msg));
         IUsageLedger? usageLedger = _usageLedger;
-        _screenWatcher = new ScreenWatcherService(settings, _claudeClient, usageLedger: usageLedger);
+        _spendTracker = new SpendLimitTracker(usageLedger);
+        _screenWatcher = new ScreenWatcherService(
+            settings,
+            _claudeClient,
+            usageLedger: usageLedger,
+            settingsStore: _settingsStore,
+            spendTracker: _spendTracker);
         _routineService = new RoutineService();
 
         if (!isVerification)
@@ -62,6 +101,11 @@ public partial class App : Application
             screenWatcher: _screenWatcher,
             routineService: _routineService);
         mainWindowRef = mainWindow;
+        if (!string.IsNullOrWhiteSpace(_settingsStore?.LastLoadWarning))
+        {
+            mainWindow.WriteDiagnosticLog(_settingsStore.LastLoadWarning);
+            mainWindow.AppendActivity(_settingsStore.LastLoadWarning);
+        }
         _artifactManager.AttachBridgeTargets(mainWindow.Overlay, screenCapture.GetCurrentScaleMap);
         var approvalService = new OverlayApprovalService(mainWindow.KillSwitch);
         var agentController = new AgentController(
@@ -77,7 +121,9 @@ public partial class App : Application
             screenWatcher: _screenWatcher,
             routineService: _routineService,
             confirmRoutineSaveAsync: mainWindow.ShowRoutineEditorAsync,
-            usageLedger: usageLedger);
+            usageLedger: usageLedger,
+            settingsStore: _settingsStore,
+            spendTracker: _spendTracker);
 
         mainWindow.AttachAgentController(agentController);
         MainWindow = mainWindow;
@@ -150,6 +196,7 @@ public partial class App : Application
         _voiceService?.Dispose();
         _claudeClient?.Dispose();
         _usageLedger?.TryFlush();
+        _singleInstance?.Dispose();
         base.OnExit(e);
     }
 

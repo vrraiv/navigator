@@ -14,6 +14,8 @@ public sealed class AppSettings
     public string Effort { get; set; } = "medium";
     public int MaxTurns { get; set; } = 35;
     public double MaxCostUsd { get; set; } = 1.00;
+    public double MaxSessionCostUsd { get; set; } = 3.00;
+    public double MaxDailyCostUsd { get; set; } = 5.00;
     public int OverlayPreviewDelayMs { get; set; } = 300;
     public int SettleDelayMs { get; set; } = 350;
     public int MaxSettleWaitMs { get; set; } = 2400;
@@ -46,6 +48,11 @@ public sealed class AppSettings
 
     public static AppSettings Load()
     {
+        return LoadFromBasePath(ResolveBaseSettingsPath());
+    }
+
+    public static string? ResolveBaseSettingsPath()
+    {
         var candidates = new[]
         {
             Path.Combine(AppContext.BaseDirectory, "appsettings.json"),
@@ -53,102 +60,26 @@ public sealed class AppSettings
             Path.Combine(Directory.GetCurrentDirectory(), "SkydiveWin", "appsettings.json")
         };
 
-        foreach (var path in candidates)
-        {
-            if (!File.Exists(path))
-            {
-                continue;
-            }
+        return candidates.FirstOrDefault(File.Exists);
+    }
 
+    public static AppSettings LoadFromBasePath(string? baseSettingsPath)
+    {
+        var settings = new AppSettings();
+        if (!string.IsNullOrWhiteSpace(baseSettingsPath) && File.Exists(baseSettingsPath))
+        {
             try
             {
-                var json = File.ReadAllText(path);
+                string json = File.ReadAllText(baseSettingsPath);
                 var loaded = JsonSerializer.Deserialize<AppSettings>(json, new JsonSerializerOptions
                 {
                     PropertyNameCaseInsensitive = true,
                     ReadCommentHandling = JsonCommentHandling.Skip,
                     AllowTrailingCommas = true
                 });
-
                 if (loaded is not null)
                 {
-                    if (string.IsNullOrWhiteSpace(loaded.Model))
-                    {
-                        loaded.Model = "claude-haiku-5-5";
-                    }
-
-                    if (string.IsNullOrWhiteSpace(loaded.WatcherVerifyModel))
-                    {
-                        loaded.WatcherVerifyModel = "claude-haiku-5-5";
-                    }
-
-                    if (string.IsNullOrWhiteSpace(loaded.EscalationModel))
-                    {
-                        loaded.EscalationModel = "claude-sonnet-4-6";
-                    }
-
-                    loaded.EscalationFailureThreshold = Math.Clamp(
-                        loaded.EscalationFailureThreshold <= 0 ? 3 : loaded.EscalationFailureThreshold,
-                        2,
-                        10);
-
-                    if (loaded.MaxTurns <= 0)
-                    {
-                        loaded.MaxTurns = 35;
-                    }
-
-                    if (loaded.MaxCostUsd <= 0)
-                    {
-                        loaded.MaxCostUsd = 1.00;
-                    }
-
-                    loaded.MaxSettleWaitMs = loaded.MaxSettleWaitMs <= 0
-                        ? 2400
-                        : Math.Clamp(loaded.MaxSettleWaitMs, 400, 10000);
-                    loaded.JpegQuality = Math.Clamp(loaded.JpegQuality, 30, 95);
-                    loaded.CaptureMaxLongEdge = Math.Clamp(loaded.CaptureMaxLongEdge, 960, 1568);
-                    loaded.SkipScreenshotDiffThreshold = Math.Clamp(loaded.SkipScreenshotDiffThreshold, 0.0, 0.05);
-                    loaded.PowerShellMaxOutputChars = Math.Clamp(loaded.PowerShellMaxOutputChars, 2000, 24000);
-                    loaded.ApprovalTimeoutSeconds = loaded.ApprovalTimeoutSeconds <= 0
-                        ? 0
-                        : Math.Clamp(loaded.ApprovalTimeoutSeconds, 10, 600);
-                    loaded.SendGuardTimeoutSeconds = loaded.SendGuardTimeoutSeconds <= 0
-                        ? 0
-                        : Math.Clamp(loaded.SendGuardTimeoutSeconds, 10, 600);
-                    loaded.CursorGlideMs = Math.Clamp(loaded.CursorGlideMs, 40, 300);
-                    loaded.ThreadIdleResetMinutes = Math.Clamp(loaded.ThreadIdleResetMinutes <= 0 ? 15 : loaded.ThreadIdleResetMinutes, 1, 120);
-                    loaded.StreamIdleTimeoutSeconds = Math.Clamp(loaded.StreamIdleTimeoutSeconds <= 0 ? 90 : loaded.StreamIdleTimeoutSeconds, 15, 300);
-                    loaded.InputCostPerMillionTokens = SanitizeRateOverride(loaded.InputCostPerMillionTokens);
-                    loaded.OutputCostPerMillionTokens = SanitizeRateOverride(loaded.OutputCostPerMillionTokens);
-                    loaded.CacheWriteCostPerMillionTokens = SanitizeRateOverride(loaded.CacheWriteCostPerMillionTokens);
-                    loaded.CacheReadCostPerMillionTokens = SanitizeRateOverride(loaded.CacheReadCostPerMillionTokens);
-                    loaded.Effort = NormalizeEffort(loaded.Effort);
-                    if (string.IsNullOrWhiteSpace(loaded.PushToTalkHotkey))
-                    {
-                        loaded.PushToTalkHotkey = "RightAlt";
-                    }
-
-                    if (string.IsNullOrWhiteSpace(loaded.ToggleWindowHotkey))
-                    {
-                        loaded.ToggleWindowHotkey = "Ctrl+Alt+Space";
-                    }
-
-                    if (string.IsNullOrWhiteSpace(loaded.RegionSelectHotkey))
-                    {
-                        loaded.RegionSelectHotkey = "Ctrl+Alt+S";
-                    }
-
-                    if (string.IsNullOrWhiteSpace(loaded.ClearAnnotationsHotkey))
-                    {
-                        loaded.ClearAnnotationsHotkey = "Ctrl+Shift+C";
-                    }
-
-                    if (string.IsNullOrWhiteSpace(loaded.WhisperModel))
-                    {
-                        loaded.WhisperModel = "auto";
-                    }
-
-                    return loaded;
+                    settings = loaded;
                 }
             }
             catch
@@ -157,8 +88,114 @@ public sealed class AppSettings
             }
         }
 
-        return new AppSettings();
+        settings.SanitizeInPlace();
+        return settings;
     }
+
+    public void SanitizeInPlace()
+    {
+        if (string.IsNullOrWhiteSpace(Model))
+        {
+            Model = "claude-haiku-5-5";
+        }
+        else
+        {
+            Model = Model.Trim();
+        }
+
+        if (string.IsNullOrWhiteSpace(WatcherVerifyModel))
+        {
+            WatcherVerifyModel = "claude-haiku-5-5";
+        }
+        else
+        {
+            WatcherVerifyModel = WatcherVerifyModel.Trim();
+        }
+
+        if (string.IsNullOrWhiteSpace(EscalationModel))
+        {
+            EscalationModel = "claude-sonnet-4-6";
+        }
+        else
+        {
+            EscalationModel = EscalationModel.Trim();
+        }
+
+        EscalationFailureThreshold = Math.Clamp(
+            EscalationFailureThreshold <= 0 ? 3 : EscalationFailureThreshold,
+            2,
+            10);
+
+        MaxTurns = MaxTurns <= 0 ? 35 : Math.Clamp(MaxTurns, 1, 200);
+        MaxCostUsd = !double.IsFinite(MaxCostUsd) || MaxCostUsd <= 0
+            ? 1.00
+            : Math.Clamp(MaxCostUsd, 0.01, 50.00);
+        MaxSessionCostUsd = !double.IsFinite(MaxSessionCostUsd) || MaxSessionCostUsd <= 0
+            ? 3.00
+            : Math.Clamp(MaxSessionCostUsd, 0.01, 100.00);
+        MaxDailyCostUsd = !double.IsFinite(MaxDailyCostUsd) || MaxDailyCostUsd <= 0
+            ? 5.00
+            : Math.Clamp(MaxDailyCostUsd, 0.01, 250.00);
+
+        OverlayPreviewDelayMs = OverlayPreviewDelayMs <= 0
+            ? 300
+            : Math.Clamp(OverlayPreviewDelayMs, 50, 2000);
+        SettleDelayMs = SettleDelayMs <= 0
+            ? 350
+            : Math.Clamp(SettleDelayMs, 50, 3000);
+        MaxSettleWaitMs = MaxSettleWaitMs <= 0
+            ? 2400
+            : Math.Clamp(MaxSettleWaitMs, 400, 10000);
+        MaxUiElements = MaxUiElements <= 0
+            ? 75
+            : Math.Clamp(MaxUiElements, 15, 200);
+        JpegQuality = Math.Clamp(JpegQuality, 30, 95);
+        CaptureMaxLongEdge = Math.Clamp(CaptureMaxLongEdge, 960, 1568);
+        SkipScreenshotDiffThreshold = !double.IsFinite(SkipScreenshotDiffThreshold)
+            ? 0.0015
+            : Math.Clamp(SkipScreenshotDiffThreshold, 0.0, 0.05);
+        PowerShellMaxOutputChars = Math.Clamp(PowerShellMaxOutputChars, 2000, 24000);
+        ApprovalTimeoutSeconds = ApprovalTimeoutSeconds <= 0
+            ? 0
+            : Math.Clamp(ApprovalTimeoutSeconds, 10, 600);
+        SendGuardTimeoutSeconds = SendGuardTimeoutSeconds <= 0
+            ? 0
+            : Math.Clamp(SendGuardTimeoutSeconds, 10, 600);
+        CursorGlideMs = Math.Clamp(CursorGlideMs, 40, 300);
+        ThreadIdleResetMinutes = Math.Clamp(ThreadIdleResetMinutes <= 0 ? 15 : ThreadIdleResetMinutes, 1, 120);
+        StreamIdleTimeoutSeconds = Math.Clamp(StreamIdleTimeoutSeconds <= 0 ? 90 : StreamIdleTimeoutSeconds, 15, 300);
+        InputCostPerMillionTokens = SanitizeRateOverride(InputCostPerMillionTokens);
+        OutputCostPerMillionTokens = SanitizeRateOverride(OutputCostPerMillionTokens);
+        CacheWriteCostPerMillionTokens = SanitizeRateOverride(CacheWriteCostPerMillionTokens);
+        CacheReadCostPerMillionTokens = SanitizeRateOverride(CacheReadCostPerMillionTokens);
+        Effort = NormalizeEffort(Effort);
+        if (string.IsNullOrWhiteSpace(PushToTalkHotkey))
+        {
+            PushToTalkHotkey = "RightAlt";
+        }
+
+        if (string.IsNullOrWhiteSpace(ToggleWindowHotkey))
+        {
+            ToggleWindowHotkey = "Ctrl+Alt+Space";
+        }
+
+        if (string.IsNullOrWhiteSpace(RegionSelectHotkey))
+        {
+            RegionSelectHotkey = "Ctrl+Alt+S";
+        }
+
+        if (string.IsNullOrWhiteSpace(ClearAnnotationsHotkey))
+        {
+            ClearAnnotationsHotkey = "Ctrl+Shift+C";
+        }
+
+        if (string.IsNullOrWhiteSpace(WhisperModel))
+        {
+            WhisperModel = "auto";
+        }
+    }
+
+    public AppSettings Clone() => (AppSettings)MemberwiseClone();
 
     public static string? ResolveAnthropicApiKey()
     {

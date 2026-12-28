@@ -41,7 +41,9 @@ public sealed class AgentController : IAgentController
         IntPtr FocusedWindowHandle = default,
         UserActionHandoff? UserActionHandoff = null);
 
-    private readonly AppSettings _settings;
+    private AppSettings _settings;
+    private readonly UserSettingsStore? _settingsStore;
+    private readonly SpendLimitTracker _spendTracker;
     private readonly IScreenCaptureService _screenCapture;
     private readonly IUiAutomationService _uiAutomation;
     private readonly InputService _inputService;
@@ -117,9 +119,13 @@ public sealed class AgentController : IAgentController
         IRoutineService? routineService = null,
         Func<RoutineDraft, CancellationToken, Task<RoutineDraft?>>? confirmRoutineSaveAsync = null,
         IWindowProbe? windowProbe = null,
-        IUsageLedger? usageLedger = null)
+        IUsageLedger? usageLedger = null,
+        UserSettingsStore? settingsStore = null,
+        SpendLimitTracker? spendTracker = null)
     {
-        _settings = settings;
+        _settingsStore = settingsStore;
+        _settings = settingsStore?.Current ?? settings;
+        _spendTracker = spendTracker ?? new SpendLimitTracker(usageLedger);
         _windowProbe = windowProbe ?? new Win32WindowProbe();
         _usageLedger = usageLedger;
         _screenCapture = screenCapture;
@@ -168,8 +174,14 @@ public sealed class AgentController : IAgentController
         long cacheWriteTokens = 0,
         long cacheReadTokens = 0,
         bool isPriceKnown = true,
-        double? knownCostUsd = null)
+        double? knownCostUsd = null,
+        bool recordInSpendTracker = true)
     {
+        if (recordInSpendTracker)
+        {
+            _spendTracker.RecordSpend(costUsd);
+        }
+
         TokenUsageSnapshot updated;
         lock (_usageLock)
         {
@@ -230,6 +242,12 @@ public sealed class AgentController : IAgentController
     {
         _activeZoom = null;
         _motionAbortTracker = default;
+
+        // Refresh the per-request settings snapshot when idle (re-reading hand edits from disk, never while running).
+        if (_settingsStore is not null && Volatile.Read(ref _runningFlag) == 0)
+        {
+            _settings = _settingsStore.ReloadFromDisk();
+        }
 
         string targetProc = ResolveTargetProcessName(preferredTargetWindow, selectedRegion, cursorContext);
         bool shouldReset = ShouldAutoResetThread(startNewThread, dryRun, targetProc);
@@ -428,6 +446,18 @@ public sealed class AgentController : IAgentController
             throw new InvalidOperationException("An agent run is already in progress.");
         }
 
+        // Snapshot live settings once for this entire request (re-reading hand edits while idle BEFORE locking)
+        // so mid-run saves apply on the next request only.
+        if (_settingsStore is not null)
+        {
+            _settings = _settingsStore.ReloadFromDisk();
+        }
+
+        // Hold OS write-deny locks (FileShare.Read) on user-settings.json and usage-ledger.jsonl while running
+        // so no external editor or process can modify limits or erase spend history during an active run.
+        using var settingsWriteLock = _settingsStore?.AcquireRunWriteLock();
+        using var ledgerWriteLock = _usageLedger?.AcquireRunWriteLock();
+
         try
         {
             // Tier-0 local exact-match fast-path (0 tokens, <50ms) when no region is selected
@@ -514,11 +544,14 @@ public sealed class AgentController : IAgentController
                 cancellationToken.ThrowIfCancellationRequested();
 
                 double runCostSoFar = _sessionUsage.EstimatedCostUsd - runStartCost;
-                if (runCostSoFar >= _settings.MaxCostUsd)
+                SpendLimitCheckResult limitCheck = _spendTracker.CheckAgentLimits(runCostSoFar, _settings);
+                if (limitCheck.IsExceeded)
                 {
-                    Log($"Stopped: session run cost (${runCostSoFar:F4}) reached MaxCostUsd (${_settings.MaxCostUsd:F2}).");
-                    EmitActivity("Paused — reached safety budget for this request.");
-                    SaveThreadState(history, pendingToolResults, instruction, dryRun, activeTargetWindow, activeScaleMap, lastImageTurn, lastCompletedTurn, pausedAtTurnLimit: false, _threadAnchorProcessName);
+                    Log(limitCheck.LogMessage);
+                    EmitActivity(limitCheck.UserMessage);
+                    _overlay.HideActionHud();
+                    _overlay.ShowToast("Spend limit reached", limitCheck.UserMessage, OverlayAccent.DryRun, durationMs: 6000);
+                    SaveThreadState(history, pendingToolResults, instruction, dryRun, activeTargetWindow, activeScaleMap, lastImageTurn, lastCompletedTurn, pausedAtTurnLimit: false, _threadAnchorProcessName, activeModel);
                     EmitState(AgentRunState.Stopped, dryRun);
                     return;
                 }
@@ -812,6 +845,8 @@ public sealed class AgentController : IAgentController
                     response.CacheCreationInputTokens,
                     response.CacheReadInputTokens,
                     responseModelId: response.ResponseModel);
+
+                _spendTracker.RecordSpend(turnEstimate.EffectiveCostUsd);
 
                 lock (_usageLock)
                 {
@@ -2084,7 +2119,7 @@ public sealed class AgentController : IAgentController
 
                     // The focused field is read once, for any key that is more than navigation. It decides two things:
                     // whether this is a password or card field, and whether it is a terminal inside another app.
-                    FocusedUiSummary? focusNow = CommandSurfacePolicy.KeyNeedsApproval(key)
+                    FocusedUiSummary? focusNow = CommandSurfacePolicy.KeyNeedsApproval(key) || ProtectedFilePolicy.KeyCanModifyFile(key)
                         ? await _uiAutomation.QueryLiveFocusSummaryAsync(ct)
                         : null;
 
@@ -2096,6 +2131,19 @@ public sealed class AgentController : IAgentController
                         {
                             NoteSensitiveFieldSkipped(sensitiveFocus, "press_key", turn);
                             return TextOutcome(SensitiveFieldPolicy.RefusalMessage(sensitiveFocus), isError: true, isDone: false, mutated: false);
+                        }
+                    }
+
+                    // Keys outside CommandSurfacePolicy's approval list (e.g. Backspace/Delete) still need a protected-file check.
+                    if (ProtectedFilePolicy.KeyCanModifyFile(key) && !CommandSurfacePolicy.KeyNeedsApproval(key))
+                    {
+                        var protectedKeyTarget = ProtectedFilePolicy.ClassifyWindowOrElement(
+                            _windowProbe.GetForeground().Title,
+                            focusNow?.Name);
+                        if (protectedKeyTarget != ProtectedFileKind.None)
+                        {
+                            NoteProtectedFileRefused(protectedKeyTarget, $"press_key ({key})");
+                            return TextOutcome(ProtectedFilePolicy.RefusalMessage(protectedKeyTarget), isError: true, isDone: false, mutated: false);
                         }
                     }
 
@@ -2874,6 +2922,25 @@ public sealed class AgentController : IAgentController
                         return TextOutcome("PowerShell command was empty.", isError: true, isDone: false, mutated: false);
                     }
 
+                    ProtectedFileKind protectedPs = ProtectedFilePolicy.ClassifyText(command);
+                    if (protectedPs == ProtectedFileKind.None)
+                    {
+                        foreach (string tp in targetPaths)
+                        {
+                            protectedPs = ProtectedFilePolicy.ClassifyText(tp);
+                            if (protectedPs != ProtectedFileKind.None)
+                            {
+                                break;
+                            }
+                        }
+                    }
+
+                    if (protectedPs != ProtectedFileKind.None)
+                    {
+                        NoteProtectedFileRefused(protectedPs, "run_powershell_mutate");
+                        return TextOutcome(ProtectedFilePolicy.RefusalMessage(protectedPs), isError: true, isDone: false, mutated: false);
+                    }
+
                     EmitState(AgentRunState.RunningCommand, dryRun);
                     _overlay.ShowActionHud(dryRun ? $"Preview: {Truncate(reason, 40)}" : "Waiting for your OK", OverlayAccent.DryRun);
 
@@ -3301,6 +3368,16 @@ public sealed class AgentController : IAgentController
             focusedName = (await _uiAutomation.QueryLiveFocusSummaryAsync(ct))?.Name;
         }
 
+        if (ProtectedFilePolicy.KeyCanModifyFile(key))
+        {
+            ProtectedFileKind protectedKey = ProtectedFilePolicy.ClassifyWindowOrElement(foreground.Title, focusedName);
+            if (protectedKey != ProtectedFileKind.None)
+            {
+                NoteProtectedFileRefused(protectedKey, $"press_key ({key})");
+                return CommandSurfaceDecision.Refused(ProtectedFilePolicy.RefusalMessage(protectedKey));
+            }
+        }
+
         string keyName = UserFacingFormatter.FormatKeyForDisplay(key);
         return await CheckCommandSurfaceGuardAsync(
             _windowProbe.GetForeground,
@@ -3435,7 +3512,27 @@ public sealed class AgentController : IAgentController
         bool skipEgressCard,
         CancellationToken ct)
     {
-        var surfaceDecision = await CheckTypingCommandSurfaceGuardAsync(probe, focusedElementName, text, commit, ct);
+        WindowProbeInfo initialWindow = probe();
+        ProtectedFileKind protectedTarget = ClassifyProtectedFileInput(initialWindow, focusedElementName, text);
+        if (protectedTarget != ProtectedFileKind.None)
+        {
+            NoteProtectedFileRefused(protectedTarget, "typing");
+            return CommandSurfaceDecision.Refused(ProtectedFilePolicy.RefusalMessage(protectedTarget));
+        }
+
+        bool usedInitial = false;
+        Func<WindowProbeInfo> cachedProbe = () =>
+        {
+            if (!usedInitial)
+            {
+                usedInitial = true;
+                return initialWindow;
+            }
+
+            return probe();
+        };
+
+        var surfaceDecision = await CheckTypingCommandSurfaceGuardAsync(cachedProbe, focusedElementName, text, commit, ct);
         if (!surfaceDecision.Allowed || surfaceDecision.WasApproved || skipEgressCard || !_threadReadLocalData)
         {
             return surfaceDecision;
@@ -3559,6 +3656,19 @@ public sealed class AgentController : IAgentController
                 TargetName: app,
                 TimeoutSeconds: _settings.SendGuardTimeoutSeconds),
             ct);
+    }
+
+    private static ProtectedFileKind ClassifyProtectedFileInput(
+        WindowProbeInfo window,
+        string? elementName,
+        string? typedText) =>
+        ProtectedFilePolicy.ClassifyInput(window.WindowClass, window.Title, elementName, typedText);
+
+    private void NoteProtectedFileRefused(ProtectedFileKind kind, string where)
+    {
+        Log($"{where} refused: protected Navigator {kind} file.");
+        EmitActivity(ProtectedFilePolicy.UserNote(kind));
+        _overlay.HideActionHud();
     }
 
     /// <summary>Tells the user that a field was skipped and that it is theirs to fill in.</summary>

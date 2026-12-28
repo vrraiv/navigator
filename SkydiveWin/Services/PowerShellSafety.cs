@@ -140,7 +140,9 @@ public static class PowerShellSafety
         "ntds.dit",
         "token.json",
         "secrets.json",
-        "consolehost_history.txt"
+        "consolehost_history.txt",
+        "user-settings.json",
+        "usage-ledger.jsonl"
     ];
 
     public static readonly string[] BlockedSensitiveExtensions =
@@ -162,7 +164,9 @@ public static class PowerShellSafety
         @"\microsoft\vault",
         @"/microsoft/vault",
         @"\system32\config\sam",
-        @"/system32/config/sam"
+        @"/system32/config/sam",
+        @"\appdata\local\navigator",
+        @"/appdata/local/navigator"
     ];
 
     public static bool ContainsBlockedSensitivePath(string text)

@@ -69,6 +69,14 @@ public interface IUsageLedger
 {
     string FilePath { get; }
     void Append(UsageLedgerEntry entry);
+    double SumLimitCostForUtcDate(DateOnly utcDate) => 0.0;
+    IDisposable AcquireRunWriteLock() => NoOpDisposable.Instance;
+}
+
+internal sealed class NoOpDisposable : IDisposable
+{
+    public static readonly NoOpDisposable Instance = new();
+    public void Dispose() { }
 }
 
 /// <summary>
@@ -95,6 +103,8 @@ public sealed class UsageLedger : IUsageLedger
     private readonly int _maxPendingLines;
     private bool _retryLoopActive;
     private bool _retryAgain;
+    private FileStream? _runLockStream;
+    private int _runLockRefCount;
 
     public string FilePath { get; }
 
@@ -263,6 +273,196 @@ public sealed class UsageLedger : IUsageLedger
         }
     }
 
+    /// <summary>
+    /// Holds a FileAccess.ReadWrite, FileShare.Read handle on the ledger file for the duration of an active
+    /// agent run so external processes (Notepad, VS Code, scripts) cannot edit, truncate, or delete the ledger
+    /// while the agent is acting, while readers and this UsageLedger instance continue working seamlessly.
+    /// </summary>
+    public IDisposable AcquireRunWriteLock()
+    {
+        string? warn = null;
+        bool acquired = false;
+        lock (_sync)
+        {
+            if (_runLockStream is not null)
+            {
+                _runLockRefCount++;
+                acquired = true;
+            }
+            else
+            {
+                try
+                {
+                    string? dir = Path.GetDirectoryName(FilePath);
+                    if (!string.IsNullOrWhiteSpace(dir))
+                    {
+                        Directory.CreateDirectory(dir);
+                    }
+
+                    _runLockStream = new FileStream(
+                        FilePath,
+                        FileMode.OpenOrCreate,
+                        FileAccess.ReadWrite,
+                        FileShare.Read);
+                    _runLockStream.Seek(0, SeekOrigin.End);
+                    _runLockRefCount = 1;
+                    acquired = true;
+                }
+                catch (Exception ex)
+                {
+                    warn = $"Could not acquire run write-lock on usage ledger '{FilePath}': {ex.Message}";
+                }
+            }
+        }
+
+        if (warn is not null)
+        {
+            NotifyError(warn);
+        }
+
+        return acquired ? new RunLockRelease(this) : NoOpDisposable.Instance;
+    }
+
+    private void ReleaseRunWriteLock()
+    {
+        lock (_sync)
+        {
+            if (_runLockRefCount <= 0)
+            {
+                return;
+            }
+
+            _runLockRefCount--;
+            if (_runLockRefCount == 0 && _runLockStream is not null)
+            {
+                try
+                {
+                    _runLockStream.Flush();
+                    _runLockStream.Dispose();
+                }
+                catch
+                {
+                    // Ignore close error on release.
+                }
+                finally
+                {
+                    _runLockStream = null;
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Sums limitCostUsd (falling back to costUsd if absent) across all valid ledger lines whose UTC date
+    /// matches <paramref name="utcDate"/>, plus any buffered in-memory lines awaiting flush.
+    /// Malformed or blank lines are skipped safely.
+    /// </summary>
+    public double SumLimitCostForUtcDate(DateOnly utcDate)
+    {
+        List<string> pendingSnapshot;
+        lock (_sync)
+        {
+            pendingSnapshot = _pendingLines.ToList();
+        }
+
+        double total = SumLimitCostForUtcDateFromFile(FilePath, utcDate);
+        foreach (string pendingLine in pendingSnapshot)
+        {
+            if (TryParseLineLimitCostForDate(pendingLine, utcDate, out double cost))
+            {
+                total += cost;
+            }
+        }
+
+        return total;
+    }
+
+    public static double SumLimitCostForUtcDateFromFile(string filePath, DateOnly utcDate)
+    {
+        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+        {
+            return 0.0;
+        }
+
+        double total = 0.0;
+        try
+        {
+            using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new StreamReader(fs, Encoding.UTF8);
+            string? line;
+            while ((line = reader.ReadLine()) is not null)
+            {
+                if (TryParseLineLimitCostForDate(line, utcDate, out double cost))
+                {
+                    total += cost;
+                }
+            }
+        }
+        catch
+        {
+            // Return whatever was cleanly parsed; never crash spend-limit checks on a transient read error.
+        }
+
+        return total;
+    }
+
+    private static bool TryParseLineLimitCostForDate(string line, DateOnly targetUtcDate, out double cost)
+    {
+        cost = 0.0;
+        if (string.IsNullOrWhiteSpace(line))
+        {
+            return false;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(line);
+            JsonElement root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            if (!root.TryGetProperty("utc", out JsonElement utcProp)
+                || utcProp.ValueKind != JsonValueKind.String
+                || !DateTimeOffset.TryParse(utcProp.GetString(), out DateTimeOffset parsedUtc))
+            {
+                return false;
+            }
+
+            if (DateOnly.FromDateTime(parsedUtc.UtcDateTime) != targetUtcDate)
+            {
+                return false;
+            }
+
+            if (root.TryGetProperty("limitCostUsd", out JsonElement limitProp)
+                && limitProp.ValueKind == JsonValueKind.Number
+                && limitProp.TryGetDouble(out double limitVal)
+                && double.IsFinite(limitVal)
+                && limitVal >= 0.0)
+            {
+                cost = limitVal;
+                return true;
+            }
+
+            if (root.TryGetProperty("costUsd", out JsonElement costProp)
+                && costProp.ValueKind == JsonValueKind.Number
+                && costProp.TryGetDouble(out double costVal)
+                && double.IsFinite(costVal)
+                && costVal >= 0.0)
+            {
+                cost = costVal;
+                return true;
+            }
+        }
+        catch
+        {
+            // Skip malformed JSON line.
+        }
+
+        return false;
+    }
+
     private bool TryWriteOnceLocked(out bool retryableIoError, out string? errorMessage)
     {
         retryableIoError = false;
@@ -275,19 +475,28 @@ public sealed class UsageLedger : IUsageLedger
         byte[] payload = Utf8NoBom.GetBytes(string.Join("\n", _pendingLines) + "\n");
         try
         {
-            string? dir = Path.GetDirectoryName(FilePath);
-            if (!string.IsNullOrWhiteSpace(dir))
+            if (_runLockStream is not null)
             {
-                Directory.CreateDirectory(dir);
+                _runLockStream.Seek(0, SeekOrigin.End);
+                _runLockStream.Write(payload, 0, payload.Length);
+                _runLockStream.Flush();
             }
+            else
+            {
+                string? dir = Path.GetDirectoryName(FilePath);
+                if (!string.IsNullOrWhiteSpace(dir))
+                {
+                    Directory.CreateDirectory(dir);
+                }
 
-            using var fs = new FileStream(
-                FilePath,
-                FileMode.Append,
-                FileAccess.Write,
-                FileShare.ReadWrite | FileShare.Delete);
-            fs.Write(payload, 0, payload.Length);
-            fs.Flush();
+                using var fs = new FileStream(
+                    FilePath,
+                    FileMode.Append,
+                    FileAccess.Write,
+                    FileShare.ReadWrite | FileShare.Delete);
+                fs.Write(payload, 0, payload.Length);
+                fs.Flush();
+            }
 
             _pendingLines.Clear();
             return true;
@@ -302,6 +511,18 @@ public sealed class UsageLedger : IUsageLedger
         {
             errorMessage = $"Usage ledger write deferred ({_pendingLines.Count} pending) for '{FilePath}': {ex.Message}";
             return false;
+        }
+    }
+
+    private sealed class RunLockRelease(UsageLedger owner) : IDisposable
+    {
+        private int _disposed;
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                owner.ReleaseRunWriteLock();
+            }
         }
     }
 
