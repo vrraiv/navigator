@@ -206,6 +206,7 @@ public partial class OverlayWindow : Window, IOverlayPresenter
             AgentRunState.Waiting => "Waiting...",
             AgentRunState.Stopped => "Stopped",
             AgentRunState.NeedsApproval => "Needs your OK",
+            AgentRunState.NeedsUserAction => "Waiting for you",
             _ => "Ready"
         };
 
@@ -223,6 +224,7 @@ public partial class OverlayWindow : Window, IOverlayPresenter
             AgentRunState.RunningCommand => Color.FromRgb(0x81, 0x8C, 0xF8), // Indigo
             AgentRunState.Waiting => Color.FromRgb(0x94, 0xA3, 0xB8),        // Slate
             AgentRunState.NeedsApproval => Color.FromRgb(0xFA, 0xCC, 0x15),  // Yellow
+            AgentRunState.NeedsUserAction => Color.FromRgb(0xF5, 0x9E, 0x0B), // Amber
             AgentRunState.Stopped => Color.FromRgb(0xF8, 0x71, 0x71),        // Red
             _ => Color.FromRgb(0x64, 0x74, 0x8B)
         };
@@ -289,6 +291,38 @@ public partial class OverlayWindow : Window, IOverlayPresenter
 
         _pinnedItems.Clear();
         _anchorTracker.UntrackOwner(AnchorOwnerKey);
+        RebuildSpotlightDimLayer();
+        NotifyPinCountChanged();
+    }
+
+    public void RemovePersistentAnnotation(string id)
+    {
+        if (string.IsNullOrWhiteSpace(id))
+        {
+            return;
+        }
+
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.InvokeAsync(() => RemovePersistentAnnotation(id));
+            return;
+        }
+
+        int idx = _pinnedItems.FindIndex(item => item.Id.Equals(id, StringComparison.Ordinal));
+        if (idx < 0)
+        {
+            return;
+        }
+
+        PinnedAnnotationItem removed = _pinnedItems[idx];
+        PersistentAnnotationCanvas.Children.Remove(removed.Visual);
+        _pinnedItems.RemoveAt(idx);
+
+        if (_pinnedItems.Count == 0)
+        {
+            _anchorTracker.UntrackOwner(AnchorOwnerKey);
+        }
+
         RebuildSpotlightDimLayer();
         NotifyPinCountChanged();
     }

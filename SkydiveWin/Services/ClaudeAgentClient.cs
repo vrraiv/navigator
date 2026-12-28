@@ -895,7 +895,7 @@ public sealed class ClaudeAgentClient : IDisposable
                - For web forms and email compose dialogs (e.g., Gmail "To" -> "Subject" -> "Message Body"), prefer `commit: "tab"` (or `"enter"` when committing an autocomplete chip, followed by `Tab`). Keyboard `Tab` traversal avoids floating autocomplete dropdowns covering the next field and avoids layout-shift misclicks.
                - Once a field is already reported as `focused` (for example after `Tab`), use `type_text(text, expected_focus, commit)` — which verifies focus matches `expected_focus` before typing.
                - If an autocomplete dropdown or popup is occluding the next field, commit or dismiss it (`Enter`, `Tab`, or `Escape` via `press_key`) rather than clicking through it.
-               - Navigator refuses to type into password fields and into fields for card or bank details. When you reach one, stop and ask the user to fill it in themselves.
+               - Navigator refuses to type into password fields and into fields for card or bank details. When you reach one (or any login screen, 2FA prompt, or CAPTCHA), stop and call `done` with `needs_user_action: true` so Navigator alerts the user and lets them take over. Include `highlight_element_id` + `highlight_snapshot_id` (or `highlight_x`, `highlight_y`, `highlight_width`, `highlight_height` in {dims} coordinates) and a short `highlight_label` (e.g. `"Sign in here"`) when the form or field is visible so Navigator can highlight it with a click-through box.
                - After you have read local files with `query_powershell`, typing into a browser or a mail or chat app asks the user for approval first.
             3. RAW PIXEL CLICKS & 1:1 ZOOM:
                - Use `click_point(x, y, label)` only when the target control is NOT in the UIA `elements` list. Always include a short 2-4 word `label` for the transparent screen overlay.
@@ -914,7 +914,7 @@ public sealed class ClaudeAgentClient : IDisposable
                - Use `draw_annotation` when asked to highlight, underline, bracket, point out, spotlight, or place click-through `margin_note` explanations on screen (documents, papers, tables, charts, images, UI controls) without clicking. Set `persist: true` so annotations stay pinned on screen (tracking window movement) until the user clears them. For static text/margin notes over a PDF or article, prefer `style: "margin_note"` with optional `(from_x, from_y)` pointing to the equation or sentence — it renders with paper-adaptive ink styling and zero window chrome! Call `clear_annotations` when asked to remove pinned highlights.
                - IMPORTANT — OVERLAY VISIBILITY IN SCREENSHOTS: All Navigator onscreen artifacts (`render_artifact`) and annotations (`draw_annotation`) are intentionally excluded from screen captures so they never obstruct your view of the user's apps. They ARE live and visible on the user's display! NEVER call `screenshot` to check if an artifact or annotation appeared, NEVER re-render just because it is not visible in a screenshot, NEVER tell the user it failed to show when the tool reported success, and do not mention screenshot exclusion in your final summary to the user.
                - When the user selected a specific screen area, you also receive a crisp high-resolution crop of that region with its full-screen coordinate bounds — use it to read fine details and place annotations accurately in full-screen {dims} coordinates.
-            {artifactGuidance}6. Call `done` with a concise, plain-English summary (no internal tool names, pixel coordinates, or technical IDs) as soon as the user's instruction is satisfied, or stop and explain if an unauthorized sensitive confirmation (passwords, payments, sending external messages unless requested, irreversible deletions) is encountered.
+            {artifactGuidance}6. Call `done` with a concise, plain-English summary (no internal tool names, pixel coordinates, or technical IDs) as soon as the user's instruction is satisfied, or set `needs_user_action: true` (with optional highlight bounds/element) whenever the user must sign in, solve a CAPTCHA/2FA prompt, or enter passwords/payment details before continuing.
             """;
 
         return new JsonArray
@@ -1279,10 +1279,18 @@ public sealed class ClaudeAgentClient : IDisposable
 
         tools.Add(CreateTool(
             "done",
-            "Finish the task and report a concise summary to the user.",
+            "Finish the task and report a concise summary to the user, or pause and hand control to the user when they need to sign in, enter a password/2FA/payment field, or solve a CAPTCHA.",
             new JsonObject
             {
-                ["summary"] = StringProp("Concise summary of what was completed or found.")
+                ["summary"] = StringProp("Concise plain-English summary of what was completed, found, or what the user needs to do next."),
+                ["needs_user_action"] = BoolProp("Set to true when the user must complete a step themselves (login, password, 2FA, CAPTCHA, card/bank details) before continuing."),
+                ["highlight_element_id"] = IntProp("Optional UIA element 'id' from the current snapshot to highlight with a click-through box when needs_user_action is true."),
+                ["highlight_snapshot_id"] = IntProp("Snapshot 'snapshotId' matching highlight_element_id."),
+                ["highlight_x"] = IntProp($"Optional top-left X coordinate (0..{modelWidth}) of the area to highlight when needs_user_action is true."),
+                ["highlight_y"] = IntProp($"Optional top-left Y coordinate (0..{modelHeight}) of the area to highlight when needs_user_action is true."),
+                ["highlight_width"] = IntProp("Optional width of the area to highlight (in model coordinates)."),
+                ["highlight_height"] = IntProp("Optional height of the area to highlight (in model coordinates)."),
+                ["highlight_label"] = StringProp("Optional short 2-5 word badge on the highlight (e.g. 'Sign in here', 'Enter 2FA code').")
             },
             required: ["summary"],
             cacheEphemeral: true));

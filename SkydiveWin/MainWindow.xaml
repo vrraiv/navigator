@@ -313,6 +313,21 @@
                                 </StackPanel>
                             </Border>
 
+                            <!-- Quick Clear Prompt Button -->
+                            <Button x:Name="ClearPromptButton"
+                                    DockPanel.Dock="Right"
+                                    Content="✕"
+                                    Style="{StaticResource NavIconButton}"
+                                    Width="24"
+                                    Height="24"
+                                    Margin="0,0,6,0"
+                                    FontSize="10.5"
+                                    Foreground="#94A3B8"
+                                    Visibility="Collapsed"
+                                    VerticalAlignment="Center"
+                                    ToolTip="Clear prompt (Esc)"
+                                    Click="ClearPromptButton_Click" />
+
                             <Grid>
                                 <TextBox x:Name="InstructionTextBox"
                                          Background="Transparent"
@@ -321,7 +336,7 @@
                                          CaretBrush="#38BDF8"
                                          FontFamily="Segoe UI Variable Text, Segoe UI"
                                          FontSize="13.5"
-                                         Padding="11,8"
+                                         Padding="11,8,4,8"
                                          VerticalContentAlignment="Center"
                                          KeyDown="InstructionTextBox_KeyDown"
                                          TextChanged="InstructionTextBox_TextChanged" />
@@ -407,41 +422,96 @@
                             Click="StartStopButton_Click" />
                 </Grid>
 
-                <!-- Row 2: Voice-Matched Routine Confirmation Strip (prevents speech misfires) -->
-                <Border x:Name="RoutineConfirmBanner"
-                        Grid.Row="2"
-                        Visibility="Collapsed"
-                        CornerRadius="8"
-                        Background="#D80C4A6E"
-                        BorderBrush="#38BDF8"
-                        BorderThickness="1"
-                        Padding="10,6"
-                        Margin="0,0,0,8">
-                    <DockPanel LastChildFill="True">
-                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-                            <Button x:Name="ConfirmRunRoutineButton"
-                                    Content="Run"
-                                    Style="{StaticResource NavPrimaryButton}"
-                                    Padding="12,3"
-                                    FontSize="11.5"
-                                    Margin="8,0,6,0"
-                                    Click="ConfirmRunRoutineButton_Click" />
-                            <Button x:Name="CancelRunRoutineButton"
-                                    Content="Cancel"
-                                    Style="{StaticResource NavSecondaryButton}"
-                                    Padding="10,3"
-                                    FontSize="11.5"
-                                    Click="CancelRunRoutineButton_Click" />
-                        </StackPanel>
-                        <TextBlock x:Name="RoutineConfirmText"
-                                   Text="Run saved routine?"
-                                   Foreground="#E0F2FE"
-                                   FontFamily="Segoe UI Variable Text, Segoe UI"
-                                   FontSize="12"
-                                   VerticalAlignment="Center"
-                                   TextTrimming="CharacterEllipsis" />
-                    </DockPanel>
-                </Border>
+                <!-- Row 2: Contextual Action Banners (Voice Routine Confirm / Your Turn Handoff) -->
+                <StackPanel Grid.Row="2">
+                    <!-- Voice-Matched Routine Confirmation Strip (prevents speech misfires) -->
+                    <Border x:Name="RoutineConfirmBanner"
+                            Visibility="Collapsed"
+                            CornerRadius="8"
+                            Background="#D80C4A6E"
+                            BorderBrush="#38BDF8"
+                            BorderThickness="1"
+                            Padding="10,6"
+                            Margin="0,0,0,8">
+                        <DockPanel LastChildFill="True">
+                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                <Button x:Name="ConfirmRunRoutineButton"
+                                        Content="Run"
+                                        Style="{StaticResource NavPrimaryButton}"
+                                        Padding="12,3"
+                                        FontSize="11.5"
+                                        Margin="8,0,6,0"
+                                        Click="ConfirmRunRoutineButton_Click" />
+                                <Button x:Name="CancelRunRoutineButton"
+                                        Content="Cancel"
+                                        Style="{StaticResource NavSecondaryButton}"
+                                        Padding="10,3"
+                                        FontSize="11.5"
+                                        Click="CancelRunRoutineButton_Click" />
+                            </StackPanel>
+                            <TextBlock x:Name="RoutineConfirmText"
+                                       Text="Run saved routine?"
+                                       Foreground="#E0F2FE"
+                                       FontFamily="Segoe UI Variable Text, Segoe UI"
+                                       FontSize="12"
+                                       VerticalAlignment="Center"
+                                       TextTrimming="CharacterEllipsis" />
+                        </DockPanel>
+                    </Border>
+
+                    <!-- Non-Blocking "Your Turn" Handoff Banner (login, 2FA, CAPTCHA, password/card fields) -->
+                    <Border x:Name="UserActionBanner"
+                            Visibility="Collapsed"
+                            CornerRadius="8"
+                            Background="#E0451A03"
+                            BorderBrush="#F59E0B"
+                            BorderThickness="1.2"
+                            Padding="10,7"
+                            Margin="0,0,0,8">
+                        <DockPanel LastChildFill="True">
+                            <StackPanel DockPanel.Dock="Right"
+                                        Orientation="Horizontal"
+                                        VerticalAlignment="Center"
+                                        Margin="10,0,0,0">
+                                <Button x:Name="UserActionContinueButton"
+                                        Content="Done — Continue"
+                                        Style="{StaticResource NavPrimaryButton}"
+                                        Background="#D97706"
+                                        BorderBrush="#FBBF24"
+                                        Padding="11,4"
+                                        FontSize="11.5"
+                                        Margin="0,0,6,0"
+                                        ToolTip="Resume Navigator once you've finished"
+                                        Click="UserActionContinueButton_Click" />
+                                <Button x:Name="UserActionDismissButton"
+                                        Content="✕"
+                                        Style="{StaticResource NavIconButton}"
+                                        Width="24"
+                                        Height="24"
+                                        FontSize="10.5"
+                                        Foreground="#FDE68A"
+                                        ToolTip="Dismiss"
+                                        Click="UserActionDismissButton_Click" />
+                            </StackPanel>
+                            <StackPanel VerticalAlignment="Center">
+                                <TextBlock Text="YOUR TURN"
+                                           Foreground="#FBBF24"
+                                           FontFamily="Segoe UI Variable Text, Segoe UI"
+                                           FontSize="10"
+                                           FontWeight="Bold"
+                                           Margin="0,0,0,2" />
+                                <TextBlock x:Name="UserActionBannerText"
+                                           Text="Complete this step, then click Done — Continue."
+                                           Foreground="#FEF3C7"
+                                           FontFamily="Segoe UI Variable Text, Segoe UI"
+                                           FontSize="12"
+                                           TextWrapping="Wrap"
+                                           MaxHeight="56"
+                                           TextTrimming="CharacterEllipsis" />
+                            </StackPanel>
+                        </DockPanel>
+                    </Border>
+                </StackPanel>
 
                 <!-- Row 3: Quiet Options & Contextual Actions -->
                 <WrapPanel x:Name="OptionsPanel"

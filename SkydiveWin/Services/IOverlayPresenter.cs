@@ -14,6 +14,7 @@ public interface IOverlayPresenter
     void UpdateListeningLevel(double level);
     void ClearAnnotations();
     void ClearPersistentAnnotations();
+    void RemovePersistentAnnotation(string id) { }
 
     void ShowActionHud(string actionText, OverlayAccent accent = OverlayAccent.Annotation);
     void HideActionHud();

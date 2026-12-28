@@ -13,6 +13,7 @@ public interface IAgentController
     event Action<string>? ActivityMessage;
     event Action<AgentRunState, TokenUsageSnapshot, bool>? StateChanged;
     event Action<TokenUsageSnapshot>? UsageChanged;
+    event Action<UserActionHandoff>? UserActionNeeded;
 
     Task RunAsync(
         string instruction,

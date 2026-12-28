@@ -38,7 +38,8 @@ public sealed class AgentController : IAgentController
         bool IsDone,
         bool MutatedOrInvalidatedScreen,
         bool RequestFreshScreenshot = false,
-        IntPtr FocusedWindowHandle = default);
+        IntPtr FocusedWindowHandle = default,
+        UserActionHandoff? UserActionHandoff = null);
 
     private readonly AppSettings _settings;
     private readonly IScreenCaptureService _screenCapture;
@@ -88,6 +89,9 @@ public sealed class AgentController : IAgentController
     private string _threadAnchorProcessName = string.Empty;
     private string _threadActiveModel = string.Empty;
     private SelectedScreenRegion? _currentRunSelectedRegion;
+    private bool _sensitiveFieldEncounteredInRun;
+    private SensitiveFieldKind _lastSensitiveFieldKind = SensitiveFieldKind.None;
+    private System.Windows.Rect? _lastSensitiveFieldPhysicalRect;
 
     public AgentController(
         AppSettings settings,
@@ -148,6 +152,7 @@ public sealed class AgentController : IAgentController
     public event Action<string>? ActivityMessage;
     public event Action<AgentRunState, TokenUsageSnapshot, bool>? StateChanged;
     public event Action<TokenUsageSnapshot>? UsageChanged;
+    public event Action<UserActionHandoff>? UserActionNeeded;
 
     public void RecordExternalUsage(
         long inputTokens,
@@ -462,6 +467,9 @@ public sealed class AgentController : IAgentController
             bool forceNextScreenshot = isFollowUpPrompt;
             SelectedScreenRegion? pendingSelectedRegion = selectedRegion;
             _currentRunSelectedRegion = selectedRegion;
+            _sensitiveFieldEncounteredInRun = false;
+            _lastSensitiveFieldKind = SensitiveFieldKind.None;
+            _lastSensitiveFieldPhysicalRect = null;
             CursorPointContext? pendingCursorContext = cursorContext;
             IntPtr regionAnchorHwnd = selectedRegion?.AnchorWindowHandle ?? IntPtr.Zero;
             int lastCompletedTurn = startTurnOffset;
@@ -879,7 +887,24 @@ public sealed class AgentController : IAgentController
                         : "Done.";
                     Log("Completed (no further tool actions requested).");
                     EmitActivity(Truncate(finalNote, 240));
-                    SaveThreadState(history, pendingToolResults, instruction, dryRun, activeTargetWindow, activeScaleMap, lastImageTurn, lastCompletedTurn, pausedAtTurnLimit: false, currentAnchorProc);
+                    SaveThreadState(history, pendingToolResults, instruction, dryRun, activeTargetWindow, activeScaleMap, lastImageTurn, lastCompletedTurn, pausedAtTurnLimit: false, currentAnchorProc, activeModel);
+                    if (_sensitiveFieldEncounteredInRun)
+                    {
+                        string autoLabel = _lastSensitiveFieldKind == SensitiveFieldKind.Payment
+                            ? "Enter payment details"
+                            : "Your turn";
+                        string? highlightId = TryPinPhysicalRectHighlight(
+                            _lastSensitiveFieldPhysicalRect,
+                            frame,
+                            regionAnchorHwnd,
+                            decisionRootHwnd,
+                            autoLabel);
+                        _overlay.HideActionHud();
+                        _overlay.ShowToast("Your turn", finalNote, OverlayAccent.Annotation, durationMs: 9000);
+                        EmitState(AgentRunState.NeedsUserAction, dryRun);
+                        UserActionNeeded?.Invoke(new UserActionHandoff(finalNote, autoLabel, highlightId));
+                        return;
+                    }
                     EmitState(AgentRunState.Idle, dryRun);
                     return;
                 }
@@ -888,6 +913,7 @@ public sealed class AgentController : IAgentController
 
                 // 6. Execute tool call(s) — answering every tool_use_id even on mid-tool cancellation
                 bool taskDone = false;
+                UserActionHandoff? pendingUserActionHandoff = null;
                 bool skipRemainingInTurn = false;
                 bool turnHadToolError = false;
                 string? turnBlockerNote = null;
@@ -973,6 +999,7 @@ public sealed class AgentController : IAgentController
                     if (outcome.IsDone)
                     {
                         taskDone = true;
+                        pendingUserActionHandoff ??= outcome.UserActionHandoff;
                         skipRemainingInTurn = true;
                     }
                     else if (outcome.MutatedOrInvalidatedScreen || outcome.IsError)
@@ -987,7 +1014,15 @@ public sealed class AgentController : IAgentController
                     // Keep the completed thread + pending `done` tool_result so follow-up prompts attach their
                     // screenshot inside that tool_result and benefit from clear_tool_uses_20250919 automatically.
                     SaveThreadState(history, pendingToolResults, instruction, dryRun, activeTargetWindow, activeScaleMap, lastImageTurn, lastCompletedTurn, pausedAtTurnLimit: false, currentAnchorProc, activeModel);
-                    EmitState(AgentRunState.Idle, dryRun);
+                    if (pendingUserActionHandoff is not null)
+                    {
+                        EmitState(AgentRunState.NeedsUserAction, dryRun);
+                        UserActionNeeded?.Invoke(pendingUserActionHandoff);
+                    }
+                    else
+                    {
+                        EmitState(AgentRunState.Idle, dryRun);
+                    }
                     return;
                 }
 
@@ -1369,7 +1404,7 @@ public sealed class AgentController : IAgentController
                     var sensitiveTarget = SensitiveFieldPolicy.Classify(resolved.IsPassword, resolved.ElementLabel);
                     if (sensitiveTarget != SensitiveFieldKind.None)
                     {
-                        NoteSensitiveFieldSkipped(sensitiveTarget, $"type_into_element #{elementId}");
+                        NoteSensitiveFieldSkipped(sensitiveTarget, $"type_into_element #{elementId}", resolved.LivePhysicalBounds);
                         return TextOutcome(
                             $"{SensitiveFieldPolicy.RefusalMessage(sensitiveTarget)} Zero characters were typed.",
                             isError: true, isDone: false, mutated: false);
@@ -1485,7 +1520,7 @@ public sealed class AgentController : IAgentController
                     var sensitiveFocus = SensitiveFieldPolicy.Classify(focusCheck.ActualFocus?.IsPassword == true, focusCheck.ActualFocus?.Name);
                     if (sensitiveFocus != SensitiveFieldKind.None)
                     {
-                        NoteSensitiveFieldSkipped(sensitiveFocus, $"type_into_element #{elementId} (after focus)");
+                        NoteSensitiveFieldSkipped(sensitiveFocus, $"type_into_element #{elementId} (after focus)", resolved.LivePhysicalBounds);
                         return TextOutcome(
                             $"{SensitiveFieldPolicy.RefusalMessage(sensitiveFocus)} Zero characters were typed.",
                             isError: true, isDone: false, mutated: true, requestFreshScreenshot: true);
@@ -2881,9 +2916,42 @@ public sealed class AgentController : IAgentController
                 case "done":
                 {
                     string summary = GetOptionalString(input, "summary") ?? "Task complete.";
-                    Log($"Done: {summary}");
+                    bool needsUserAction = GetOptionalBool(input, "needs_user_action") == true
+                        || _sensitiveFieldEncounteredInRun;
+
+                    Log(needsUserAction ? $"Needs user action: {summary}" : $"Done: {summary}");
                     EmitActivity(summary);
                     _overlay.HideActionHud();
+
+                    if (needsUserAction)
+                    {
+                        string highlightLabel = Truncate(
+                            GetOptionalString(input, "highlight_label")
+                            ?? (_lastSensitiveFieldKind == SensitiveFieldKind.Payment
+                                ? "Enter payment details"
+                                : "Your turn"),
+                            44);
+                        string? highlightId = await TryPinUserActionHighlightAsync(
+                            input,
+                            decisionFrame,
+                            uiContext,
+                            regionAnchorHwnd,
+                            decisionRootHwnd,
+                            highlightLabel,
+                            ct);
+                        _overlay.ShowToast(
+                            "Your turn",
+                            summary,
+                            OverlayAccent.Annotation,
+                            durationMs: 9000);
+                        return new ToolExecutionOutcome(
+                            JsonValue.Create(summary)!,
+                            IsError: false,
+                            IsDone: true,
+                            MutatedOrInvalidatedScreen: false,
+                            UserActionHandoff: new UserActionHandoff(summary, highlightLabel, highlightId));
+                    }
+
                     _overlay.ShowToast(
                         dryRun ? "Preview Complete" : "Done",
                         summary,
@@ -3462,11 +3530,135 @@ public sealed class AgentController : IAgentController
     }
 
     /// <summary>Tells the user that a field was skipped and that it is theirs to fill in.</summary>
-    private void NoteSensitiveFieldSkipped(SensitiveFieldKind kind, string where)
+    private void NoteSensitiveFieldSkipped(SensitiveFieldKind kind, string where, System.Windows.Rect? physicalBounds = null)
     {
+        _sensitiveFieldEncounteredInRun = true;
+        _lastSensitiveFieldKind = kind;
+        if (physicalBounds is { IsEmpty: false, Width: > 4, Height: > 4 })
+        {
+            _lastSensitiveFieldPhysicalRect = physicalBounds;
+        }
         Log($"{where} refused: {kind} field.");
         EmitActivity(SensitiveFieldPolicy.UserNote(kind));
         _overlay.HideActionHud();
+    }
+
+    private async Task<string?> TryPinUserActionHighlightAsync(
+        JsonObject doneInput,
+        ScreenCaptureFrame frame,
+        ForegroundUiContext uiContext,
+        IntPtr regionAnchorHwnd,
+        IntPtr decisionRootHwnd,
+        string label,
+        CancellationToken ct)
+    {
+        System.Windows.Rect? physicalRect = null;
+        int? elementId = GetOptionalInt(doneInput, "highlight_element_id");
+        int snapshotId = GetOptionalInt(doneInput, "highlight_snapshot_id") ?? uiContext.SnapshotId;
+
+        if (elementId.HasValue)
+        {
+            try
+            {
+                var resolved = await _uiAutomation.ResolveLiveElementForActionAsync(
+                    snapshotId,
+                    elementId.Value,
+                    frame.ScaleMap,
+                    ct);
+                if (resolved.Success && !resolved.LivePhysicalBounds.IsEmpty
+                    && resolved.LivePhysicalBounds.Width >= 8
+                    && resolved.LivePhysicalBounds.Height >= 8)
+                {
+                    physicalRect = resolved.LivePhysicalBounds;
+                }
+            }
+            catch
+            {
+                // Fall back to snapshot element bounds below.
+            }
+
+            if (physicalRect is null)
+            {
+                var snapEl = uiContext.Elements.FirstOrDefault(e => e.Id == elementId.Value);
+                if (snapEl is not null && snapEl.Width >= 8 && snapEl.Height >= 8)
+                {
+                    var (px1, py1) = frame.ScaleMap.ModelToPhysical(snapEl.X, snapEl.Y);
+                    var (px2, py2) = frame.ScaleMap.ModelToPhysical(snapEl.X + snapEl.Width, snapEl.Y + snapEl.Height);
+                    physicalRect = new System.Windows.Rect(px1, py1, Math.Max(8, px2 - px1), Math.Max(8, py2 - py1));
+                }
+            }
+        }
+
+        if (physicalRect is null)
+        {
+            int? mx = GetOptionalInt(doneInput, "highlight_x");
+            int? my = GetOptionalInt(doneInput, "highlight_y");
+            int? mw = GetOptionalInt(doneInput, "highlight_width");
+            int? mh = GetOptionalInt(doneInput, "highlight_height");
+            if (mx.HasValue && my.HasValue && mw is >= 8 && mh is >= 8)
+            {
+                var (px1, py1) = frame.ScaleMap.ModelToPhysical(mx.Value, my.Value);
+                var (px2, py2) = frame.ScaleMap.ModelToPhysical(mx.Value + mw.Value, my.Value + mh.Value);
+                physicalRect = new System.Windows.Rect(px1, py1, Math.Max(8, px2 - px1), Math.Max(8, py2 - py1));
+            }
+        }
+
+        physicalRect ??= _lastSensitiveFieldPhysicalRect;
+        return TryPinPhysicalRectHighlight(physicalRect, frame, regionAnchorHwnd, decisionRootHwnd, label);
+    }
+
+    private string? TryPinPhysicalRectHighlight(
+        System.Windows.Rect? physicalRect,
+        ScreenCaptureFrame frame,
+        IntPtr regionAnchorHwnd,
+        IntPtr decisionRootHwnd,
+        string label)
+    {
+        if (physicalRect is not { IsEmpty: false, Width: >= 8, Height: >= 8 } r)
+        {
+            return null;
+        }
+
+        int px = (int)Math.Round(r.Left);
+        int py = (int)Math.Round(r.Top);
+        int pw = Math.Max(16, (int)Math.Round(r.Width));
+        int ph = Math.Max(16, (int)Math.Round(r.Height));
+
+        IntPtr anchorHwnd = ResolveAnnotationAnchorWindow(
+            px + pw / 2,
+            py + ph / 2,
+            regionAnchorHwnd,
+            decisionRootHwnd);
+
+        int localSampleX = px - frame.ScaleMap.OriginX;
+        int localSampleY = py - frame.ScaleMap.OriginY;
+        var bgSample = ScreenCaptureService.SampleRegionBackground(
+            frame.NativeBgraPixels,
+            frame.ScaleMap.PhysicalWidth,
+            frame.ScaleMap.PhysicalHeight,
+            localSampleX,
+            localSampleY,
+            Math.Max(140, pw),
+            Math.Max(70, ph));
+
+        string annotationId = "handoff-" + Guid.NewGuid().ToString("N")[..8];
+        _overlay.ShowAnnotation(new AnnotationSpec(
+            Id: annotationId,
+            Style: AnnotationStyle.Box,
+            PhysicalX: px,
+            PhysicalY: py,
+            PhysicalWidth: pw,
+            PhysicalHeight: ph,
+            FromPhysicalX: null,
+            FromPhysicalY: null,
+            Label: label,
+            Body: null,
+            Accent: OverlayAccent.Annotation,
+            Persist: true,
+            DurationMs: 0,
+            AnchorWindowHandle: anchorHwnd,
+            IsLightBackground: bgSample.IsLight));
+        return annotationId;
     }
 
     private async Task<IAsyncDisposable?> EvadeNavigatorWindowsAsync(int physicalX, int physicalY)
