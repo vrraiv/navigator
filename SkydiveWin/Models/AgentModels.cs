@@ -15,8 +15,16 @@ public enum AgentRunState
     Stopped,
 
     /// <summary>An approval card is on screen and nothing happens until the user answers it.</summary>
-    NeedsApproval
+    NeedsApproval,
+
+    /// <summary>Navigator paused so the user can complete a step (such as signing in, 2FA, or a password/card field).</summary>
+    NeedsUserAction
 }
+
+public sealed record UserActionHandoff(
+    string Message,
+    string? HighlightLabel = null,
+    string? HighlightAnnotationId = null);
 
 public enum OverlayAccent
 {

@@ -39,6 +39,7 @@ public partial class MainWindow : Window
     private SelectedScreenRegion? _pendingRegion;
     private Task<CursorPointContext?>? _pendingCursorContextTask;
     private SavedRoutine? _pendingVoiceRoutine;
+    private UserActionHandoff? _pendingUserAction;
     private string? _activePttSource;
     private bool _isVoiceListening;
     private bool _isVoiceToggleMode;
@@ -165,6 +166,7 @@ public partial class MainWindow : Window
             _agentController.ActivityMessage -= AppendActivity;
             _agentController.StateChanged -= OnAgentStateChanged;
             _agentController.UsageChanged -= OnExternalUsageChanged;
+            _agentController.UserActionNeeded -= OnUserActionNeeded;
         }
 
         _agentController = controller;
@@ -172,6 +174,7 @@ public partial class MainWindow : Window
         _agentController.ActivityMessage += AppendActivity;
         _agentController.StateChanged += OnAgentStateChanged;
         _agentController.UsageChanged += OnExternalUsageChanged;
+        _agentController.UserActionNeeded += OnUserActionNeeded;
     }
 
     protected override void OnSourceInitialized(EventArgs e)
@@ -659,7 +662,27 @@ public partial class MainWindow : Window
 
     private void InstructionTextBox_TextChanged(object sender, System.Windows.Controls.TextChangedEventArgs e)
     {
-        PlaceholderText.Visibility = string.IsNullOrEmpty(InstructionTextBox.Text)
+        bool isEmpty = string.IsNullOrEmpty(InstructionTextBox.Text);
+        PlaceholderText.Visibility = isEmpty
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        UpdateClearPromptButtonVisibility();
+    }
+
+    private void ClearPromptButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_runCts is not null)
+        {
+            return;
+        }
+
+        InstructionTextBox.Text = string.Empty;
+        InstructionTextBox.Focus();
+    }
+
+    private void UpdateClearPromptButtonVisibility()
+    {
+        ClearPromptButton.Visibility = _runCts is null && !string.IsNullOrEmpty(InstructionTextBox.Text)
             ? Visibility.Visible
             : Visibility.Collapsed;
     }
@@ -673,6 +696,15 @@ public partial class MainWindow : Window
             {
                 _ = StartAgentRunAsync();
             }
+        }
+        else if (e.Key == Key.Escape
+                 && _runCts is null
+                 && !_isVoiceListening
+                 && !_isVoiceTranscribing
+                 && !string.IsNullOrEmpty(InstructionTextBox.Text))
+        {
+            e.Handled = true;
+            InstructionTextBox.Text = string.Empty;
         }
     }
 
@@ -795,6 +827,7 @@ public partial class MainWindow : Window
             return;
         }
 
+        ClearPendingUserAction(clearHighlight: true);
         _agentController?.ResetThread("user clicked New Thread");
         _pendingCursorContextTask = null;
         NewThreadButton.Visibility = Visibility.Collapsed;
@@ -1095,6 +1128,91 @@ public partial class MainWindow : Window
         RoutineConfirmBanner.Visibility = Visibility.Collapsed;
     }
 
+    private void OnUserActionNeeded(UserActionHandoff handoff)
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.InvokeAsync(() => OnUserActionNeeded(handoff));
+            return;
+        }
+
+        ClearPendingVoiceRoutine();
+        _pendingUserAction = handoff;
+        UserActionBannerText.Text = string.IsNullOrWhiteSpace(handoff.Message)
+            ? "Complete this step, then click Done — Continue."
+            : handoff.Message.Trim();
+        UserActionBanner.Visibility = Visibility.Visible;
+
+        if (_isCompactMode)
+        {
+            SetCompactMode(false);
+        }
+
+        // Bring Navigator into view without stealing keyboard focus from the login form.
+        if (!IsVisible)
+        {
+            bool prevShowActivated = ShowActivated;
+            ShowActivated = false;
+            try
+            {
+                Show();
+            }
+            finally
+            {
+                ShowActivated = prevShowActivated;
+            }
+        }
+        else if (WindowState == WindowState.Minimized)
+        {
+            WindowState = WindowState.Normal;
+        }
+
+        try
+        {
+            System.Media.SystemSounds.Asterisk.Play();
+        }
+        catch
+        {
+            // Ignore audio device errors.
+        }
+    }
+
+    private void ClearPendingUserAction(bool clearHighlight = true)
+    {
+        if (clearHighlight && !string.IsNullOrWhiteSpace(_pendingUserAction?.HighlightAnnotationId))
+        {
+            _overlayWindow.RemovePersistentAnnotation(_pendingUserAction.HighlightAnnotationId);
+        }
+
+        _pendingUserAction = null;
+        UserActionBanner.Visibility = Visibility.Collapsed;
+    }
+
+    private void UserActionContinueButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_runCts is not null)
+        {
+            return;
+        }
+
+        ClearPendingUserAction(clearHighlight: true);
+        _ = StartAgentRunAsync(
+            fromVoice: false,
+            overrideInstruction: "I've completed the step you asked for — please continue.");
+    }
+
+    private void UserActionDismissButton_Click(object sender, RoutedEventArgs e)
+    {
+        ClearPendingUserAction(clearHighlight: true);
+        if (_runCts is null)
+        {
+            double cost = _agentController?.SessionUsage.EstimatedCostUsd ?? 0.0;
+            bool dryRun = DryRunCheckBox.IsChecked == true;
+            _overlayWindow.UpdateStatus(AgentRunState.Idle, cost, dryRun);
+            UpdateHeaderState(AgentRunState.Idle, dryRun);
+        }
+    }
+
     private async Task LaunchSavedRoutineAsync(SavedRoutine routine)
     {
         if (_runCts is not null || _routineService is null)
@@ -1109,10 +1227,13 @@ public partial class MainWindow : Window
         await StartAgentRunAsync(fromVoice: false);
     }
 
-    private async Task StartAgentRunAsync(bool fromVoice = false)
+    private async Task StartAgentRunAsync(bool fromVoice = false, string? overrideInstruction = null)
     {
         ClearPendingVoiceRoutine();
-        string instruction = InstructionTextBox.Text.Trim();
+        ClearPendingUserAction(clearHighlight: true);
+        string instruction = string.IsNullOrWhiteSpace(overrideInstruction)
+            ? InstructionTextBox.Text.Trim()
+            : overrideInstruction.Trim();
         if (string.IsNullOrWhiteSpace(instruction))
         {
             AppendActivity("Type a request or hold the mic to speak.");
@@ -1214,6 +1335,7 @@ public partial class MainWindow : Window
             return;
         }
 
+        ClearPendingUserAction(clearHighlight: true);
         bool dryRun = DryRunCheckBox.IsChecked == true;
         IntPtr targetHwnd = _lastExternalForegroundWindow;
 
@@ -1279,6 +1401,7 @@ public partial class MainWindow : Window
             }
 
             _overlayWindow.ClearAnnotations();
+            ClearPendingUserAction(clearHighlight: true);
             if (!wasActive)
             {
                 return;
@@ -1392,12 +1515,14 @@ public partial class MainWindow : Window
             AgentRunState.Waiting => "Waiting...",
             AgentRunState.Stopped => "Stopped",
             AgentRunState.NeedsApproval => "Needs your OK",
+            AgentRunState.NeedsUserAction => "Waiting for you",
             _ => "Ready"
         };
 
         Color dot = state switch
         {
             AgentRunState.NeedsApproval => Color.FromRgb(0xFA, 0xCC, 0x15),
+            AgentRunState.NeedsUserAction => Color.FromRgb(0xF5, 0x9E, 0x0B),
             AgentRunState.Listening => Color.FromRgb(0xF4, 0x3F, 0x5E),
             AgentRunState.Transcribing => Color.FromRgb(0xF5, 0x9E, 0x0B),
             AgentRunState.Thinking => Color.FromRgb(0x38, 0xBD, 0xF8),
@@ -1415,6 +1540,7 @@ public partial class MainWindow : Window
     private void SetRunningUiState(bool running)
     {
         InstructionTextBox.IsEnabled = !running;
+        UpdateClearPromptButtonVisibility();
         SelectAreaButton.IsEnabled = !running;
         DryRunCheckBox.IsEnabled = !running;
         ConfirmVoiceCheckBox.IsEnabled = !running;
@@ -1632,6 +1758,8 @@ public partial class MainWindow : Window
             _agentController.LogMessage -= WriteDiagnosticLog;
             _agentController.ActivityMessage -= AppendActivity;
             _agentController.StateChanged -= OnAgentStateChanged;
+            _agentController.UsageChanged -= OnExternalUsageChanged;
+            _agentController.UserActionNeeded -= OnUserActionNeeded;
         }
 
         if (_ownsVoiceService)
