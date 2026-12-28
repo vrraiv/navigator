@@ -1224,7 +1224,7 @@ public sealed class AgentController : IAgentController
                                 isError: true, isDone: false, mutated: false);
                         }
 
-                        var clickSurface = await CheckClickCommandSurfaceGuardAsync(button, postPreview.PhysicalClickX, postPreview.PhysicalClickY, postPreview.ElementLabel, ct);
+                        var clickSurface = await CheckClickCommandSurfaceGuardAsync(button, postPreview.PhysicalClickX, postPreview.PhysicalClickY, postPreview.ElementLabel, ct, knownControlType: postPreview.ControlType);
                         if (!clickSurface.Allowed)
                         {
                             return TextOutcome(clickSurface.Note, isError: true, isDone: false, mutated: false);
@@ -1790,6 +1790,7 @@ public sealed class AgentController : IAgentController
                     bool sendGuardHandledClick = false;
                     if (button == "left" && SendGuardPolicy.IsSendButtonClick(uiContext, mx, my, out string sendBtnName))
                     {
+                        bool sendCardExpected = SendGuardWouldAsk(uiContext);
                         sendGuardHandledClick = true;
                         var (clickAllowed, sendNote) = await CheckSendGuardAsync(
                             $"click \"{sendBtnName}\"",
@@ -1799,6 +1800,12 @@ public sealed class AgentController : IAgentController
                         if (!clickAllowed)
                         {
                             return TextOutcome(sendNote, isError: true, isDone: false, mutated: true, requestFreshScreenshot: true);
+                        }
+
+                        if (sendCardExpected)
+                        {
+                            // The screen may have changed while the send card was up, so any later label check reads it afresh.
+                            pointerHit = null;
                         }
                     }
 
@@ -3170,7 +3177,8 @@ public sealed class AgentController : IAgentController
         int physicalY,
         string? knownLabel,
         CancellationToken ct,
-        IReadOnlyList<string>? snapshotNames = null)
+        IReadOnlyList<string>? snapshotNames = null,
+        string? knownControlType = null)
     {
         bool rightClick = button.Equals("right", StringComparison.OrdinalIgnoreCase);
         WindowProbeInfo windowAtPoint = _windowProbe.GetAtPoint(physicalX, physicalY);
@@ -3188,7 +3196,7 @@ public sealed class AgentController : IAgentController
         // engine, where the live read returns the whole window and an unfocused xterm canvas is unindexed in the
         // snapshot — so if focus is elsewhere (the editor or another window), none of those three sources will
         // mention "terminal" even when right-clicking directly into a visible terminal pane. Gate any right-click
-        // inside an editor that can host a terminal pane.
+        // inside an editor that can host a terminal pane, unless click_element resolved a specific non-Document control.
         string? terminalHint = null;
         if (rightClick && !alreadyGatedRightClick)
         {
@@ -3197,8 +3205,10 @@ public sealed class AgentController : IAgentController
             names.Add((await _uiAutomation.QueryLiveFocusSummaryAsync(ct))?.Name);
             terminalHint = names.FirstOrDefault(n => CommandSurfacePolicy.Classify(windowAtPoint, n).Kind == CommandSurfaceKind.Terminal);
 
+            bool resolvedSpecificControl = !string.IsNullOrWhiteSpace(knownLabel)
+                && !string.Equals(knownControlType, "Document", StringComparison.OrdinalIgnoreCase);
             if (terminalHint is null
-                && string.IsNullOrWhiteSpace(knownLabel)
+                && !resolvedSpecificControl
                 && CommandSurfacePolicy.MayHostTerminalPane(windowAtPoint.ProcessName))
             {
                 string app = UserFacingFormatter.FormatAppName(windowAtPoint.ProcessName);

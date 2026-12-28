@@ -527,6 +527,20 @@ public sealed partial class InjectionGuardTests
         Assert.Equal("Right-click in the terminal in VS Code?", Assert.Single(termApprovals).Title);
         Assert.Contains("declined", ToolResultJson(termPayloads));
         Assert.Equal(0, termInput.SuppressedEventCount);
+
+        // A window-wide Document element in the editor can still cover a maximized terminal pane, so keep asking.
+        var docItem = new UiElementInfo { Id = 9, Name = "Welcome - Visual Studio Code", ControlType = "Document", X = 0, Y = 0, Width = 1400, Height = 790 };
+        var (docPayloads, docApprovals, docInput) = await RunToolAsync(
+            ToolUse("t_rc_doc", "click_element", """{ "element_id": 9, "snapshot_id": 1, "button": "right" }"""),
+            new FakeWindowProbe(Editor),
+            approve: false,
+            elements: [docItem],
+            uiaProcess: "Code",
+            focusedName: "Welcome");
+
+        Assert.Equal("Right-click in VS Code?", Assert.Single(docApprovals).Title);
+        Assert.Contains("declined", ToolResultJson(docPayloads));
+        Assert.Equal(0, docInput.SuppressedEventCount);
     }
 
     [Fact]
@@ -607,6 +621,17 @@ public sealed partial class InjectionGuardTests
         Assert.Equal("Run this in Windows Terminal?", textCard.Title);
         Assert.Contains("already on the line", textCard.Reason);
         AssertPlainLanguage(textCard);
+    }
+
+    [Fact]
+    public void SystemPromptAndTools_TellModelToLeaveCommitNoneUnlessAskedToRun()
+    {
+        string systemJson = ClaudeAgentClient.BuildCachedSystemBlocks(1408, 792).ToJsonString();
+        Assert.Contains("commit", systemJson);
+        Assert.Contains("without running or submitting", systemJson);
+
+        string toolsJson = ClaudeAgentClient.BuildCachedToolsArray(1408, 792).ToJsonString();
+        Assert.Contains("ONLY when the user asked to run/submit", toolsJson);
     }
 
     [Fact]
