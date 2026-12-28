@@ -61,6 +61,8 @@ public sealed class ScreenWatcherService : IScreenWatcherService, IDisposable
     private readonly List<ScreenWatcherState> _watchers = new();
     private readonly ClaudeAgentClient? _claudeClient;
     private readonly AppSettings _settings;
+    private readonly UserSettingsStore? _settingsStore;
+    private readonly SpendLimitTracker? _spendTracker;
     private readonly IUsageLedger? _usageLedger;
     private readonly Func<string?> _apiKeyProvider;
     private readonly TimeSpan _pollInterval;
@@ -96,9 +98,13 @@ public sealed class ScreenWatcherService : IScreenWatcherService, IDisposable
         ClaudeAgentClient? claudeClient = null,
         Func<string?>? apiKeyProvider = null,
         TimeSpan? pollInterval = null,
-        IUsageLedger? usageLedger = null)
+        IUsageLedger? usageLedger = null,
+        UserSettingsStore? settingsStore = null,
+        SpendLimitTracker? spendTracker = null)
     {
         _settings = settings;
+        _settingsStore = settingsStore;
+        _spendTracker = spendTracker;
         _claudeClient = claudeClient;
         _apiKeyProvider = apiKeyProvider ?? AppSettings.ResolveAnthropicApiKey;
         _pollInterval = pollInterval ?? DefaultPollInterval;
@@ -658,41 +664,50 @@ public sealed class ScreenWatcherService : IScreenWatcherService, IDisposable
                 watcher.PendingAiVerification = false;
                 try
                 {
-                    // Capture a higher-resolution region (up to 1568px) ONLY when running the AI check so 4K text stays legible.
-                    var hiRes = CaptureWindowRegionPrintWindow(watcher, maxLongEdge: 1568);
-                    var (aiBgra, aiW, aiH) = hiRes is { } hr && !IsUniformColorBuffer(hr.Bgra, hr.Width, hr.Height)
-                        ? hr
-                        : (bgra, w, h);
-
-                    byte[] jpeg = ScreenCaptureService.EncodeJpegFromBgra(aiBgra, aiW, aiH, quality: 78);
-                    string b64 = Convert.ToBase64String(jpeg);
-                    string verifyModel = string.IsNullOrWhiteSpace(_settings.WatcherVerifyModel)
-                        ? "claude-haiku-5-5"
-                        : _settings.WatcherVerifyModel;
-
-                    var aiRes = await _claudeClient.SendToollessWatcherCheckAsync(
-                        apiKey,
-                        verifyModel,
-                        b64,
-                        watcher.Title,
-                        watcher.Condition,
-                        ct);
-
-                    CostEstimate estimate = RecordWatcherCheckUsage(verifyModel, aiRes);
-                    costUsd = estimate.EffectiveCostUsd;
-                    isPriceKnown = estimate.IsPriceKnown;
-
-                    if (!aiRes.Triggered)
+                    AppSettings activeSettings = _settingsStore?.Current ?? _settings;
+                    SpendLimitCheckResult? limitCheck = _spendTracker?.CheckWatcherLimits(activeSettings);
+                    if (limitCheck is { IsExceeded: true })
                     {
-                        // Condition not yet satisfied: disarm until pixels actually change again so identical frames are never re-billed.
-                        watcher.ConsecutiveStableFrames = 0;
-                        watcher.DisarmedUntilChange = true;
-                        return;
+                        summary = $"{summary} (AI check skipped — spend limit reached.)";
                     }
-
-                    if (!string.IsNullOrWhiteSpace(aiRes.Summary))
+                    else
                     {
-                        summary = aiRes.Summary;
+                        // Capture a higher-resolution region (up to 1568px) ONLY when running the AI check so 4K text stays legible.
+                        var hiRes = CaptureWindowRegionPrintWindow(watcher, maxLongEdge: 1568);
+                        var (aiBgra, aiW, aiH) = hiRes is { } hr && !IsUniformColorBuffer(hr.Bgra, hr.Width, hr.Height)
+                            ? hr
+                            : (bgra, w, h);
+
+                        byte[] jpeg = ScreenCaptureService.EncodeJpegFromBgra(aiBgra, aiW, aiH, quality: 78);
+                        string b64 = Convert.ToBase64String(jpeg);
+                        string verifyModel = string.IsNullOrWhiteSpace(activeSettings.WatcherVerifyModel)
+                            ? "claude-haiku-5-5"
+                            : activeSettings.WatcherVerifyModel;
+
+                        var aiRes = await _claudeClient.SendToollessWatcherCheckAsync(
+                            apiKey,
+                            verifyModel,
+                            b64,
+                            watcher.Title,
+                            watcher.Condition,
+                            ct);
+
+                        CostEstimate estimate = RecordWatcherCheckUsage(verifyModel, aiRes);
+                        costUsd = estimate.EffectiveCostUsd;
+                        isPriceKnown = estimate.IsPriceKnown;
+
+                        if (!aiRes.Triggered)
+                        {
+                            // Condition not yet satisfied: disarm until pixels actually change again so identical frames are never re-billed.
+                            watcher.ConsecutiveStableFrames = 0;
+                            watcher.DisarmedUntilChange = true;
+                            return;
+                        }
+
+                        if (!string.IsNullOrWhiteSpace(aiRes.Summary))
+                        {
+                            summary = aiRes.Summary;
+                        }
                     }
                 }
                 catch
@@ -723,17 +738,20 @@ public sealed class ScreenWatcherService : IScreenWatcherService, IDisposable
 
     /// <summary>
     /// Prices a watcher verification call through the same ModelPricing path as AgentController,
-    /// writes one ledger line (source = "watcher"), and raises usage notifications.
+    /// writes one ledger line (source = "watcher"), updates the shared SpendLimitTracker, and raises usage notifications.
     /// </summary>
     public CostEstimate RecordWatcherCheckUsage(string requestedModel, WatcherAiCheckResult aiRes)
     {
-        CostEstimate estimate = _settings.EstimateCostForModel(
+        AppSettings activeSettings = _settingsStore?.Current ?? _settings;
+        CostEstimate estimate = activeSettings.EstimateCostForModel(
             requestedModel,
             aiRes.InputTokens,
             aiRes.OutputTokens,
             aiRes.CacheCreationInputTokens,
             aiRes.CacheReadInputTokens,
             responseModelId: aiRes.ResponseModel);
+
+        _spendTracker?.RecordSpend(estimate.EffectiveCostUsd);
 
         _usageLedger?.Append(UsageLedgerEntry.FromEstimate(
             DateTimeOffset.UtcNow,

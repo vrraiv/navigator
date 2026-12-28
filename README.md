@@ -67,6 +67,8 @@ Runtime defaults live in `SkydiveWin/appsettings.json`:
   "Effort": "medium",
   "MaxTurns": 35,
   "MaxCostUsd": 1.00,
+  "MaxSessionCostUsd": 3.00,
+  "MaxDailyCostUsd": 5.00,
   "CaptureMaxLongEdge": 1568,
   "ApprovalTimeoutSeconds": 0,
   "SendGuardTimeoutSeconds": 180,
@@ -106,7 +108,7 @@ dotnet run --project SkydiveWin -c Release
 
 The script publishes a self-contained app, so that the install is the same on every device regardless of which .NET runtimes are present or where they are. Only the build step needs an SDK, for which the script uses the first `dotnet` that has an SDK: the one on `PATH`, then `%LocalAppData%\Microsoft\dotnet`, then `%ProgramFiles%\dotnet`.
 
-Because each install replaces the app folder and carries over `.env` and `logs\` while leaving data outside `app\` (such as `%LocalAppData%\Navigator\usage-ledger.jsonl` and `routines.json`) untouched, changes to runtime defaults belong in `SkydiveWin/appsettings.json`, not in the installed copy.
+Because each install replaces the app folder and carries over `.env` and `logs\` while leaving data outside `app\` (such as `%LocalAppData%\Navigator\user-settings.json`, `usage-ledger.jsonl`, and `routines.json`) untouched, per-user overrides belong in `%LocalAppData%\Navigator\user-settings.json` (layered over `SkydiveWin/appsettings.json`), not in the installed `app\` copy.
 
 The interactive widget check in `-Verify` needs an active display, which is why it is reported as `Skipped` rather than passed in a locked or disconnected Remote Desktop session.
 

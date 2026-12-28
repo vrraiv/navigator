@@ -125,7 +125,8 @@ public partial class MainWindow : Window
                     evt.CacheWriteTokens,
                     evt.CacheReadTokens,
                     evt.Estimate.IsPriceKnown,
-                    evt.Estimate.KnownCostUsd);
+                    evt.Estimate.KnownCostUsd,
+                    recordInSpendTracker: false);
         }
         _dismissBar.ClearRequested += OnClearAnnotationsRequested;
 

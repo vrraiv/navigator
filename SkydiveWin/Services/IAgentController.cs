@@ -34,5 +34,6 @@ public interface IAgentController
         long cacheWriteTokens = 0,
         long cacheReadTokens = 0,
         bool isPriceKnown = true,
-        double? knownCostUsd = null);
+        double? knownCostUsd = null,
+        bool recordInSpendTracker = true);
 }
