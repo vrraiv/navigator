@@ -74,12 +74,12 @@ public interface IUsageLedger
 /// <summary>
 /// Append-only JSON Lines ledger of API token usage and estimated cost, stored under %LocalAppData%\Navigator\
 /// (outside app\) so reinstalls preserve history. Holds strictly usage telemetry — never prompt or screen text.
-/// Opens with FileShare.ReadWrite, retries briefly on lock contention (e.g. Excel), logs deferred writes,
-/// and buffers unwritten lines in memory to flush on the next append or shutdown.
+/// Opens with FileShare.ReadWrite, logs deferred writes and buffer drops, retries off-thread without sleeping
+/// under the lock or stalling the UI thread, and buffers unwritten lines to flush on retry, next append, or shutdown.
 /// </summary>
 public sealed class UsageLedger : IUsageLedger
 {
-    private const int MaxPendingLines = 500;
+    public const int DefaultMaxPendingLines = 500;
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -92,6 +92,9 @@ public sealed class UsageLedger : IUsageLedger
     private readonly Action<string>? _onError;
     private readonly int _maxRetries;
     private readonly int _retryDelayMs;
+    private readonly int _maxPendingLines;
+    private bool _retryLoopActive;
+    private bool _retryAgain;
 
     public string FilePath { get; }
 
@@ -110,7 +113,8 @@ public sealed class UsageLedger : IUsageLedger
         string? filePath = null,
         Action<string>? onError = null,
         int maxRetries = 3,
-        int retryDelayMs = 40)
+        int retryDelayMs = 40,
+        int maxPendingLines = DefaultMaxPendingLines)
     {
         FilePath = string.IsNullOrWhiteSpace(filePath)
             ? GetDefaultLedgerPath()
@@ -118,6 +122,7 @@ public sealed class UsageLedger : IUsageLedger
         _onError = onError;
         _maxRetries = Math.Clamp(maxRetries, 0, 10);
         _retryDelayMs = Math.Clamp(retryDelayMs, 0, 250);
+        _maxPendingLines = Math.Clamp(maxPendingLines, 1, 10_000);
     }
 
     public static string GetDefaultLedgerPath() =>
@@ -134,21 +139,48 @@ public sealed class UsageLedger : IUsageLedger
         }
 
         string line = JsonSerializer.Serialize(entry, JsonOptions);
+        string? droppedMessage = null;
         string? errorMessage;
+        bool scheduleBackgroundRetry = false;
+
         lock (_sync)
         {
-            if (_pendingLines.Count >= MaxPendingLines)
+            if (_pendingLines.Count >= _maxPendingLines)
             {
                 _pendingLines.RemoveAt(0);
+                droppedMessage = $"Usage ledger buffer reached {_maxPendingLines} pending entries; dropped oldest entry for '{FilePath}'.";
             }
 
             _pendingLines.Add(line);
-            TryFlushLocked(out errorMessage);
+            bool wrote = TryWriteOnceLocked(out bool retryableIoError, out errorMessage);
+            if (!wrote && retryableIoError && _maxRetries > 0)
+            {
+                if (!_retryLoopActive)
+                {
+                    _retryLoopActive = true;
+                    _retryAgain = false;
+                    scheduleBackgroundRetry = true;
+                }
+                else
+                {
+                    _retryAgain = true;
+                }
+            }
+        }
+
+        if (droppedMessage is not null)
+        {
+            NotifyError(droppedMessage);
         }
 
         if (errorMessage is not null)
         {
             NotifyError(errorMessage);
+        }
+
+        if (scheduleBackgroundRetry)
+        {
+            _ = Task.Run(RetryFlushBackgroundAsync);
         }
     }
 
@@ -163,7 +195,7 @@ public sealed class UsageLedger : IUsageLedger
                 return true;
             }
 
-            flushed = TryFlushLocked(out errorMessage);
+            flushed = TryWriteOnceLocked(out _, out errorMessage);
         }
 
         if (errorMessage is not null)
@@ -174,8 +206,66 @@ public sealed class UsageLedger : IUsageLedger
         return flushed;
     }
 
-    private bool TryFlushLocked(out string? errorMessage)
+    private async Task RetryFlushBackgroundAsync()
     {
+        try
+        {
+            while (true)
+            {
+                for (int attempt = 1; attempt <= _maxRetries; attempt++)
+                {
+                    if (_retryDelayMs > 0)
+                    {
+                        await Task.Delay(_retryDelayMs * attempt).ConfigureAwait(false);
+                    }
+
+                    lock (_sync)
+                    {
+                        if (_pendingLines.Count == 0)
+                        {
+                            _retryAgain = false;
+                            return;
+                        }
+
+                        if (TryWriteOnceLocked(out bool retryableIoError, out _))
+                        {
+                            _retryAgain = false;
+                            return;
+                        }
+
+                        if (!retryableIoError)
+                        {
+                            _retryAgain = false;
+                            return;
+                        }
+                    }
+                }
+
+                lock (_sync)
+                {
+                    if (!_retryAgain || _pendingLines.Count == 0)
+                    {
+                        _retryLoopActive = false;
+                        return;
+                    }
+
+                    _retryAgain = false;
+                }
+            }
+        }
+        finally
+        {
+            lock (_sync)
+            {
+                _retryLoopActive = false;
+                _retryAgain = false;
+            }
+        }
+    }
+
+    private bool TryWriteOnceLocked(out bool retryableIoError, out string? errorMessage)
+    {
+        retryableIoError = false;
         errorMessage = null;
         if (_pendingLines.Count == 0)
         {
@@ -183,46 +273,36 @@ public sealed class UsageLedger : IUsageLedger
         }
 
         byte[] payload = Utf8NoBom.GetBytes(string.Join("\n", _pendingLines) + "\n");
-        Exception? lastException = null;
-
-        for (int attempt = 0; attempt <= _maxRetries; attempt++)
+        try
         {
-            try
+            string? dir = Path.GetDirectoryName(FilePath);
+            if (!string.IsNullOrWhiteSpace(dir))
             {
-                string? dir = Path.GetDirectoryName(FilePath);
-                if (!string.IsNullOrWhiteSpace(dir))
-                {
-                    Directory.CreateDirectory(dir);
-                }
+                Directory.CreateDirectory(dir);
+            }
 
-                using var fs = new FileStream(
-                    FilePath,
-                    FileMode.Append,
-                    FileAccess.Write,
-                    FileShare.ReadWrite | FileShare.Delete);
-                fs.Write(payload, 0, payload.Length);
-                fs.Flush();
+            using var fs = new FileStream(
+                FilePath,
+                FileMode.Append,
+                FileAccess.Write,
+                FileShare.ReadWrite | FileShare.Delete);
+            fs.Write(payload, 0, payload.Length);
+            fs.Flush();
 
-                _pendingLines.Clear();
-                return true;
-            }
-            catch (IOException ex)
-            {
-                lastException = ex;
-                if (attempt < _maxRetries && _retryDelayMs > 0)
-                {
-                    Thread.Sleep(_retryDelayMs);
-                }
-            }
-            catch (Exception ex)
-            {
-                lastException = ex;
-                break;
-            }
+            _pendingLines.Clear();
+            return true;
         }
-
-        errorMessage = $"Usage ledger write deferred ({_pendingLines.Count} pending) for '{FilePath}': {lastException?.Message}";
-        return false;
+        catch (IOException ex)
+        {
+            retryableIoError = true;
+            errorMessage = $"Usage ledger write deferred ({_pendingLines.Count} pending) for '{FilePath}': {ex.Message}";
+            return false;
+        }
+        catch (Exception ex)
+        {
+            errorMessage = $"Usage ledger write deferred ({_pendingLines.Count} pending) for '{FilePath}': {ex.Message}";
+            return false;
+        }
     }
 
     private void NotifyError(string message)
