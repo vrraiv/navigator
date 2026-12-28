@@ -272,26 +272,38 @@ public sealed class Phase2SettingsAndLimitsTests
             Assert.Equal(1, store.DiskReadCount);
             Assert.Single(warnings);
 
+            // Simulate external edits with deterministic, strictly increasing mtimes so tests are immune to
+            // Windows 15.6ms NTFS timestamp granularity on same-byte-length edits (e.g. "MaxTurnz" vs "MaxTurns").
+            DateTime nextWriteUtc = File.GetLastWriteTimeUtc(userPath).AddSeconds(2);
+            void WriteExternalEdit(string json)
+            {
+                File.WriteAllText(userPath, json);
+                File.SetLastWriteTimeUtc(userPath, nextWriteUtc);
+                nextWriteUtc = nextWriteUtc.AddSeconds(2);
+            }
+
             // Touching the file with the exact same typo re-reads once, but still does NOT repeat the identical warning text.
-            File.WriteAllText(userPath, """{ "MaxDailyCost": 1.00 }   """);
+            WriteExternalEdit("""{ "MaxDailyCost": 1.00 }   """);
             _ = store.ReloadFromDisk();
             Assert.Equal(2, store.DiskReadCount);
             Assert.Single(warnings);
 
             // A different typo DOES raise a new warning.
-            File.WriteAllText(userPath, """{ "MaxTurnz": 20 }""");
+            WriteExternalEdit("""{ "MaxTurnz": 20 }""");
             _ = store.ReloadFromDisk();
             Assert.Equal(3, store.DiskReadCount);
             Assert.Equal(2, warnings.Count);
             Assert.Contains("MaxTurnz", warnings[1], StringComparison.Ordinal);
 
-            // Fixing the file clears the warning state, so a later re-introduction of an error warns again.
-            File.WriteAllText(userPath, """{ "MaxTurns": 20 }""");
+            // Fixing the file (same 18-byte length, newer mtime) clears the warning state, so a later re-introduction warns again.
+            WriteExternalEdit("""{ "MaxTurns": 20 }""");
             _ = store.ReloadFromDisk();
+            Assert.Equal(4, store.DiskReadCount);
             Assert.False(store.LoadedWithWarning);
 
-            File.WriteAllText(userPath, """{ "MaxTurnz": 20 }""");
+            WriteExternalEdit("""{ "MaxTurnz": 20 }""");
             _ = store.ReloadFromDisk();
+            Assert.Equal(5, store.DiskReadCount);
             Assert.Equal(3, warnings.Count);
         }
         finally
