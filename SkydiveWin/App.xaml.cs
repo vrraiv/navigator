@@ -1109,7 +1109,7 @@ public partial class App : Application
     {
         overlay.ClearPersistentAnnotations();
         await Task.Delay(30);
-        bool hookOffWhenIdle = !overlay.IsScrollHookInstalled;
+        bool hookOffWhenIdle = !overlay.IsScrollHookInstalled && !overlay.IsTouchpadRawInputRegistered;
 
         var winA = new Window
         {
@@ -1154,6 +1154,7 @@ public partial class App : Application
             await Task.Delay(40);
 
             uint uiThreadId = NativeMethods.GetCurrentThreadId();
+            bool rawInputRegisteredWhenPinned = overlay.IsTouchpadRawInputRegistered;
             bool hookOnWhenPinned = overlay.IsScrollHookInstalled
                 && overlay.ScrollHookThreadId != 0
                 && overlay.ScrollHookThreadId != uiThreadId
@@ -1189,18 +1190,20 @@ public partial class App : Application
                 && overlay.ModelPinnedAnnotationCount == 0
                 && overlay.PersistentAnnotationCount == 1
                 && !overlay.IsScrollHookInstalled
+                && !overlay.IsTouchpadRawInputRegistered
                 && overlay.ScrollHookThreadId == 0;
 
             await Task.Delay(340);
             overlay.ClearPersistentAnnotations();
             await Task.Delay(30);
             bool hookOffAfterClear = !overlay.IsScrollHookInstalled
+                && !overlay.IsTouchpadRawInputRegistered
                 && overlay.ScrollHookThreadId == 0
                 && overlay.PersistentAnnotationCount == 0;
 
             bool hookLifecycleOk = hookOffWhenIdle && hookOnWhenPinned && hookOffAfterClear;
             bool ok = hookLifecycleOk && jitterIgnoredOk && wheelFadedWinAOk && handoffAndWinBKeptOk && fadeCompletedOk && pageDownWinBOk;
-            return (ok, $"hookLifecycleOk={hookLifecycleOk} (dedicatedThread={hookOnWhenPinned}), jitterIgnoredOk={jitterIgnoredOk}, wheelFadedWinAOk={wheelFadedWinAOk}, handoffAndWinBKeptOk={handoffAndWinBKeptOk}, fadeCompletedOk={fadeCompletedOk}, pageDownWinBOk={pageDownWinBOk}");
+            return (ok, $"hookLifecycleOk={hookLifecycleOk} (dedicatedThread={hookOnWhenPinned}, ptpRawInput={rawInputRegisteredWhenPinned}), jitterIgnoredOk={jitterIgnoredOk}, wheelFadedWinAOk={wheelFadedWinAOk}, handoffAndWinBKeptOk={handoffAndWinBKeptOk}, fadeCompletedOk={fadeCompletedOk}, pageDownWinBOk={pageDownWinBOk}");
         }
         finally
         {

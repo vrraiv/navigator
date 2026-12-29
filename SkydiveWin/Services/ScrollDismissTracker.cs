@@ -5,6 +5,17 @@ using SkydiveWin.Interop;
 namespace SkydiveWin.Services;
 
 /// <summary>
+/// Single normalized contact parsed from a Windows Precision Touchpad HID report (UsagePage 0x0D / Usage 0x05).
+/// Coordinates are normalized to [0..1] along the touchpad's logical X and Y ranges.
+/// </summary>
+public readonly record struct TouchpadContactSample(
+    int ContactId,
+    double NormalizedX,
+    double NormalizedY,
+    bool TipDown,
+    bool Confident);
+
+/// <summary>
 /// Pure, screen-free policy deciding when scroll input on an anchored window should fade out
 /// that window's pinned model-drawn annotations.
 ///
@@ -15,8 +26,10 @@ namespace SkydiveWin.Services;
 /// </summary>
 public sealed class ScrollDismissPolicy
 {
-    public const int WheelTriggerThreshold = 90;         // Standard mouse detent is 120; absorbs tiny touchpad jitter.
-    public const double WheelDecayHalfLifeMs = 5000.0;   // Signed running total decays smoothly so spaced nudges still add up while alternating jitter cancels.
+    public const int WheelTriggerThreshold = 90;                // Standard mouse detent is 120; absorbs tiny touchpad jitter.
+    public const double WheelDecayHalfLifeMs = 5000.0;          // Signed running total decays smoothly so spaced nudges still add up while alternating jitter cancels.
+    public const double TouchpadScrollThresholdNormalized = 0.035; // ~3.5% of touchpad axis (~2.5-3.5 mm) catches real two-finger scroll while ignoring two-finger taps.
+    public const long TouchpadPairMaxGapMs = 400;
     public const long WindowCooldownMs = 350;
     public const double ScrollbarDragMinDeltaDip = 16.0;
     public const double VerticalScrollbarBandWidthDip = 36.0;
@@ -37,7 +50,19 @@ public sealed class ScrollDismissPolicy
         public long LastVerticalWheelTickMs = long.MinValue;
         public double SignedHorizontalWheel;
         public long LastHorizontalWheelTickMs = long.MinValue;
+        public double SignedTouchpadX;
+        public long LastTouchpadXTickMs = long.MinValue;
+        public double SignedTouchpadY;
+        public long LastTouchpadYTickMs = long.MinValue;
         public long LastTriggeredTickMs = long.MinValue;
+    }
+
+    private sealed class TouchpadDeviceState
+    {
+        public int ExpectedContactCount;
+        public uint FrameScanTime;
+        public readonly List<TouchpadContactSample> PendingContacts = new(5);
+        public (TouchpadContactSample First, TouchpadContactSample Second, long TickMs)? PrevTwoFingers;
     }
 
     private readonly record struct PendingScrollbarDrag(
@@ -49,6 +74,7 @@ public sealed class ScrollDismissPolicy
 
     private readonly object _sync = new();
     private readonly Dictionary<IntPtr, WindowScrollState> _states = new();
+    private readonly Dictionary<IntPtr, TouchpadDeviceState> _touchpads = new();
     private PendingScrollbarDrag? _pendingDrag;
     private int _hasPendingDrag;
 
@@ -80,29 +106,215 @@ public sealed class ScrollDismissPolicy
             ref double running = ref (isHorizontal ? ref state.SignedHorizontalWheel : ref state.SignedVerticalWheel);
             ref long lastTick = ref (isHorizontal ? ref state.LastHorizontalWheelTickMs : ref state.LastVerticalWheelTickMs);
 
-            if (running != 0.0 && lastTick != long.MinValue)
-            {
-                long dt = nowMs - lastTick;
-                if (dt >= 60_000)
-                {
-                    running = 0.0;
-                }
-                else if (dt > 0)
-                {
-                    running *= Math.Pow(0.5, dt / WheelDecayHalfLifeMs);
-                }
-            }
-
-            lastTick = nowMs;
-            running += wheelDelta;
+            AccumulateDecaying(ref running, ref lastTick, wheelDelta, nowMs);
             if (Math.Abs(running) < WheelTriggerThreshold)
             {
                 return false;
             }
 
-            ResetWheelTotals(state);
+            ResetScrollTotals(state);
             state.LastTriggeredTickMs = nowMs;
             return true;
+        }
+    }
+
+    /// <summary>
+    /// Assembles logical contact frames from both parallel and serial/hybrid Windows Precision Touchpad HID
+    /// reports (UsagePage 0x0D / Usage 0x05) and triggers when two confident fingers pan/scroll in the same
+    /// direction past <see cref="TouchpadScrollThresholdNormalized"/>. Rejects 1-finger cursor movement,
+    /// 3+ finger desktop gestures, two-finger taps, back-and-forth micro-jitter, and symmetric pinch-to-zoom.
+    /// </summary>
+    public bool EvaluateTouchpadPacket(
+        IntPtr deviceHandle,
+        IntPtr targetRootHwnd,
+        int reportedContactCount,
+        uint scanTime,
+        IReadOnlyList<TouchpadContactSample> packetContacts,
+        long nowMs) =>
+        EvaluateTouchpadPacket(
+            deviceHandle,
+            reportedContactCount,
+            scanTime,
+            packetContacts,
+            nowMs,
+            resolveTargetWindow: () => targetRootHwnd) != IntPtr.Zero;
+
+    /// <summary>
+    /// Evaluates a Precision Touchpad HID packet and invokes <paramref name="resolveTargetWindow"/> ONLY when
+    /// a two-finger movement frame completes, returning the scrolled tracked root HWND (or <see cref="IntPtr.Zero"/>).
+    /// </summary>
+    public IntPtr EvaluateTouchpadPacket(
+        IntPtr deviceHandle,
+        int reportedContactCount,
+        uint scanTime,
+        IReadOnlyList<TouchpadContactSample> packetContacts,
+        long nowMs,
+        Func<IntPtr> resolveTargetWindow)
+    {
+        if (packetContacts is null || packetContacts.Count == 0)
+        {
+            return IntPtr.Zero;
+        }
+
+        double dCentroidX = 0.0;
+        double dCentroidY = 0.0;
+        bool hasTwoFingerPanDelta = false;
+
+        lock (_sync)
+        {
+            if (!_touchpads.TryGetValue(deviceHandle, out TouchpadDeviceState? dev))
+            {
+                dev = new TouchpadDeviceState();
+                _touchpads[deviceHandle] = dev;
+            }
+
+            if (reportedContactCount > 0)
+            {
+                dev.PendingContacts.Clear();
+                dev.ExpectedContactCount = reportedContactCount;
+                dev.FrameScanTime = scanTime;
+            }
+            else if (dev.ExpectedContactCount <= 0)
+            {
+                // Orphan continuation packet with no active frame: if fingers lifted, reset gesture tracking.
+                bool anyTip = false;
+                foreach (var c in packetContacts)
+                {
+                    if (c.TipDown)
+                    {
+                        anyTip = true;
+                        break;
+                    }
+                }
+
+                if (!anyTip)
+                {
+                    dev.PrevTwoFingers = null;
+                }
+
+                return IntPtr.Zero;
+            }
+            else if (dev.FrameScanTime != 0 && scanTime != 0 && scanTime != dev.FrameScanTime)
+            {
+                // Stale/out-of-order continuation packet from another scan frame.
+                dev.PendingContacts.Clear();
+                dev.ExpectedContactCount = 0;
+                return IntPtr.Zero;
+            }
+
+            int remaining = dev.ExpectedContactCount - dev.PendingContacts.Count;
+            int toTake = Math.Min(packetContacts.Count, Math.Max(0, remaining));
+            for (int i = 0; i < toTake; i++)
+            {
+                dev.PendingContacts.Add(packetContacts[i]);
+            }
+
+            if (dev.PendingContacts.Count < dev.ExpectedContactCount)
+            {
+                // Waiting for continuation packet(s) in serial/hybrid HID mode (e.g. ELAN Precision Touchpad).
+                return IntPtr.Zero;
+            }
+
+            // Logical frame complete — filter to confident, touching contacts.
+            TouchpadContactSample active0 = default;
+            TouchpadContactSample active1 = default;
+            int activeCount = 0;
+            for (int i = 0; i < dev.PendingContacts.Count; i++)
+            {
+                TouchpadContactSample c = dev.PendingContacts[i];
+                if (!c.TipDown || !c.Confident)
+                {
+                    continue;
+                }
+
+                if (activeCount == 0)
+                {
+                    active0 = c;
+                }
+                else if (activeCount == 1)
+                {
+                    active1 = c;
+                }
+
+                activeCount++;
+            }
+
+            dev.PendingContacts.Clear();
+            dev.ExpectedContactCount = 0;
+
+            if (activeCount != 2)
+            {
+                dev.PrevTwoFingers = null;
+                return IntPtr.Zero;
+            }
+
+            if (dev.PrevTwoFingers is { } prev
+                && (nowMs - prev.TickMs) >= 0
+                && (nowMs - prev.TickMs) <= TouchpadPairMaxGapMs)
+            {
+                bool matchedDirect = prev.First.ContactId == active0.ContactId && prev.Second.ContactId == active1.ContactId;
+                bool matchedSwapped = !matchedDirect && prev.First.ContactId == active1.ContactId && prev.Second.ContactId == active0.ContactId;
+
+                if (matchedDirect || matchedSwapped)
+                {
+                    TouchpadContactSample p0 = matchedDirect ? prev.First : prev.Second;
+                    TouchpadContactSample p1 = matchedDirect ? prev.Second : prev.First;
+
+                    double prevCx = (p0.NormalizedX + p1.NormalizedX) * 0.5;
+                    double prevCy = (p0.NormalizedY + p1.NormalizedY) * 0.5;
+                    double curCx = (active0.NormalizedX + active1.NormalizedX) * 0.5;
+                    double curCy = (active0.NormalizedY + active1.NormalizedY) * 0.5;
+
+                    dCentroidX = curCx - prevCx;
+                    dCentroidY = curCy - prevCy;
+
+                    double prevSpread = double.Hypot(p1.NormalizedX - p0.NormalizedX, p1.NormalizedY - p0.NormalizedY);
+                    double curSpread = double.Hypot(active1.NormalizedX - active0.NormalizedX, active1.NormalizedY - active0.NormalizedY);
+                    double dSpread = Math.Abs(curSpread - prevSpread);
+                    double centroidMove = double.Hypot(dCentroidX, dCentroidY);
+
+                    // Reject pure symmetric pinch-to-zoom where finger spacing changes while centroid barely moves.
+                    if (centroidMove > 0.0 && centroidMove >= dSpread * 0.75)
+                    {
+                        hasTwoFingerPanDelta = true;
+                    }
+                }
+            }
+
+            dev.PrevTwoFingers = (active0, active1, nowMs);
+        }
+
+        if (!hasTwoFingerPanDelta)
+        {
+            return IntPtr.Zero;
+        }
+
+        IntPtr targetRootHwnd = resolveTargetWindow();
+        if (targetRootHwnd == IntPtr.Zero)
+        {
+            return IntPtr.Zero;
+        }
+
+        lock (_sync)
+        {
+            WindowScrollState state = GetOrCreate(targetRootHwnd);
+            if (IsInCooldown(state, nowMs))
+            {
+                return IntPtr.Zero;
+            }
+
+            AccumulateDecaying(ref state.SignedTouchpadX, ref state.LastTouchpadXTickMs, dCentroidX, nowMs);
+            AccumulateDecaying(ref state.SignedTouchpadY, ref state.LastTouchpadYTickMs, dCentroidY, nowMs);
+
+            if (Math.Abs(state.SignedTouchpadX) < TouchpadScrollThresholdNormalized
+                && Math.Abs(state.SignedTouchpadY) < TouchpadScrollThresholdNormalized)
+            {
+                return IntPtr.Zero;
+            }
+
+            ResetScrollTotals(state);
+            state.LastTriggeredTickMs = nowMs;
+            return targetRootHwnd;
         }
     }
 
@@ -340,8 +552,28 @@ public sealed class ScrollDismissPolicy
         lock (_sync)
         {
             _states.Clear();
+            _touchpads.Clear();
             SetPendingDragLocked(null);
         }
+    }
+
+    private static void AccumulateDecaying(ref double running, ref long lastTick, double delta, long nowMs)
+    {
+        if (running != 0.0 && lastTick != long.MinValue)
+        {
+            long dt = nowMs - lastTick;
+            if (dt >= 60_000)
+            {
+                running = 0.0;
+            }
+            else if (dt > 0)
+            {
+                running *= Math.Pow(0.5, dt / WheelDecayHalfLifeMs);
+            }
+        }
+
+        lastTick = nowMs;
+        running += delta;
     }
 
     private void SetPendingDragLocked(PendingScrollbarDrag? drag)
@@ -366,17 +598,21 @@ public sealed class ScrollDismissPolicy
             return false;
         }
 
-        ResetWheelTotals(state);
+        ResetScrollTotals(state);
         state.LastTriggeredTickMs = nowMs;
         return true;
     }
 
-    private static void ResetWheelTotals(WindowScrollState state)
+    private static void ResetScrollTotals(WindowScrollState state)
     {
         state.SignedVerticalWheel = 0.0;
         state.LastVerticalWheelTickMs = long.MinValue;
         state.SignedHorizontalWheel = 0.0;
         state.LastHorizontalWheelTickMs = long.MinValue;
+        state.SignedTouchpadX = 0.0;
+        state.LastTouchpadXTickMs = long.MinValue;
+        state.SignedTouchpadY = 0.0;
+        state.LastTouchpadYTickMs = long.MinValue;
     }
 
     private WindowScrollState GetOrCreate(IntPtr rootHwnd)
@@ -400,22 +636,75 @@ public sealed class ScrollDismissPolicy
 }
 
 /// <summary>
-/// On-demand low-level mouse hook (WH_MOUSE_LL) running on its own dedicated Win32 message-loop thread
-/// ONLY while anchored model-drawn annotations are pinned on screen. Keeps the system cursor completely
-/// decoupled from WPF UI-thread stalls, detects wheel/touchpad scrolls and live scrollbar-band clicks/drags
-/// without intercepting input, and coordinates with PageUp/PageDown and WinEvent OBJID_VSCROLL/OBJID_HSCROLL.
+/// On-demand scroll detector running on its own dedicated Win32 message-loop thread ONLY while anchored
+/// model-drawn annotations are pinned on screen. Combines:
+/// 1) WH_MOUSE_LL for mouse wheel / legacy touchpad wheel and live DPI-scaled scrollbar-band clicks & drags.
+/// 2) Message-only Raw Input (RIDEV_INPUTSINK on HID Digitizer Touch Pad 0x0D/0x05) so two-finger
+///    Windows Precision Touchpad scrolling is caught even on DirectManipulation apps (Edge, Chrome, PDFs)
+///    where Windows never synthesizes WM_MOUSEWHEEL.
+/// 3) PageUp/PageDown (via KillSwitchService + AgentController) and WinEvent OBJID_VSCROLL/OBJID_HSCROLL.
 /// </summary>
 public sealed class ScrollDismissTracker : IDisposable
 {
+    private readonly record struct FingerLinkCap(
+        ushort LinkCollection,
+        int XMin,
+        int XMax,
+        int YMin,
+        int YMax,
+        bool HasTipSwitch,
+        bool HasConfidence);
+
+    private sealed class TouchpadDeviceCaps : IDisposable
+    {
+        public IntPtr PreparsedData { get; }
+        public byte ReportId { get; }
+        public ushort InputReportByteLength { get; }
+        public bool HasContactCount { get; }
+        public bool HasScanTime { get; }
+        public IReadOnlyList<FingerLinkCap> Fingers { get; }
+
+        public TouchpadDeviceCaps(
+            IntPtr preparsedData,
+            byte reportId,
+            ushort inputReportByteLength,
+            bool hasContactCount,
+            bool hasScanTime,
+            IReadOnlyList<FingerLinkCap> fingers)
+        {
+            PreparsedData = preparsedData;
+            ReportId = reportId;
+            InputReportByteLength = inputReportByteLength;
+            HasContactCount = hasContactCount;
+            HasScanTime = hasScanTime;
+            Fingers = fingers;
+        }
+
+        public void Dispose()
+        {
+            if (PreparsedData != IntPtr.Zero)
+            {
+                Marshal.FreeHGlobal(PreparsedData);
+            }
+        }
+    }
+
     private readonly object _lifecycleLock = new();
     private readonly NativeMethods.LowLevelMouseProc _mouseProc;
+    private readonly NativeMethods.WndProcDelegate _rawInputWndProc;
     private readonly Func<IntPtr, bool> _isTrackedWindow;
     private readonly Action<IntPtr> _onWindowScrolled;
     private readonly ScrollDismissPolicy _policy = new();
+    private readonly Dictionary<IntPtr, TouchpadDeviceCaps?> _touchpadCapsCache = new();
+    private readonly List<TouchpadContactSample> _reusableContacts = new(5);
+    private readonly ushort[] _reusableUsageBuf = new ushort[16];
+    private IntPtr _rawInputBuffer = IntPtr.Zero;
+    private uint _rawInputBufferSize;
     private Thread? _hookThread;
     private int _hookThreadId;
     private int _hookGeneration;
     private IntPtr _mouseHook = IntPtr.Zero;
+    private int _rawInputRegistered;
     private bool _disposed;
 
     public ScrollDismissTracker(Func<IntPtr, bool> isTrackedWindow, Action<IntPtr> onWindowScrolled)
@@ -423,14 +712,16 @@ public sealed class ScrollDismissTracker : IDisposable
         _isTrackedWindow = isTrackedWindow;
         _onWindowScrolled = onWindowScrolled;
         _mouseProc = MouseHookCallback;
+        _rawInputWndProc = RawInputWndProc;
     }
 
     public bool IsHookInstalled => Volatile.Read(ref _mouseHook) != IntPtr.Zero;
     internal uint HookThreadId => unchecked((uint)Volatile.Read(ref _hookThreadId));
+    internal bool IsTouchpadRawInputRegistered => Volatile.Read(ref _rawInputRegistered) != 0;
 
     /// <summary>
-    /// Starts or stops the dedicated WH_MOUSE_LL hook thread. Safe to call from any thread (including WPF UI thread);
-    /// the hook callback never blocks on WPF so joining the hook thread during deactivation cannot deadlock.
+    /// Starts or stops the dedicated WH_MOUSE_LL + Precision Touchpad Raw Input thread.
+    /// Safe to call from any thread (including WPF UI thread); callbacks never block on WPF.
     /// </summary>
     public void SetActive(bool active)
     {
@@ -553,6 +844,11 @@ public sealed class ScrollDismissTracker : IDisposable
     private void RunHookMessageLoop(int generation, TaskCompletionSource<bool> ready)
     {
         IntPtr hook = IntPtr.Zero;
+        IntPtr hMod = IntPtr.Zero;
+        IntPtr rawInputHwnd = IntPtr.Zero;
+        string? className = null;
+        bool registeredRawInput = false;
+
         try
         {
             if (_disposed || Volatile.Read(ref _hookGeneration) != generation)
@@ -568,9 +864,17 @@ public sealed class ScrollDismissTracker : IDisposable
 
             using var proc = Process.GetCurrentProcess();
             using var mod = proc.MainModule;
-            IntPtr hMod = NativeMethods.GetModuleHandle(mod?.ModuleName);
+            hMod = NativeMethods.GetModuleHandle(mod?.ModuleName);
             hook = NativeMethods.SetWindowsHookEx(NativeMethods.WH_MOUSE_LL, _mouseProc, hMod, 0);
             Volatile.Write(ref _mouseHook, hook);
+
+            // Create a message-only window on this same hook thread to receive Precision Touchpad Raw Input
+            // (DirectManipulation apps like Edge/Chrome consume two-finger touchpad scrolls without sending WM_MOUSEWHEEL).
+            if (hook != IntPtr.Zero)
+            {
+                (rawInputHwnd, className, registeredRawInput) = TryInstallTouchpadRawInput(hMod);
+                Volatile.Write(ref _rawInputRegistered, registeredRawInput ? 1 : 0);
+            }
 
             ready.TrySetResult(hook != IntPtr.Zero);
             if (hook == IntPtr.Zero || _disposed || Volatile.Read(ref _hookGeneration) != generation)
@@ -592,6 +896,35 @@ public sealed class ScrollDismissTracker : IDisposable
         }
         finally
         {
+            if (registeredRawInput)
+            {
+                var remove = new[]
+                {
+                    new NativeMethods.RAWINPUTDEVICE
+                    {
+                        usUsagePage = NativeMethods.HID_USAGE_PAGE_DIGITIZER,
+                        usUsage = NativeMethods.HID_USAGE_DIGITIZER_TOUCH_PAD,
+                        dwFlags = NativeMethods.RIDEV_REMOVE,
+                        hwndTarget = IntPtr.Zero
+                    }
+                };
+                NativeMethods.RegisterRawInputDevices(remove, 1, (uint)Marshal.SizeOf<NativeMethods.RAWINPUTDEVICE>());
+            }
+
+            Volatile.Write(ref _rawInputRegistered, 0);
+
+            if (rawInputHwnd != IntPtr.Zero)
+            {
+                NativeMethods.DestroyWindow(rawInputHwnd);
+            }
+
+            if (className is not null)
+            {
+                NativeMethods.UnregisterClass(className, hMod);
+            }
+
+            ReleaseHookThreadNativeBuffers();
+
             if (hook != IntPtr.Zero)
             {
                 NativeMethods.UnhookWindowsHookEx(hook);
@@ -600,6 +933,463 @@ public sealed class ScrollDismissTracker : IDisposable
             Volatile.Write(ref _mouseHook, IntPtr.Zero);
             Volatile.Write(ref _hookThreadId, 0);
             ready.TrySetResult(false);
+        }
+    }
+
+    private (IntPtr Hwnd, string? ClassName, bool Registered) TryInstallTouchpadRawInput(IntPtr hMod)
+    {
+        try
+        {
+            string className = $"NavigatorPtpScroll_{Guid.NewGuid():N}";
+            var wc = new NativeMethods.WNDCLASSEX
+            {
+                cbSize = (uint)Marshal.SizeOf<NativeMethods.WNDCLASSEX>(),
+                lpfnWndProc = Marshal.GetFunctionPointerForDelegate(_rawInputWndProc),
+                hInstance = hMod,
+                lpszClassName = className
+            };
+
+            if (NativeMethods.RegisterClassEx(ref wc) == 0)
+            {
+                return (IntPtr.Zero, null, false);
+            }
+
+            IntPtr hwnd = NativeMethods.CreateWindowEx(
+                0,
+                className,
+                string.Empty,
+                0,
+                0,
+                0,
+                0,
+                0,
+                NativeMethods.HWND_MESSAGE,
+                IntPtr.Zero,
+                hMod,
+                IntPtr.Zero);
+
+            if (hwnd == IntPtr.Zero)
+            {
+                NativeMethods.UnregisterClass(className, hMod);
+                return (IntPtr.Zero, null, false);
+            }
+
+            var rid = new[]
+            {
+                new NativeMethods.RAWINPUTDEVICE
+                {
+                    usUsagePage = NativeMethods.HID_USAGE_PAGE_DIGITIZER,
+                    usUsage = NativeMethods.HID_USAGE_DIGITIZER_TOUCH_PAD,
+                    dwFlags = NativeMethods.RIDEV_INPUTSINK,
+                    hwndTarget = hwnd
+                }
+            };
+
+            bool ok = NativeMethods.RegisterRawInputDevices(rid, 1, (uint)Marshal.SizeOf<NativeMethods.RAWINPUTDEVICE>());
+            if (!ok)
+            {
+                NativeMethods.DestroyWindow(hwnd);
+                NativeMethods.UnregisterClass(className, hMod);
+                return (IntPtr.Zero, null, false);
+            }
+
+            return (hwnd, className, true);
+        }
+        catch
+        {
+            return (IntPtr.Zero, null, false);
+        }
+    }
+
+    private void ReleaseHookThreadNativeBuffers()
+    {
+        foreach (TouchpadDeviceCaps? caps in _touchpadCapsCache.Values)
+        {
+            caps?.Dispose();
+        }
+        _touchpadCapsCache.Clear();
+
+        if (_rawInputBuffer != IntPtr.Zero)
+        {
+            Marshal.FreeHGlobal(_rawInputBuffer);
+            _rawInputBuffer = IntPtr.Zero;
+            _rawInputBufferSize = 0;
+        }
+    }
+
+    private IntPtr RawInputWndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
+    {
+        if (msg == NativeMethods.WM_INPUT && !_disposed)
+        {
+            try
+            {
+                ProcessRawInputMessage(lParam);
+            }
+            catch
+            {
+                // Never throw across native WndProc boundaries.
+            }
+        }
+
+        return NativeMethods.DefWindowProc(hWnd, msg, wParam, lParam);
+    }
+
+    private void ProcessRawInputMessage(IntPtr hRawInput)
+    {
+        uint headerSize = (uint)Marshal.SizeOf<NativeMethods.RAWINPUTHEADER>();
+        uint size = 0;
+        if (NativeMethods.GetRawInputData(hRawInput, NativeMethods.RID_INPUT, IntPtr.Zero, ref size, headerSize) != 0
+            || size < headerSize + 8
+            || size > 65536)
+        {
+            return;
+        }
+
+        if (_rawInputBuffer == IntPtr.Zero || _rawInputBufferSize < size)
+        {
+            if (_rawInputBuffer != IntPtr.Zero)
+            {
+                Marshal.FreeHGlobal(_rawInputBuffer);
+            }
+
+            _rawInputBuffer = Marshal.AllocHGlobal((int)size);
+            _rawInputBufferSize = size;
+        }
+
+        uint bytesRead = NativeMethods.GetRawInputData(hRawInput, NativeMethods.RID_INPUT, _rawInputBuffer, ref size, headerSize);
+        if (bytesRead == unchecked((uint)-1) || bytesRead < headerSize + 8)
+        {
+            return;
+        }
+
+        var header = Marshal.PtrToStructure<NativeMethods.RAWINPUTHEADER>(_rawInputBuffer);
+        if (header.dwType != NativeMethods.RIM_TYPEHID || header.hDevice == IntPtr.Zero)
+        {
+            return;
+        }
+
+        TouchpadDeviceCaps? caps = GetOrLoadTouchpadCaps(header.hDevice);
+        if (caps is null || caps.Fingers.Count == 0)
+        {
+            return;
+        }
+
+        int dwSizeHid = Marshal.ReadInt32(_rawInputBuffer, (int)headerSize);
+        int dwCount = Marshal.ReadInt32(_rawInputBuffer, (int)headerSize + 4);
+        if (dwSizeHid <= 0 || dwCount <= 0 || (long)headerSize + 8 + (long)dwSizeHid * dwCount > bytesRead)
+        {
+            return;
+        }
+
+        long nowMs = Environment.TickCount64;
+        for (int r = 0; r < dwCount; r++)
+        {
+            IntPtr reportPtr = IntPtr.Add(_rawInputBuffer, (int)headerSize + 8 + r * dwSizeHid);
+            if (caps.ReportId != 0 && Marshal.ReadByte(reportPtr) != caps.ReportId)
+            {
+                continue;
+            }
+
+            int contactCount = 0;
+            if (caps.HasContactCount
+                && NativeMethods.HidP_GetUsageValue(
+                    NativeMethods.HIDP_INPUT,
+                    NativeMethods.HID_USAGE_PAGE_DIGITIZER,
+                    0,
+                    NativeMethods.HID_USAGE_DIGITIZER_CONTACT_COUNT,
+                    out uint cc,
+                    caps.PreparsedData,
+                    reportPtr,
+                    (uint)dwSizeHid) == NativeMethods.HIDP_STATUS_SUCCESS)
+            {
+                contactCount = (int)cc;
+            }
+
+            uint scanTime = 0;
+            if (caps.HasScanTime)
+            {
+                NativeMethods.HidP_GetUsageValue(
+                    NativeMethods.HIDP_INPUT,
+                    NativeMethods.HID_USAGE_PAGE_DIGITIZER,
+                    0,
+                    NativeMethods.HID_USAGE_DIGITIZER_SCAN_TIME,
+                    out scanTime,
+                    caps.PreparsedData,
+                    reportPtr,
+                    (uint)dwSizeHid);
+            }
+
+            _reusableContacts.Clear();
+            for (int f = 0; f < caps.Fingers.Count; f++)
+            {
+                FingerLinkCap fc = caps.Fingers[f];
+                if (NativeMethods.HidP_GetUsageValue(
+                        NativeMethods.HIDP_INPUT,
+                        NativeMethods.HID_USAGE_PAGE_DIGITIZER,
+                        fc.LinkCollection,
+                        NativeMethods.HID_USAGE_DIGITIZER_CONTACT_ID,
+                        out uint contactId,
+                        caps.PreparsedData,
+                        reportPtr,
+                        (uint)dwSizeHid) != NativeMethods.HIDP_STATUS_SUCCESS)
+                {
+                    continue;
+                }
+
+                if (NativeMethods.HidP_GetUsageValue(
+                        NativeMethods.HIDP_INPUT,
+                        NativeMethods.HID_USAGE_PAGE_GENERIC,
+                        fc.LinkCollection,
+                        NativeMethods.HID_USAGE_GENERIC_X,
+                        out uint rawX,
+                        caps.PreparsedData,
+                        reportPtr,
+                        (uint)dwSizeHid) != NativeMethods.HIDP_STATUS_SUCCESS)
+                {
+                    continue;
+                }
+
+                if (NativeMethods.HidP_GetUsageValue(
+                        NativeMethods.HIDP_INPUT,
+                        NativeMethods.HID_USAGE_PAGE_GENERIC,
+                        fc.LinkCollection,
+                        NativeMethods.HID_USAGE_GENERIC_Y,
+                        out uint rawY,
+                        caps.PreparsedData,
+                        reportPtr,
+                        (uint)dwSizeHid) != NativeMethods.HIDP_STATUS_SUCCESS)
+                {
+                    continue;
+                }
+
+                bool tipDown = !fc.HasTipSwitch;
+                bool confident = !fc.HasConfidence;
+                if (fc.HasTipSwitch || fc.HasConfidence)
+                {
+                    uint usageLen = (uint)_reusableUsageBuf.Length;
+                    if (NativeMethods.HidP_GetUsages(
+                            NativeMethods.HIDP_INPUT,
+                            NativeMethods.HID_USAGE_PAGE_DIGITIZER,
+                            fc.LinkCollection,
+                            _reusableUsageBuf,
+                            ref usageLen,
+                            caps.PreparsedData,
+                            reportPtr,
+                            (uint)dwSizeHid) == NativeMethods.HIDP_STATUS_SUCCESS)
+                    {
+                        for (int u = 0; u < usageLen; u++)
+                        {
+                            if (_reusableUsageBuf[u] == NativeMethods.HID_USAGE_DIGITIZER_TIP_SWITCH)
+                            {
+                                tipDown = true;
+                            }
+                            else if (_reusableUsageBuf[u] == NativeMethods.HID_USAGE_DIGITIZER_CONFIDENCE)
+                            {
+                                confident = true;
+                            }
+                        }
+                    }
+                }
+
+                double normX = Math.Clamp(((double)rawX - fc.XMin) / (fc.XMax - fc.XMin), 0.0, 1.0);
+                double normY = Math.Clamp(((double)rawY - fc.YMin) / (fc.YMax - fc.YMin), 0.0, 1.0);
+                _reusableContacts.Add(new TouchpadContactSample((int)contactId, normX, normY, tipDown, confident));
+            }
+
+            if (_reusableContacts.Count == 0)
+            {
+                continue;
+            }
+
+            int effectiveContactCount = caps.HasContactCount ? contactCount : _reusableContacts.Count;
+            IntPtr scrolledRoot = _policy.EvaluateTouchpadPacket(
+                header.hDevice,
+                effectiveContactCount,
+                scanTime,
+                _reusableContacts,
+                nowMs,
+                ResolveTrackedWindowUnderCursor);
+
+            if (scrolledRoot != IntPtr.Zero)
+            {
+                DispatchScrollDetected(scrolledRoot);
+            }
+        }
+    }
+
+    private IntPtr ResolveTrackedWindowUnderCursor()
+    {
+        if (!NativeMethods.GetCursorPos(out NativeMethods.POINT pt))
+        {
+            return IntPtr.Zero;
+        }
+
+        IntPtr hit = NativeMethods.WindowFromPoint(pt);
+        IntPtr root = hit != IntPtr.Zero ? NativeMethods.GetRootWindow(hit) : IntPtr.Zero;
+        return root != IntPtr.Zero && _isTrackedWindow(root) ? root : IntPtr.Zero;
+    }
+
+    private TouchpadDeviceCaps? GetOrLoadTouchpadCaps(IntPtr hDevice)
+    {
+        if (_touchpadCapsCache.TryGetValue(hDevice, out TouchpadDeviceCaps? cached))
+        {
+            return cached;
+        }
+
+        TouchpadDeviceCaps? loaded = LoadTouchpadCaps(hDevice);
+        _touchpadCapsCache[hDevice] = loaded;
+        return loaded;
+    }
+
+    private static TouchpadDeviceCaps? LoadTouchpadCaps(IntPtr hDevice)
+    {
+        uint ppSize = 0;
+        if (NativeMethods.GetRawInputDeviceInfo(hDevice, NativeMethods.RIDI_PREPARSEDDATA, IntPtr.Zero, ref ppSize) != 0
+            || ppSize == 0
+            || ppSize > 262144)
+        {
+            return null;
+        }
+
+        IntPtr pp = Marshal.AllocHGlobal((int)ppSize);
+        bool ownershipTransferred = false;
+        try
+        {
+            if (NativeMethods.GetRawInputDeviceInfo(hDevice, NativeMethods.RIDI_PREPARSEDDATA, pp, ref ppSize) == unchecked((uint)-1))
+            {
+                return null;
+            }
+
+            if (NativeMethods.HidP_GetCaps(pp, out NativeMethods.HIDP_CAPS hidCaps) != NativeMethods.HIDP_STATUS_SUCCESS
+                || hidCaps.UsagePage != NativeMethods.HID_USAGE_PAGE_DIGITIZER
+                || hidCaps.Usage != NativeMethods.HID_USAGE_DIGITIZER_TOUCH_PAD
+                || hidCaps.NumberInputValueCaps == 0)
+            {
+                return null;
+            }
+
+            ushort vcLen = hidCaps.NumberInputValueCaps;
+            var valueCaps = new NativeMethods.HIDP_VALUE_CAPS[vcLen];
+            if (NativeMethods.HidP_GetValueCaps(NativeMethods.HIDP_INPUT, valueCaps, ref vcLen, pp) != NativeMethods.HIDP_STATUS_SUCCESS)
+            {
+                return null;
+            }
+
+            var buttonCaps = Array.Empty<NativeMethods.HIDP_BUTTON_CAPS>();
+            if (hidCaps.NumberInputButtonCaps > 0)
+            {
+                ushort bcLen = hidCaps.NumberInputButtonCaps;
+                buttonCaps = new NativeMethods.HIDP_BUTTON_CAPS[bcLen];
+                if (NativeMethods.HidP_GetButtonCaps(NativeMethods.HIDP_INPUT, buttonCaps, ref bcLen, pp) != NativeMethods.HIDP_STATUS_SUCCESS)
+                {
+                    buttonCaps = Array.Empty<NativeMethods.HIDP_BUTTON_CAPS>();
+                }
+            }
+
+            bool hasContactCount = false;
+            bool hasScanTime = false;
+            byte reportId = 0;
+
+            var fingerBuilders = new SortedDictionary<ushort, (bool HasId, int XMin, int XMax, bool HasX, int YMin, int YMax, bool HasY, bool HasTip, bool HasConf)>();
+
+            for (int i = 0; i < vcLen; i++)
+            {
+                var vc = valueCaps[i];
+                if (vc.IsRange)
+                {
+                    continue;
+                }
+
+                if (vc.LinkCollection == 0 && vc.UsagePage == NativeMethods.HID_USAGE_PAGE_DIGITIZER)
+                {
+                    if (vc.UsageMin == NativeMethods.HID_USAGE_DIGITIZER_CONTACT_COUNT)
+                    {
+                        hasContactCount = true;
+                        if (reportId == 0 && vc.ReportID != 0)
+                        {
+                            reportId = vc.ReportID;
+                        }
+                    }
+                    else if (vc.UsageMin == NativeMethods.HID_USAGE_DIGITIZER_SCAN_TIME)
+                    {
+                        hasScanTime = true;
+                    }
+                }
+                else if (vc.LinkUsagePage == NativeMethods.HID_USAGE_PAGE_DIGITIZER
+                         && vc.LinkUsage == NativeMethods.HID_USAGE_DIGITIZER_FINGER)
+                {
+                    if (reportId == 0 && vc.ReportID != 0)
+                    {
+                        reportId = vc.ReportID;
+                    }
+
+                    fingerBuilders.TryGetValue(vc.LinkCollection, out var cur);
+                    if (vc.UsagePage == NativeMethods.HID_USAGE_PAGE_DIGITIZER && vc.UsageMin == NativeMethods.HID_USAGE_DIGITIZER_CONTACT_ID)
+                    {
+                        cur.HasId = true;
+                    }
+                    else if (vc.UsagePage == NativeMethods.HID_USAGE_PAGE_GENERIC && vc.UsageMin == NativeMethods.HID_USAGE_GENERIC_X && vc.LogicalMax > vc.LogicalMin)
+                    {
+                        cur.XMin = vc.LogicalMin;
+                        cur.XMax = vc.LogicalMax;
+                        cur.HasX = true;
+                    }
+                    else if (vc.UsagePage == NativeMethods.HID_USAGE_PAGE_GENERIC && vc.UsageMin == NativeMethods.HID_USAGE_GENERIC_Y && vc.LogicalMax > vc.LogicalMin)
+                    {
+                        cur.YMin = vc.LogicalMin;
+                        cur.YMax = vc.LogicalMax;
+                        cur.HasY = true;
+                    }
+
+                    fingerBuilders[vc.LinkCollection] = cur;
+                }
+            }
+
+            foreach (var bc in buttonCaps)
+            {
+                if (bc.IsRange || bc.UsagePage != NativeMethods.HID_USAGE_PAGE_DIGITIZER)
+                {
+                    continue;
+                }
+
+                if (fingerBuilders.TryGetValue(bc.LinkCollection, out var cur))
+                {
+                    if (bc.UsageMin == NativeMethods.HID_USAGE_DIGITIZER_TIP_SWITCH)
+                    {
+                        cur.HasTip = true;
+                    }
+                    else if (bc.UsageMin == NativeMethods.HID_USAGE_DIGITIZER_CONFIDENCE)
+                    {
+                        cur.HasConf = true;
+                    }
+
+                    fingerBuilders[bc.LinkCollection] = cur;
+                }
+            }
+
+            var fingers = new List<FingerLinkCap>(fingerBuilders.Count);
+            foreach (var (lc, b) in fingerBuilders)
+            {
+                if (b.HasId && b.HasX && b.HasY)
+                {
+                    fingers.Add(new FingerLinkCap(lc, b.XMin, b.XMax, b.YMin, b.YMax, b.HasTip, b.HasConf));
+                }
+            }
+
+            if (fingers.Count == 0)
+            {
+                return null;
+            }
+
+            ownershipTransferred = true;
+            return new TouchpadDeviceCaps(pp, reportId, hidCaps.InputReportByteLength, hasContactCount, hasScanTime, fingers);
+        }
+        finally
+        {
+            if (!ownershipTransferred)
+            {
+                Marshal.FreeHGlobal(pp);
+            }
         }
     }
 
@@ -678,7 +1468,7 @@ public sealed class ScrollDismissTracker : IDisposable
 
     private void DispatchScrollDetected(IntPtr rootHwnd)
     {
-        // Always dispatch off the critical WH_MOUSE_LL callback thread so UI work can never stall mouse input.
+        // Always dispatch off the critical WH_MOUSE_LL / Raw Input hook thread so UI work can never stall mouse input.
         ThreadPool.UnsafeQueueUserWorkItem(state =>
         {
             if (_disposed)

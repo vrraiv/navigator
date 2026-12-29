@@ -227,6 +227,60 @@ public sealed class Phase5ScrollDismissTests
     }
 
     [Fact]
+    public void ScrollDismissPolicy_PrecisionTouchpadSerialAndParallelTwoFingerScrollFadesWhileIgnoringTapsPinchAndOneFinger()
+    {
+        var policy = new ScrollDismissPolicy();
+        IntPtr devSerial = new(0x7001);
+        IntPtr devParallel = new(0x7002);
+
+        // 1. One-finger pointer movement never triggers (nor invokes target window lookup).
+        int resolveCalls = 0;
+        IntPtr ResolveA() { resolveCalls++; return WinA; }
+        Assert.Equal(IntPtr.Zero, policy.EvaluateTouchpadPacket(devSerial, 1, 100, [new(0, 0.30, 0.30, true, true)], 1000, ResolveA));
+        Assert.Equal(IntPtr.Zero, policy.EvaluateTouchpadPacket(devSerial, 1, 180, [new(0, 0.30, 0.60, true, true)], 1010, ResolveA));
+        Assert.Equal(0, resolveCalls);
+
+        // 2. Serial/hybrid Precision Touchpad (like ELAN1201: ContactCount=2 on packet 1, ContactCount=0 on packet 2):
+        // Frame 1 establishes 2 fingers at Y=0.30.
+        Assert.False(policy.EvaluateTouchpadPacket(devSerial, WinA, 2, 200, [new(0, 0.35, 0.30, true, true)], 2000));
+        Assert.False(policy.EvaluateTouchpadPacket(devSerial, WinA, 0, 200, [new(1, 0.55, 0.30, true, true)], 2000));
+        // Frame 2 moves both fingers down +0.020 (< 0.035 threshold).
+        Assert.False(policy.EvaluateTouchpadPacket(devSerial, WinA, 2, 280, [new(0, 0.35, 0.32, true, true)], 2010));
+        Assert.False(policy.EvaluateTouchpadPacket(devSerial, WinA, 0, 280, [new(1, 0.55, 0.32, true, true)], 2010));
+        // Frame 3 moves both fingers down another +0.020 (total +0.040 >= 0.035) -> triggers WinA on packet 2!
+        Assert.False(policy.EvaluateTouchpadPacket(devSerial, WinA, 2, 360, [new(0, 0.35, 0.34, true, true)], 2020));
+        Assert.True(policy.EvaluateTouchpadPacket(devSerial, WinA, 0, 360, [new(1, 0.55, 0.34, true, true)], 2020));
+
+        // 3. Two-finger tap (tiny 0.004 settle then lift) on parallel Precision Touchpad -> ignored.
+        Assert.False(policy.EvaluateTouchpadPacket(devParallel, WinB, 2, 400, [new(0, 0.40, 0.40, true, true), new(1, 0.60, 0.40, true, true)], 3000));
+        Assert.False(policy.EvaluateTouchpadPacket(devParallel, WinB, 2, 480, [new(0, 0.402, 0.403, true, true), new(1, 0.602, 0.403, true, true)], 3010));
+        Assert.False(policy.EvaluateTouchpadPacket(devParallel, WinB, 2, 560, [new(0, 0.402, 0.403, false, true), new(1, 0.602, 0.403, false, true)], 3040));
+
+        // 4. Symmetric pinch-to-zoom (fingers spread +0.20 apart around a stationary center) -> ignored!
+        Assert.False(policy.EvaluateTouchpadPacket(devParallel, WinB, 2, 600, [new(0, 0.45, 0.50, true, true), new(1, 0.55, 0.50, true, true)], 4000));
+        Assert.False(policy.EvaluateTouchpadPacket(devParallel, WinB, 2, 680, [new(0, 0.35, 0.50, true, true), new(1, 0.65, 0.50, true, true)], 4010));
+
+        // 5. Back-and-forth two-finger wiggle (+0.02, -0.02, +0.02, -0.02) cancels out -> ignored.
+        Assert.False(policy.EvaluateTouchpadPacket(devParallel, WinB, 2, 700, [new(0, 0.40, 0.50, true, true), new(1, 0.60, 0.50, true, true)], 5000));
+        Assert.False(policy.EvaluateTouchpadPacket(devParallel, WinB, 2, 780, [new(0, 0.40, 0.52, true, true), new(1, 0.60, 0.52, true, true)], 5020));
+        Assert.False(policy.EvaluateTouchpadPacket(devParallel, WinB, 2, 860, [new(0, 0.40, 0.50, true, true), new(1, 0.60, 0.50, true, true)], 5040));
+        Assert.False(policy.EvaluateTouchpadPacket(devParallel, WinB, 2, 940, [new(0, 0.40, 0.52, true, true), new(1, 0.60, 0.52, true, true)], 5060));
+        Assert.False(policy.EvaluateTouchpadPacket(devParallel, WinB, 2, 1020, [new(0, 0.40, 0.50, true, true), new(1, 0.60, 0.50, true, true)], 5080));
+
+        // 6. Three-finger desktop swipe -> ignored (activeCount == 3 resets two-finger tracker).
+        Assert.False(policy.EvaluateTouchpadPacket(devParallel, WinB, 3, 1100, [new(0, 0.30, 0.40, true, true), new(1, 0.50, 0.40, true, true), new(2, 0.70, 0.40, true, true)], 6000));
+        Assert.False(policy.EvaluateTouchpadPacket(devParallel, WinB, 3, 1180, [new(0, 0.30, 0.70, true, true), new(1, 0.50, 0.70, true, true), new(2, 0.70, 0.70, true, true)], 6010));
+
+        // 7. Horizontal two-finger scroll on parallel touchpad -> triggers WinB cleanly!
+        Assert.False(policy.EvaluateTouchpadPacket(devParallel, WinB, 2, 1200, [new(0, 0.40, 0.50, true, true), new(1, 0.50, 0.50, true, true)], 7000));
+        Assert.True(policy.EvaluateTouchpadPacket(devParallel, WinB, 2, 1280, [new(0, 0.45, 0.50, true, true), new(1, 0.55, 0.50, true, true)], 7010));
+
+        // 8. Low-confidence palm contact is ignored.
+        Assert.False(policy.EvaluateTouchpadPacket(devParallel, WinA, 2, 1300, [new(0, 0.40, 0.50, true, true), new(1, 0.50, 0.50, true, false)], 8000));
+        Assert.False(policy.EvaluateTouchpadPacket(devParallel, WinA, 2, 1380, [new(0, 0.40, 0.70, true, true), new(1, 0.50, 0.70, true, false)], 8010));
+    }
+
+    [Fact]
     public void ModelPromptToolSchemasAndConnectorErrorsMentionScrollFade()
     {
         string sysText = ClaudeAgentClient.BuildCachedSystemBlocks(1408, 792)[0]!["text"]!.GetValue<string>();
