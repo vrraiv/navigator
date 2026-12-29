@@ -116,6 +116,7 @@ public partial class MainWindow : Window
         _killSwitch.PushToTalkPressed += OnGlobalPushToTalkPressed;
         _killSwitch.PushToTalkReleased += OnGlobalPushToTalkReleased;
         _killSwitch.ClearAnnotationsKeyPressed += OnClearAnnotationsRequested;
+        _killSwitch.ScrollKeyPressed += OnScrollKeyPressed;
 
         _overlayWindow.PersistentAnnotationCountChanged += _ => RefreshPinnedOverlayUi();
         if (_artifactPresenter is not null)
@@ -536,6 +537,21 @@ public partial class MainWindow : Window
             };
             UpdateInfoPopover(_agentController?.SessionUsage ?? TokenUsageSnapshot.Zero);
         });
+    }
+
+    private void OnScrollKeyPressed(int vkCode, bool altDown)
+    {
+        IntPtr fg = NativeMethods.GetForegroundWindow();
+        if (fg == IntPtr.Zero)
+        {
+            return;
+        }
+
+        IntPtr fgRoot = NativeMethods.GetRootWindow(fg);
+        if (fgRoot != IntPtr.Zero)
+        {
+            _overlayWindow.NotifyForegroundScrollKey(fgRoot, vkCode, altDown);
+        }
     }
 
     private void OnClearAnnotationsRequested()
@@ -1983,6 +1999,7 @@ public partial class MainWindow : Window
         _killSwitch.PushToTalkPressed -= OnGlobalPushToTalkPressed;
         _killSwitch.PushToTalkReleased -= OnGlobalPushToTalkReleased;
         _killSwitch.ClearAnnotationsKeyPressed -= OnClearAnnotationsRequested;
+        _killSwitch.ScrollKeyPressed -= OnScrollKeyPressed;
         _dismissBar.ClearRequested -= OnClearAnnotationsRequested;
         if (_settingsStore is not null)
         {

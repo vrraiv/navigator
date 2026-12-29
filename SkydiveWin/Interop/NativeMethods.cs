@@ -61,13 +61,18 @@ internal static class NativeMethods
     public const uint TOKEN_QUERY = 0x0008;
     public const int TokenElevation = 20;
 
-    // Keyboard Hook
+    // Keyboard & Mouse Hooks
     public const int WH_KEYBOARD_LL = 13;
+    public const int WH_MOUSE_LL = 14;
     public const int WM_KEYDOWN = 0x0100;
     public const int WM_KEYUP = 0x0101;
     public const int WM_SYSKEYDOWN = 0x0104;
     public const int WM_SYSKEYUP = 0x0105;
     public const uint LLKHF_INJECTED = 0x00000010;
+    public const int WM_LBUTTONDOWN = 0x0201;
+    public const int WM_MOUSEWHEEL = 0x020A;
+    public const int WM_MOUSEHWHEEL = 0x020E;
+    public const uint LLMHF_INJECTED = 0x00000001;
 
     // Virtual Keys
     public const int VK_SHIFT = 0x10;
@@ -75,6 +80,8 @@ internal static class NativeMethods
     public const int VK_MENU = 0x12; // Alt
     public const int VK_ESCAPE = 0x1B;
     public const int VK_SPACE = 0x20;
+    public const int VK_PRIOR = 0x21; // PageUp
+    public const int VK_NEXT = 0x22;  // PageDown
     public const int VK_C = 0x43;
     public const int VK_Y = 0x59;
     public const int VK_N = 0x4E;
@@ -200,11 +207,15 @@ internal static class NativeMethods
     public const uint EVENT_OBJECT_DESTROY = 0x8001;
     public const uint EVENT_OBJECT_HIDE = 0x8003;
     public const uint EVENT_OBJECT_LOCATIONCHANGE = 0x800B;
+    public const uint EVENT_OBJECT_VALUECHANGE = 0x800E;
     public const uint WINEVENT_OUTOFCONTEXT = 0x0000;
     public const int OBJID_WINDOW = 0;
+    public const int OBJID_VSCROLL = -5;
+    public const int OBJID_HSCROLL = -6;
     public const int CHILDID_SELF = 0;
 
     public delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
+    public delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
     public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
     public delegate void WinEventDelegate(
         IntPtr hWinEventHook,
@@ -271,6 +282,16 @@ internal static class NativeMethods
     {
         public uint vkCode;
         public uint scanCode;
+        public uint flags;
+        public uint time;
+        public IntPtr dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MSLLHOOKSTRUCT
+    {
+        public POINT pt;
+        public uint mouseData;
         public uint flags;
         public uint time;
         public IntPtr dwExtraInfo;
@@ -450,6 +471,9 @@ internal static class NativeMethods
 
     [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
     public static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);
+
+    [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+    public static extern IntPtr SetWindowsHookEx(int idHook, LowLevelMouseProc lpfn, IntPtr hMod, uint dwThreadId);
 
     [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
     public static extern bool UnhookWindowsHookEx(IntPtr hhk);

@@ -36,6 +36,7 @@ public sealed class KillSwitchService : IDisposable
     public event Action? PushToTalkReleased;
     public event Action<bool>? ApprovalDecisionKeyPressed;
     public event Action? ClearAnnotationsKeyPressed;
+    public event Action<int, bool>? ScrollKeyPressed;
 
     public bool IsHookInstalled => _hookId != IntPtr.Zero;
     public uint PushToTalkVirtualKey => (uint)Volatile.Read(ref _pushToTalkVk);
@@ -227,6 +228,18 @@ public sealed class KillSwitchService : IDisposable
                     else
                     {
                         uint pttVk = (uint)Volatile.Read(ref _pushToTalkVk);
+                        if (isKeyDown
+                            && Volatile.Read(ref _pinnedAnnotationsActive) == 1
+                            && (info.vkCode == NativeMethods.VK_PRIOR || info.vkCode == NativeMethods.VK_NEXT)
+                            && info.vkCode != pttVk)
+                        {
+                            bool altDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_MENU) & 0x8000) != 0;
+                            if (!altDown)
+                            {
+                                DispatchScrollKeyEvent(ScrollKeyPressed, (int)info.vkCode, altDown);
+                            }
+                        }
+
                         if (pttVk != 0 && info.vkCode == pttVk)
                         {
                             if (isKeyDown)
@@ -311,6 +324,27 @@ public sealed class KillSwitchService : IDisposable
             var (cb, val) = ((Action<bool>, bool))state!;
             cb(val);
         }, (handler, approved));
+    }
+
+    private static void DispatchScrollKeyEvent(Action<int, bool>? handler, int vkCode, bool altDown)
+    {
+        if (handler is null)
+        {
+            return;
+        }
+
+        ThreadPool.UnsafeQueueUserWorkItem(static state =>
+        {
+            var (cb, vk, alt) = ((Action<int, bool>, int, bool))state!;
+            try
+            {
+                cb(vk, alt);
+            }
+            catch
+            {
+                // Ignore listener errors from hook dispatch.
+            }
+        }, (handler, vkCode, altDown));
     }
 
     public static bool TryResolveVirtualKey(string? hotkeyName, out uint vk)
