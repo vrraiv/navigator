@@ -227,6 +227,21 @@ public sealed class UserSettingsStore
         AppSettings updatedSnapshot;
         lock (_sync)
         {
+            // When idle, always reload any concurrent hand edits from disk first so saving one setting from the UI
+            // never silently overwrites unrelated changes made in an external editor while Settings was open.
+            if (_runLockRefCount == 0 && File.Exists(UserSettingsPath))
+            {
+                FileStamp currentStamp = ReadFileStamp(UserSettingsPath);
+                AppSettings reloaded = LoadMergedLocked(previous: _current, out bool hadWarning, out string? warning, out bool parseFailed);
+                _lastObservedFileStamp = currentStamp;
+                if (!parseFailed)
+                {
+                    _current = reloaded;
+                    LoadedWithWarning = hadWarning;
+                    LastLoadWarning = warning;
+                }
+            }
+
             AppSettings candidate = _current.Clone();
             mutator(candidate);
             candidate.SanitizeInPlace();
@@ -234,6 +249,8 @@ public sealed class UserSettingsStore
             WriteDiffToDiskLocked(candidate);
             _lastObservedFileStamp = ReadFileStamp(UserSettingsPath);
             _lastNotifiedWarning = null;
+            LoadedWithWarning = false;
+            LastLoadWarning = null;
             _current = candidate;
             updatedSnapshot = _current.Clone();
         }

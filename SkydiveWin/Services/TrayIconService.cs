@@ -24,6 +24,7 @@ public sealed class TrayIconService : IDisposable
     private const nuint MenuToggleDryRunId = 1003;
     private const nuint MenuClearPinsId = 1004;
     private const nuint MenuStopWatchersId = 1006;
+    private const nuint MenuSettingsId = 1007;
     private const nuint MenuExitId = 1005;
     private const uint MenuRoutineBaseId = 2000;
     private const int MaxTrayRoutineItems = 25;
@@ -45,6 +46,7 @@ public sealed class TrayIconService : IDisposable
     public event Action? ClearPinsRequested;
     public event Action? StopWatchersRequested;
     public event Action<SavedRoutine>? RoutineRunRequested;
+    public event Action? SettingsRequested;
     public event Action? ExitRequested;
 
     public Func<bool>? IsWindowVisibleProvider { get; set; }
@@ -124,6 +126,30 @@ public sealed class TrayIconService : IDisposable
             modifiers | NativeMethods.MOD_NOREPEAT,
             vk);
         return _regionHotKeyRegistered;
+    }
+
+    /// <summary>
+    /// Unregisters both system hotkeys before re-registering them so swapping Toggle and Region chords
+    /// in a single Settings save never collides with Navigator's own previous registration.
+    /// </summary>
+    public void UnregisterSystemHotkeys()
+    {
+        if (_disposed || _hwnd == IntPtr.Zero)
+        {
+            return;
+        }
+
+        if (_hotKeyRegistered)
+        {
+            NativeMethods.UnregisterHotKey(_hwnd, ToggleHotKeyId);
+            _hotKeyRegistered = false;
+        }
+
+        if (_regionHotKeyRegistered)
+        {
+            NativeMethods.UnregisterHotKey(_hwnd, RegionHotKeyId);
+            _regionHotKeyRegistered = false;
+        }
     }
 
     public void UpdateTooltip(string tooltip)
@@ -259,6 +285,7 @@ public sealed class TrayIconService : IDisposable
                 NativeMethods.MF_STRING | (dryRun ? NativeMethods.MF_CHECKED : 0),
                 MenuToggleDryRunId,
                 "Preview Only");
+            NativeMethods.AppendMenu(menu, NativeMethods.MF_STRING, MenuSettingsId, "Settings...");
             NativeMethods.AppendMenu(menu, NativeMethods.MF_SEPARATOR, 0, null);
             NativeMethods.AppendMenu(menu, NativeMethods.MF_STRING, MenuExitId, "Exit Navigator");
 
@@ -295,6 +322,10 @@ public sealed class TrayIconService : IDisposable
             else if (selected == (uint)MenuToggleDryRunId)
             {
                 ToggleDryRunRequested?.Invoke();
+            }
+            else if (selected == (uint)MenuSettingsId)
+            {
+                SettingsRequested?.Invoke();
             }
             else if (selected == (uint)MenuExitId)
             {
@@ -385,14 +416,34 @@ public sealed class TrayIconService : IDisposable
                 case "spacebar":
                     vk = NativeMethods.VK_SPACE;
                     break;
+                case "esc":
+                case "escape":
+                    vk = NativeMethods.VK_ESCAPE;
+                    break;
                 default:
-                    if (Enum.TryParse<Key>(part, ignoreCase: true, out var wpfKey))
+                    if (part.Length == 1 && char.IsDigit(part[0]))
+                    {
+                        Key digitKey = Key.D0 + (part[0] - '0');
+                        int parsedDigit = KeyInterop.VirtualKeyFromKey(digitKey);
+                        if (parsedDigit > 0)
+                        {
+                            vk = (uint)parsedDigit;
+                        }
+                    }
+                    else if (!int.TryParse(part, out _)
+                             && Enum.TryParse<Key>(part, ignoreCase: true, out var wpfKey)
+                             && Enum.IsDefined(wpfKey)
+                             && wpfKey != Key.None)
                     {
                         int parsed = KeyInterop.VirtualKeyFromKey(wpfKey);
                         if (parsed > 0)
                         {
                             vk = (uint)parsed;
                         }
+                    }
+                    else
+                    {
+                        return false;
                     }
                     break;
             }

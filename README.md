@@ -61,7 +61,7 @@ Runtime defaults live in `SkydiveWin/appsettings.json`:
   "Model": "claude-haiku-5-5",
   "WatcherVerifyModel": "claude-haiku-5-5",
   "EnableModelEscalation": true,
-  "EscalationModel": "claude-sonnet-4-6",
+  "EscalationModel": "claude-sonnet-5-6",
   "EscalationFailureThreshold": 3,
   "AskBeforeEscalating": true,
   "Effort": "medium",
@@ -108,7 +108,7 @@ dotnet run --project SkydiveWin -c Release
 
 The script publishes a self-contained app, so that the install is the same on every device regardless of which .NET runtimes are present or where they are. Only the build step needs an SDK, for which the script uses the first `dotnet` that has an SDK: the one on `PATH`, then `%LocalAppData%\Microsoft\dotnet`, then `%ProgramFiles%\dotnet`.
 
-Because each install replaces the app folder and carries over `.env` and `logs\` while leaving data outside `app\` (such as `%LocalAppData%\Navigator\user-settings.json`, `usage-ledger.jsonl`, and `routines.json`) untouched, per-user overrides belong in `%LocalAppData%\Navigator\user-settings.json` (layered over `SkydiveWin/appsettings.json`), not in the installed `app\` copy.
+Because each install replaces the app folder and carries over `.env` and `logs\` while leaving data outside `app\` (such as `%LocalAppData%\Navigator\user-settings.json`, `usage-ledger.jsonl`, and `routines.json`) untouched, per-user overrides belong in `%LocalAppData%\Navigator\user-settings.json` (layered over `SkydiveWin/appsettings.json`), not in the installed `app\` copy. Saving a change from the Settings window rewrites `user-settings.json` as formatted JSON (so comments and unknown keys are dropped when a setting changes).
 
 The interactive widget check in `-Verify` needs an active display, which is why it is reported as `Skipped` rather than passed in a locked or disconnected Remote Desktop session.
 

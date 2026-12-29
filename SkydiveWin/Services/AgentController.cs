@@ -306,6 +306,11 @@ public sealed class AgentController : IAgentController
             throw new InvalidOperationException("No paused run is available to continue.");
         }
 
+        if (_settingsStore is not null && Volatile.Read(ref _runningFlag) == 0)
+        {
+            _settings = _settingsStore.ReloadFromDisk();
+        }
+
         string instruction = _threadLastInstruction;
         bool dryRun = _threadDryRun;
         IntPtr targetWindow = _threadPreferredTargetWindow;
@@ -1389,8 +1394,9 @@ public sealed class AgentController : IAgentController
                     {
                         if (HitsSelfProcessWindow(postPreview.PhysicalClickX, postPreview.PhysicalClickY))
                         {
+                            EmitActivity("Skipped — Navigator can't click its own window.");
                             return TextOutcome(
-                                $"Click aborted: target ({postPreview.PhysicalClickX}, {postPreview.PhysicalClickY}) is covered by Navigator's own control window.",
+                                "Navigator will not click its own window. Change settings or controls yourself instead.",
                                 isError: true, isDone: false, mutated: false);
                         }
 
@@ -1426,8 +1432,9 @@ public sealed class AgentController : IAgentController
 
                             if (HitsSelfProcessWindow(postPreview.PhysicalClickX, postPreview.PhysicalClickY))
                             {
+                                EmitActivity("Skipped — Navigator can't click its own window.");
                                 return TextOutcome(
-                                    $"Click aborted: target ({postPreview.PhysicalClickX}, {postPreview.PhysicalClickY}) is covered by Navigator's own control window.",
+                                    "Navigator will not click its own window. Change settings or controls yourself instead.",
                                     isError: true, isDone: false, mutated: false);
                             }
                         }
@@ -1538,8 +1545,9 @@ public sealed class AgentController : IAgentController
                     {
                         if (HitsSelfProcessWindow(postPreview.PhysicalClickX, postPreview.PhysicalClickY))
                         {
+                            EmitActivity("Skipped — Navigator can't type into its own window.");
                             return TextOutcome(
-                                $"Focus click aborted: target ({postPreview.PhysicalClickX}, {postPreview.PhysicalClickY}) is covered by Navigator's own control window. Zero characters were typed.",
+                                "Navigator will not type into its own window. Change settings or controls yourself instead. Zero characters were typed.",
                                 isError: true, isDone: false, mutated: false);
                         }
 
@@ -1747,6 +1755,15 @@ public sealed class AgentController : IAgentController
                         string fgCls = NativeMethods.GetWindowClassName(fgNow);
                         bool isRawConsoleWindow = fgCls is "ConsoleWindowClass" or "CASCADIA_HOSTING_WINDOW_CLASS";
 
+                        if (IsSelfProcessWindowHandle(fgNow) || (!isRawConsoleWindow && _windowProbe.GetForeground().IsSelfProcess))
+                        {
+                            Log("Refused type_text: Navigator's own window has focus.");
+                            EmitActivity("Skipped — Navigator can't type into its own window.");
+                            return TextOutcome(
+                                "Navigator will not type into its own window. Change settings or controls yourself instead. Zero characters were typed.",
+                                isError: true, isDone: false, mutated: false);
+                        }
+
                         if (!string.IsNullOrWhiteSpace(expectedFocus) || !isRawConsoleWindow)
                         {
                             Log($"type_text blocked: UIA focus query returned null (foreground class='{fgCls}', expected='{expectedFocus ?? "editable"}').");
@@ -1755,15 +1772,27 @@ public sealed class AgentController : IAgentController
                                 isError: true, isDone: false, mutated: false);
                         }
                     }
-                    else if (!liveFocus.IsEditable
-                             && CommandSurfacePolicy.Classify(_windowProbe.GetForeground()).Kind != CommandSurfaceKind.Terminal)
+                    else if (!liveFocus.IsEditable)
                     {
-                        // A classic Command Prompt window reports its text area as a non-editable document, so a
-                        // terminal is let through here. The approval card below still decides whether to type.
-                        Log($"type_text blocked: current focus {liveFocus.FormatShort()} is not editable.");
-                        return TextOutcome(
-                            $"Refused type_text: currently focused element is {liveFocus.FormatShort()}, which is not an editable text control. Use type_into_element(element_id, snapshot_id, text) or press Tab to focus an input first. Zero characters were typed.",
-                            isError: true, isDone: false, mutated: false);
+                        WindowProbeInfo fgInfo = _windowProbe.GetForeground();
+                        if (fgInfo.IsSelfProcess)
+                        {
+                            Log("Refused type_text: Navigator's own window has focus.");
+                            EmitActivity("Skipped — Navigator can't type into its own window.");
+                            return TextOutcome(
+                                "Navigator will not type into its own window. Change settings or controls yourself instead. Zero characters were typed.",
+                                isError: true, isDone: false, mutated: false);
+                        }
+
+                        if (CommandSurfacePolicy.Classify(fgInfo).Kind != CommandSurfaceKind.Terminal)
+                        {
+                            // A classic Command Prompt window reports its text area as a non-editable document, so a
+                            // terminal is let through here. The approval card below still decides whether to type.
+                            Log($"type_text blocked: current focus {liveFocus.FormatShort()} is not editable.");
+                            return TextOutcome(
+                                $"Refused type_text: currently focused element is {liveFocus.FormatShort()}, which is not an editable text control. Use type_into_element(element_id, snapshot_id, text) or press Tab to focus an input first. Zero characters were typed.",
+                                isError: true, isDone: false, mutated: false);
+                        }
                     }
 
                     if (!string.IsNullOrWhiteSpace(expectedFocus) && liveFocus is not null)
@@ -1915,6 +1944,16 @@ public sealed class AgentController : IAgentController
 
                     // Auto-evade Navigator's own capture-excluded windows (temporarily hiding overlapping widgets without detaching anchors)
                     await using var widgetEvasionScope = await EvadeNavigatorWindowsAsync(px, py);
+
+                    // Refuse clicking any Navigator window that remains under the pointer (such as the Settings window).
+                    if (HitsSelfProcessWindow(px, py))
+                    {
+                        Log($"Refused click_point ({mx},{my}): target is Navigator's own window.");
+                        EmitActivity("Skipped — Navigator can't click its own window.");
+                        return TextOutcome(
+                            "Navigator will not click its own window. Change settings or controls yourself instead.",
+                            isError: true, isDone: false, mutated: false);
+                    }
 
                     // Guard 1: Smart Zoom 1:1 native crop confirmation BEFORE approval cards.
                     // Smart Zoom sends no OS input, so running it first avoids asking the user to approve a zoom-only
@@ -2134,19 +2173,6 @@ public sealed class AgentController : IAgentController
                         }
                     }
 
-                    // Keys outside CommandSurfacePolicy's approval list (e.g. Backspace/Delete) still need a protected-file check.
-                    if (ProtectedFilePolicy.KeyCanModifyFile(key) && !CommandSurfacePolicy.KeyNeedsApproval(key))
-                    {
-                        var protectedKeyTarget = ProtectedFilePolicy.ClassifyWindowOrElement(
-                            _windowProbe.GetForeground().Title,
-                            focusNow?.Name);
-                        if (protectedKeyTarget != ProtectedFileKind.None)
-                        {
-                            NoteProtectedFileRefused(protectedKeyTarget, $"press_key ({key})");
-                            return TextOutcome(ProtectedFilePolicy.RefusalMessage(protectedKeyTarget), isError: true, isDone: false, mutated: false);
-                        }
-                    }
-
                     _overlay.ShowActionHud($"Pressing {UserFacingFormatter.FormatKeyForDisplay(key)}", dryRun ? OverlayAccent.DryRun : OverlayAccent.TypeOrKey);
 
                     if (dryRun)
@@ -2154,6 +2180,34 @@ public sealed class AgentController : IAgentController
                         Log($"[DRY RUN] Would press key \"{key}\"");
                         await Task.Delay(220, ct);
                         return TextOutcome($"Dry Run (Overlay Only) active: skipped injecting key '{key}'.", isError: false, isDone: false, mutated: false);
+                    }
+
+                    // Keys outside CommandSurfacePolicy's approval list (e.g. Backspace/Delete or Tab/Arrow) still need
+                    // self-window and protected-file checks so the agent can never navigate or edit Navigator's Settings window.
+                    // OS-level window-switching shortcuts (Win, Win+D, Alt+Tab, etc.) go to the Windows shell, not the focused window.
+                    if (!CommandSurfacePolicy.KeyNeedsApproval(key))
+                    {
+                        WindowProbeInfo freeKeyFg = _windowProbe.GetForeground();
+                        if (freeKeyFg.IsSelfProcess && !IsSystemShellKeyChord(key))
+                        {
+                            Log($"Refused press_key ({key}): Navigator's own window has focus.");
+                            EmitActivity("Skipped — Navigator can't send keys to its own window.");
+                            return TextOutcome(
+                                "Navigator will not send keys to its own window. Change settings or controls yourself instead.",
+                                isError: true, isDone: false, mutated: false);
+                        }
+
+                        if (ProtectedFilePolicy.KeyCanModifyFile(key))
+                        {
+                            var protectedKeyTarget = ProtectedFilePolicy.ClassifyWindowOrElement(
+                                freeKeyFg.Title,
+                                focusNow?.Name);
+                            if (protectedKeyTarget != ProtectedFileKind.None)
+                            {
+                                NoteProtectedFileRefused(protectedKeyTarget, $"press_key ({key})");
+                                return TextOutcome(ProtectedFilePolicy.RefusalMessage(protectedKeyTarget), isError: true, isDone: false, mutated: false);
+                            }
+                        }
                     }
 
                     // One key press shows at most one card, strictest first: the terminal card, then the send guard,
@@ -2225,6 +2279,15 @@ public sealed class AgentController : IAgentController
                         return TextOutcome(BuildDryRunResult("scroll", mx, my), isError: false, isDone: false, mutated: false);
                     }
 
+                    if (HitsSelfProcessWindow(px, py) || _windowProbe.GetAtPoint(px, py).IsSelfProcess)
+                    {
+                        Log($"Refused scroll at ({mx},{my}): target is Navigator's own window.");
+                        EmitActivity("Skipped — Navigator can't interact with its own window.");
+                        return TextOutcome(
+                            "Navigator will not scroll its own window. Change settings or controls yourself instead.",
+                            isError: true, isDone: false, mutated: false);
+                    }
+
                     Log($"Scrolling {direction} ×{amount} at ({mx}, {my})");
                     await _inputService.ScrollAsync(px, py, direction, amount, ct);
                     _activeZoom = null;
@@ -2268,6 +2331,18 @@ public sealed class AgentController : IAgentController
                         Log($"[DRY RUN] Would drag \"{label}\" from ({sx}, {sy}) to ({ex}, {ey})");
                         await Task.Delay(220, ct);
                         return TextOutcome($"Dry Run (Overlay Only) active: previewed drag from ({sx}, {sy}) to ({ex}, {ey}).", isError: false, isDone: false, mutated: false);
+                    }
+
+                    if (HitsSelfProcessWindow(psx, psy)
+                        || HitsSelfProcessWindow(pex, pey)
+                        || _windowProbe.GetAtPoint(psx, psy).IsSelfProcess
+                        || _windowProbe.GetAtPoint(pex, pey).IsSelfProcess)
+                    {
+                        Log($"Refused drag ({sx},{sy})->({ex},{ey}): target touches Navigator's own window.");
+                        EmitActivity("Skipped — Navigator can't interact with its own window.");
+                        return TextOutcome(
+                            "Navigator will not drag on its own window. Change settings or controls yourself instead.",
+                            isError: true, isDone: false, mutated: false);
                     }
 
                     if (_settings.EnableDriftGuard)
@@ -3361,6 +3436,12 @@ public sealed class AgentController : IAgentController
 
         // Without a name from the caller, ask UI Automation only in editors, where a terminal pane is likely.
         WindowProbeInfo foreground = _windowProbe.GetForeground();
+        if (foreground.IsSelfProcess)
+        {
+            Log($"Refused press_key ({key}): Navigator's own window has focus.");
+            EmitActivity("Skipped — Navigator can't send keys to its own window.");
+            return CommandSurfaceDecision.Refused("Navigator will not send keys to its own window. Change settings or controls yourself instead.");
+        }
         if (!focusAlreadyRead
             && !CommandSurfacePolicy.Classify(foreground).IsCommandSurface
             && CommandSurfacePolicy.MayHostTerminalPane(foreground.ProcessName))
@@ -3426,6 +3507,13 @@ public sealed class AgentController : IAgentController
     {
         bool rightClick = button.Equals("right", StringComparison.OrdinalIgnoreCase);
         WindowProbeInfo windowAtPoint = _windowProbe.GetAtPoint(physicalX, physicalY);
+        if (windowAtPoint.IsSelfProcess)
+        {
+            Log($"Refused {button}-click at ({physicalX},{physicalY}): target is Navigator's own window.");
+            EmitActivity("Skipped — Navigator can't click its own window.");
+            return CommandSurfaceDecision.Refused("Navigator will not click its own window. Change settings or controls yourself instead.");
+        }
+
         CommandSurface atPoint = CommandSurfacePolicy.Classify(windowAtPoint);
 
         string? nameUnderPointer = knownLabel;
@@ -3513,6 +3601,13 @@ public sealed class AgentController : IAgentController
         CancellationToken ct)
     {
         WindowProbeInfo initialWindow = probe();
+        if (initialWindow.IsSelfProcess)
+        {
+            Log("Refused typing: target is Navigator's own window.");
+            EmitActivity("Skipped — Navigator can't type into its own window.");
+            return CommandSurfaceDecision.Refused("Navigator will not type into its own window. Change settings or controls yourself instead.");
+        }
+
         ProtectedFileKind protectedTarget = ClassifyProtectedFileInput(initialWindow, focusedElementName, text);
         if (protectedTarget != ProtectedFileKind.None)
         {
@@ -4103,17 +4198,32 @@ public sealed class AgentController : IAgentController
         return list;
     }
 
-    private static bool HitsSelfProcessWindow(int physicalX, int physicalY)
+    private static readonly HashSet<string> SystemShellKeyChords = new(StringComparer.OrdinalIgnoreCase)
     {
-        IntPtr hit = NativeMethods.WindowFromPoint(new NativeMethods.POINT { X = physicalX, Y = physicalY });
-        if (hit == IntPtr.Zero)
+        "win", "win+d", "win+e", "win+m", "win+r", "win+s", "win+tab",
+        "win+up", "win+down", "win+left", "win+right",
+        "alt+tab", "alt+shift+tab"
+    };
+
+    private static bool IsSystemShellKeyChord(string? keyCombo) =>
+        SystemShellKeyChords.Contains(CommandSurfacePolicy.NormalizeChord(keyCombo));
+
+    private static bool IsSelfProcessWindowHandle(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero)
         {
             return false;
         }
 
-        IntPtr root = NativeMethods.GetRootWindow(hit);
+        IntPtr root = NativeMethods.GetRootWindow(hwnd);
         NativeMethods.GetWindowThreadProcessId(root, out uint pid);
         return pid == (uint)Environment.ProcessId;
+    }
+
+    private static bool HitsSelfProcessWindow(int physicalX, int physicalY)
+    {
+        IntPtr hit = NativeMethods.WindowFromPoint(new NativeMethods.POINT { X = physicalX, Y = physicalY });
+        return IsSelfProcessWindowHandle(hit);
     }
 
     private static bool VerifyWindowAtPointUnchanged(

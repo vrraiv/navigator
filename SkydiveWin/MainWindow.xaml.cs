@@ -14,7 +14,10 @@ namespace SkydiveWin;
 
 public partial class MainWindow : Window
 {
-    private readonly AppSettings _settings;
+    private AppSettings _settings;
+    private readonly UserSettingsStore? _settingsStore;
+    private readonly IUsageLedger? _usageLedger;
+    private readonly SpendLimitTracker? _spendTracker;
     private readonly IScreenCaptureService? _screenCapture;
     private readonly IUiAutomationService? _uiAutomation;
     private readonly IArtifactPresenter? _artifactPresenter;
@@ -34,6 +37,7 @@ public partial class MainWindow : Window
     private const double CompactWindowHeight = 122;
 
     private IAgentController? _agentController;
+    private SettingsWindow? _settingsWindow;
     private CancellationTokenSource? _runCts;
     private CancellationTokenSource? _voiceCts;
     private SelectedScreenRegion? _pendingRegion;
@@ -66,11 +70,17 @@ public partial class MainWindow : Window
         WindowAnchorTracker? sharedAnchorTracker = null,
         IUiAutomationService? uiAutomation = null,
         IScreenWatcherService? screenWatcher = null,
-        IRoutineService? routineService = null)
+        IRoutineService? routineService = null,
+        UserSettingsStore? settingsStore = null,
+        IUsageLedger? usageLedger = null,
+        SpendLimitTracker? spendTracker = null)
     {
         InitializeComponent();
 
-        _settings = settings;
+        _settingsStore = settingsStore;
+        _usageLedger = usageLedger;
+        _spendTracker = spendTracker;
+        _settings = settingsStore?.Current ?? settings;
         _screenCapture = screenCapture;
         _uiAutomation = uiAutomation;
         _artifactPresenter = artifactPresenter;
@@ -78,7 +88,7 @@ public partial class MainWindow : Window
         _routineService = routineService;
         _overlayWindow = new OverlayWindow(sharedAnchorTracker);
         _dismissBar = new AnnotationDismissBar();
-        _killSwitch = new KillSwitchService(_settings.PushToTalkHotkey);
+        _killSwitch = new KillSwitchService(_settings.PushToTalkHotkey, _settings.ClearAnnotationsHotkey);
         _killSwitch.SetSkipClearAnnotationsWindowPredicate(hwnd =>
             _artifactPresenter?.IsArtifactWindowHandle(hwnd) == true);
         _trayIcon = new TrayIconService();
@@ -86,14 +96,14 @@ public partial class MainWindow : Window
         _voiceService = voiceService ?? new VoiceService(_settings.WhisperModel);
         _logFilePath = ResolveSessionLogFilePath();
 
-        string pttDisplay = UserFacingFormatter.FormatHotkeyForDisplay(_settings.PushToTalkHotkey);
         _effectiveToggleHotkey = _settings.ToggleWindowHotkey;
         ConfirmVoiceCheckBox.IsChecked = _settings.ConfirmVoiceBeforeSend;
-        MicButton.ToolTip = $"Click to toggle, or hold {pttDisplay} to speak";
-        SelectAreaButton.ToolTip = $"Select an area on screen ({_settings.RegionSelectHotkey})";
-        AmbientHideButton.ToolTip = $"Hide to tray ({_effectiveToggleHotkey} to reopen)";
-        ClearPinsButton.ToolTip = $"Remove pinned highlights ({_settings.ClearAnnotationsHotkey})";
-        ShortcutHintText.Text = $"Hold {pttDisplay} to speak · {_settings.RegionSelectHotkey} to select area · Esc×2 to stop";
+        UpdateHotkeyHintsAndTooltips();
+
+        if (_settingsStore is not null)
+        {
+            _settingsStore.SettingsChanged += OnUserSettingsChanged;
+        }
 
         if (agentController is not null)
         {
@@ -146,6 +156,7 @@ public partial class MainWindow : Window
         _trayIcon.StopWatchersRequested += OnStopWatchersRequested;
         _trayIcon.RoutineRunRequested += routine => Dispatcher.InvokeAsync(() => _ = LaunchSavedRoutineAsync(routine));
         _trayIcon.ToggleDryRunRequested += () => DryRunCheckBox.IsChecked = !(DryRunCheckBox.IsChecked == true);
+        _trayIcon.SettingsRequested += OpenSettingsWindow;
         _trayIcon.ExitRequested += Close;
 
         _foregroundTracker = new DispatcherTimer
@@ -199,6 +210,16 @@ public partial class MainWindow : Window
         string pttDisplay = UserFacingFormatter.FormatHotkeyForDisplay(_settings.PushToTalkHotkey);
         _trayIcon.Attach(_hwnd, $"Navigator · Hold {pttDisplay} to speak");
 
+        RegisterSystemHotkeys(notifyUserOnConflict: false);
+
+        PositionFloatingBar();
+    }
+
+    private void RegisterSystemHotkeys(bool notifyUserOnConflict)
+    {
+        // Unregister both first so swapping Toggle and Region shortcuts in one save never collides with itself.
+        _trayIcon.UnregisterSystemHotkeys();
+
         string? registeredToggle = null;
         foreach (string candidate in TrayIconService.GetToggleHotkeyCandidates(_settings.ToggleWindowHotkey))
         {
@@ -212,14 +233,20 @@ public partial class MainWindow : Window
         if (registeredToggle is null)
         {
             _effectiveToggleHotkey = string.Empty;
-            AmbientHideButton.ToolTip = "Hide to tray (click tray icon to reopen)";
             WriteDiagnosticLog($"Toggle hotkey '{_settings.ToggleWindowHotkey}' and fallbacks unavailable; tray icon remains active.");
+            if (notifyUserOnConflict)
+            {
+                AppendActivity($"Shortcut '{_settings.ToggleWindowHotkey}' is already in use by another app; use the tray icon to reopen Navigator.");
+            }
         }
         else if (!registeredToggle.Equals(_settings.ToggleWindowHotkey, StringComparison.OrdinalIgnoreCase))
         {
             _effectiveToggleHotkey = registeredToggle;
-            AmbientHideButton.ToolTip = $"Hide to tray ({_effectiveToggleHotkey} to reopen)";
             WriteDiagnosticLog($"Toggle hotkey '{_settings.ToggleWindowHotkey}' unavailable; fell back to '{_effectiveToggleHotkey}'.");
+            if (notifyUserOnConflict)
+            {
+                AppendActivity($"Shortcut '{_settings.ToggleWindowHotkey}' is in use by another app; using '{_effectiveToggleHotkey}' instead.");
+            }
         }
         else
         {
@@ -229,13 +256,167 @@ public partial class MainWindow : Window
         if (!_trayIcon.RegisterRegionSelectHotkey(_settings.RegionSelectHotkey))
         {
             WriteDiagnosticLog($"Region select hotkey '{_settings.RegionSelectHotkey}' unavailable.");
+            if (notifyUserOnConflict)
+            {
+                AppendActivity($"Select-area shortcut '{_settings.RegionSelectHotkey}' is already in use by another app.");
+            }
         }
 
-        PositionFloatingBar();
+        UpdateHotkeyHintsAndTooltips();
+    }
+
+    private void UpdateHotkeyHintsAndTooltips()
+    {
+        string pttDisplay = UserFacingFormatter.FormatHotkeyForDisplay(_settings.PushToTalkHotkey);
+        MicButton.ToolTip = $"Click to toggle, or hold {pttDisplay} to speak";
+        SelectAreaButton.ToolTip = $"Select an area on screen ({_settings.RegionSelectHotkey})";
+        AmbientHideButton.ToolTip = string.IsNullOrWhiteSpace(_effectiveToggleHotkey)
+            ? "Hide to tray (click tray icon to reopen)"
+            : $"Hide to tray ({_effectiveToggleHotkey} to reopen)";
+        ClearPinsButton.ToolTip = $"Remove pinned highlights ({_settings.ClearAnnotationsHotkey})";
+        ShortcutHintText.Text = $"Hold {pttDisplay} to speak · {_settings.RegionSelectHotkey} to select area · Esc×2 to stop";
+        _trayIcon.UpdateTooltip($"Navigator · Hold {pttDisplay} to speak");
+
+        int pins = _overlayWindow.PersistentAnnotationCount;
+        int widgets = _artifactPresenter?.ActiveArtifactCount ?? 0;
+        if (pins + widgets > 0)
+        {
+            _dismissBar.UpdateCounts(pins, widgets, _settings.ClearAnnotationsHotkey);
+        }
+    }
+
+    private void SettingsButton_Click(object sender, RoutedEventArgs e)
+    {
+        OpenSettingsWindow();
+    }
+
+    public void OpenSettingsWindow()
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.InvokeAsync(OpenSettingsWindow);
+            return;
+        }
+
+        if (_settingsWindow is { IsLoaded: true })
+        {
+            if (!_settingsWindow.IsVisible)
+            {
+                _settingsWindow.Show();
+            }
+
+            if (_settingsWindow.WindowState == WindowState.Minimized)
+            {
+                _settingsWindow.WindowState = WindowState.Normal;
+            }
+
+            _settingsWindow.Activate();
+            return;
+        }
+
+        if (_settingsStore is not null && _runCts is null)
+        {
+            AppSettings reloaded = _settingsStore.ReloadFromDisk();
+            ApplyRuntimeHotkeysFromSettings(reloaded, notifyUserOnConflict: false);
+        }
+
+        double? todaySpend = _spendTracker?.DailySpendUsd;
+        var win = new SettingsWindow(
+            _settingsStore,
+            _settings,
+            ledgerFilePath: _usageLedger?.FilePath,
+            todayUtcSpendUsd: todaySpend,
+            excludeFromCapture: _runCts is not null);
+        win.Closed += (_, _) =>
+        {
+            if (ReferenceEquals(_settingsWindow, win))
+            {
+                _settingsWindow = null;
+            }
+        };
+
+        _settingsWindow = win;
+        win.Show();
+        win.Activate();
+    }
+
+    private void ApplyRuntimeHotkeysFromSettings(AppSettings updated, bool notifyUserOnConflict)
+    {
+        AppSettings previous = _settings;
+        _settings = updated.Clone();
+
+        _killSwitch.SetPushToTalkHotkey(_settings.PushToTalkHotkey);
+        _killSwitch.SetClearAnnotationsHotkey(_settings.ClearAnnotationsHotkey);
+
+        bool systemHotkeyChanged =
+            !string.Equals(previous.ToggleWindowHotkey, _settings.ToggleWindowHotkey, StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(previous.RegionSelectHotkey, _settings.RegionSelectHotkey, StringComparison.OrdinalIgnoreCase);
+        if (systemHotkeyChanged && _hwnd != IntPtr.Zero)
+        {
+            RegisterSystemHotkeys(notifyUserOnConflict);
+        }
+        else
+        {
+            UpdateHotkeyHintsAndTooltips();
+        }
+    }
+
+    private void OnUserSettingsChanged(AppSettings updated)
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.InvokeAsync(() => OnUserSettingsChanged(updated));
+            return;
+        }
+
+        string previousModel = _settings.Model;
+        ApplyRuntimeHotkeysFromSettings(updated, notifyUserOnConflict: true);
+
+        bool modelChanged = !string.Equals(previousModel, _settings.Model, StringComparison.OrdinalIgnoreCase);
+        WriteDiagnosticLog(
+            $"Settings saved · Model: {_settings.Model} · Effort: {_settings.Effort} · MaxTurns: {_settings.MaxTurns} " +
+            $"· Limits: ${_settings.MaxCostUsd:F2}/${_settings.MaxSessionCostUsd:F2}/${_settings.MaxDailyCostUsd:F2}");
+        if (modelChanged && _agentController?.HasActiveThread == true)
+        {
+            AppendActivity($"Saved settings — {ModelPricing.FormatPlainName(_settings.Model)} will be used for your next new conversation.");
+        }
+        else
+        {
+            AppendActivity("Saved settings — changes apply on your next request.");
+        }
+    }
+
+    private bool HideSettingsWindowForRun()
+    {
+        if (_settingsWindow is { IsLoaded: true, IsVisible: true })
+        {
+            _settingsWindow.Hide();
+            return true;
+        }
+
+        return false;
+    }
+
+    private void RestoreSettingsWindowAfterRun()
+    {
+        if (_settingsWindow is { IsLoaded: true, IsVisible: false })
+        {
+            bool prevShowActivated = _settingsWindow.ShowActivated;
+            _settingsWindow.ShowActivated = false;
+            try
+            {
+                _settingsWindow.Show();
+            }
+            finally
+            {
+                _settingsWindow.ShowActivated = prevShowActivated;
+            }
+        }
     }
 
     public bool SetCaptureExclusion(bool exclude)
     {
+        _settingsWindow?.SetCaptureExclusion(exclude);
         if (_hwnd == IntPtr.Zero)
         {
             return false;
@@ -1318,7 +1499,8 @@ public partial class MainWindow : Window
         SetRunningUiState(true);
 
         // Hide MainWindow from DWM screen capture for the duration of the run,
-        // and wait two DWM frames before the first screenshot.
+        // and hide any open Settings window so it doesn't sit invisibly over the app underneath.
+        bool hidSettingsForRun = HideSettingsWindowForRun();
         SetCaptureExclusion(exclude: true);
 
         IntPtr focusTarget = region is { AnchorWindowHandle: var ah } && ah != IntPtr.Zero
@@ -1362,6 +1544,10 @@ public partial class MainWindow : Window
         finally
         {
             SetCaptureExclusion(exclude: false);
+            if (hidSettingsForRun && _pendingUserAction is null)
+            {
+                RestoreSettingsWindowAfterRun();
+            }
             _killSwitch.AttachCancellationSource(null);
             _runCts?.Dispose();
             _runCts = null;
@@ -1383,6 +1569,7 @@ public partial class MainWindow : Window
         _runCts = new CancellationTokenSource();
         _killSwitch.AttachCancellationSource(_runCts);
         SetRunningUiState(true);
+        bool hidSettingsForRun = HideSettingsWindowForRun();
         SetCaptureExclusion(exclude: true);
 
         if (!dryRun && targetHwnd != IntPtr.Zero && NativeMethods.IsWindowVisible(targetHwnd))
@@ -1418,6 +1605,10 @@ public partial class MainWindow : Window
         finally
         {
             SetCaptureExclusion(exclude: false);
+            if (hidSettingsForRun && _pendingUserAction is null)
+            {
+                RestoreSettingsWindowAfterRun();
+            }
             _killSwitch.AttachCancellationSource(null);
             _runCts?.Dispose();
             _runCts = null;
@@ -1751,6 +1942,7 @@ public partial class MainWindow : Window
         FrameworkElement[] requiredControls =
         [
             InfoButton,
+            SettingsButton,
             MinimizeButton,
             MaximizeRestoreButton,
             CloseButton,
@@ -1792,6 +1984,17 @@ public partial class MainWindow : Window
         _killSwitch.PushToTalkReleased -= OnGlobalPushToTalkReleased;
         _killSwitch.ClearAnnotationsKeyPressed -= OnClearAnnotationsRequested;
         _dismissBar.ClearRequested -= OnClearAnnotationsRequested;
+        if (_settingsStore is not null)
+        {
+            _settingsStore.SettingsChanged -= OnUserSettingsChanged;
+        }
+
+        if (_settingsWindow is { IsLoaded: true })
+        {
+            _settingsWindow.Close();
+        }
+        _settingsWindow = null;
+
         _artifactPresenter?.CloseArtifacts();
 
         if (_agentController is not null)

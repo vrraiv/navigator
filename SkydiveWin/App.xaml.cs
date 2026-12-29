@@ -99,7 +99,10 @@ public partial class App : Application
             sharedAnchorTracker: _sharedAnchorTracker,
             uiAutomation: uiAutomation,
             screenWatcher: _screenWatcher,
-            routineService: _routineService);
+            routineService: _routineService,
+            settingsStore: _settingsStore,
+            usageLedger: usageLedger,
+            spendTracker: _spendTracker);
         mainWindowRef = mainWindow;
         if (!string.IsNullOrWhiteSpace(_settingsStore?.LastLoadWarning))
         {
@@ -434,6 +437,9 @@ public partial class App : Application
         // 7. Live WebView2 Artifact Sandbox Smoke Test (real runtime NavigateToString + srcdoc + CSP error reporting)
         var (liveArtifactOk, artifactDetail) = await VerifyLiveWebView2ArtifactSmokeAsync(artifactManager);
 
+        // 8. Live SettingsWindow layout & capture-exclusion self-check at current DPI scaling
+        var (settingsWindowOk, settingsWindowDetail) = await VerifySettingsWindowLayoutAsync(settings);
+
         bool allPassed = clickThroughStyleOk
                       && hitPassThroughOk
                       && hookOk
@@ -448,7 +454,8 @@ public partial class App : Application
                       && inputStructSizeOk
                       && dryRunLoopOk
                       && liveDynamicFormOk
-                      && liveArtifactOk != false;
+                      && liveArtifactOk != false
+                      && settingsWindowOk;
 
         var report = string.Join(Environment.NewLine, new[]
         {
@@ -466,7 +473,8 @@ public partial class App : Application
             $"SendInputStructSizeOk={inputStructSizeOk} ({InputService.NativeInputStructByteSize} bytes)",
             $"DryRunLoopPromptCacheAndContextMgmtOk={dryRunLoopOk} (turns={capturedRequests}, disableParallel={disableParallelVerified}, contextMgmt={contextMgmtVerified}, thinkingPreserved={thinkingPreservedInHistory})",
             $"DynamicShiftedFormAndFocusGateOk={liveDynamicFormOk} ({dynamicFormDetail})",
-            $"LiveWebView2ArtifactSmokeOk={liveArtifactOk?.ToString() ?? "Skipped"} ({artifactDetail})"
+            $"LiveWebView2ArtifactSmokeOk={liveArtifactOk?.ToString() ?? "Skipped"} ({artifactDetail})",
+            $"SettingsWindowLayoutOk={settingsWindowOk} ({settingsWindowDetail})"
         });
 
         string? outFile = args
@@ -718,6 +726,30 @@ public partial class App : Application
         {
             manager.CloseArtifacts("verify-smoke");
             return (false, $"Exception: {ex.Message}");
+        }
+    }
+
+    private static async Task<(bool Passed, string Detail)> VerifySettingsWindowLayoutAsync(AppSettings settings)
+    {
+        var win = new SettingsWindow(
+            settingsStore: null,
+            currentSettings: settings,
+            todayUtcSpendUsd: 0.30,
+            excludeFromCapture: false,
+            estimator: TurnCostEstimator.Empty);
+        win.Show();
+        await Task.Delay(80);
+        try
+        {
+            bool layoutOk = win.VerifyControlsWithinViewport(out string layoutDetail);
+            bool excludeOnOk = win.SetCaptureExclusion(true) && win.IsExcludedFromCapture;
+            bool excludeOffOk = win.SetCaptureExclusion(false) && !win.IsExcludedFromCapture;
+            bool ok = layoutOk && excludeOnOk && excludeOffOk;
+            return (ok, $"{layoutDetail}, captureExclusion={excludeOnOk && excludeOffOk}");
+        }
+        finally
+        {
+            win.Close();
         }
     }
 

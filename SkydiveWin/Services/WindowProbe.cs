@@ -36,7 +36,7 @@ public sealed class Win32WindowProbe : IWindowProbe
             NativeMethods.GetWindowThreadProcessId(root, out uint pid);
             if (pid == (uint)Environment.ProcessId)
             {
-                return WindowProbeInfo.None;
+                return WindowProbeInfo.Self(root, NativeMethods.GetWindowTitle(root));
             }
 
             if (pid == 0)
