@@ -2173,12 +2173,22 @@ public sealed class AgentController : IAgentController
                         }
                     }
 
+                    _overlay.ShowActionHud($"Pressing {UserFacingFormatter.FormatKeyForDisplay(key)}", dryRun ? OverlayAccent.DryRun : OverlayAccent.TypeOrKey);
+
+                    if (dryRun)
+                    {
+                        Log($"[DRY RUN] Would press key \"{key}\"");
+                        await Task.Delay(220, ct);
+                        return TextOutcome($"Dry Run (Overlay Only) active: skipped injecting key '{key}'.", isError: false, isDone: false, mutated: false);
+                    }
+
                     // Keys outside CommandSurfacePolicy's approval list (e.g. Backspace/Delete or Tab/Arrow) still need
                     // self-window and protected-file checks so the agent can never navigate or edit Navigator's Settings window.
+                    // OS-level window-switching shortcuts (Win, Win+D, Alt+Tab, etc.) go to the Windows shell, not the focused window.
                     if (!CommandSurfacePolicy.KeyNeedsApproval(key))
                     {
                         WindowProbeInfo freeKeyFg = _windowProbe.GetForeground();
-                        if (freeKeyFg.IsSelfProcess)
+                        if (freeKeyFg.IsSelfProcess && !IsSystemShellKeyChord(key))
                         {
                             Log($"Refused press_key ({key}): Navigator's own window has focus.");
                             EmitActivity("Skipped — Navigator can't send keys to its own window.");
@@ -2198,15 +2208,6 @@ public sealed class AgentController : IAgentController
                                 return TextOutcome(ProtectedFilePolicy.RefusalMessage(protectedKeyTarget), isError: true, isDone: false, mutated: false);
                             }
                         }
-                    }
-
-                    _overlay.ShowActionHud($"Pressing {UserFacingFormatter.FormatKeyForDisplay(key)}", dryRun ? OverlayAccent.DryRun : OverlayAccent.TypeOrKey);
-
-                    if (dryRun)
-                    {
-                        Log($"[DRY RUN] Would press key \"{key}\"");
-                        await Task.Delay(220, ct);
-                        return TextOutcome($"Dry Run (Overlay Only) active: skipped injecting key '{key}'.", isError: false, isDone: false, mutated: false);
                     }
 
                     // One key press shows at most one card, strictest first: the terminal card, then the send guard,
@@ -4196,6 +4197,16 @@ public sealed class AgentController : IAgentController
 
         return list;
     }
+
+    private static readonly HashSet<string> SystemShellKeyChords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "win", "win+d", "win+e", "win+m", "win+r", "win+s", "win+tab",
+        "win+up", "win+down", "win+left", "win+right",
+        "alt+tab", "alt+shift+tab"
+    };
+
+    private static bool IsSystemShellKeyChord(string? keyCombo) =>
+        SystemShellKeyChords.Contains(CommandSurfacePolicy.NormalizeChord(keyCombo));
 
     private static bool IsSelfProcessWindowHandle(IntPtr hwnd)
     {

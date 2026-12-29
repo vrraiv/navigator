@@ -14,6 +14,7 @@ public partial class SettingsWindow : Window
 {
     private readonly UserSettingsStore? _settingsStore;
     private readonly AppSettings _initialSettings;
+    private readonly SettingsDraft _initialDraft;
     private readonly TurnCostEstimator _estimator;
     private readonly double? _todayUtcSpendUsd;
     private readonly List<(RunLengthPreset Preset, RadioButton Radio, TextBlock EstimateText)> _runLengthRows = new();
@@ -38,11 +39,12 @@ public partial class SettingsWindow : Window
         _settingsStore = settingsStore;
         _initialSettings = (settingsStore?.Current ?? currentSettings).Clone();
         _initialSettings.SanitizeInPlace();
+        _initialDraft = SettingsFormState.FromSettings(_initialSettings);
         _todayUtcSpendUsd = todayUtcSpendUsd;
         _excludeFromCapture = excludeFromCapture;
         _estimator = estimator ?? TurnCostEstimator.LoadFromFile(ledgerFilePath ?? UsageLedger.GetDefaultLedgerPath());
 
-        PopulateControlsFromDraft(SettingsFormState.FromSettings(_initialSettings));
+        PopulateControlsFromDraft(_initialDraft);
     }
 
     protected override void OnSourceInitialized(EventArgs e)
@@ -92,10 +94,9 @@ public partial class SettingsWindow : Window
                 .FirstOrDefault(m => m.ModelId.Equals(draft.StartingModelId, StringComparison.OrdinalIgnoreCase))?.ModelId
                 ?? modelOptions[0].ModelId;
 
+            EffortDefaultRadio.IsChecked = string.IsNullOrWhiteSpace(draft.Effort);
             EffortLowRadio.IsChecked = draft.Effort.Equals("low", StringComparison.OrdinalIgnoreCase);
-            EffortMediumRadio.IsChecked = draft.Effort.Equals("medium", StringComparison.OrdinalIgnoreCase)
-                || (!draft.Effort.Equals("low", StringComparison.OrdinalIgnoreCase)
-                    && !draft.Effort.Equals("high", StringComparison.OrdinalIgnoreCase));
+            EffortMediumRadio.IsChecked = draft.Effort.Equals("medium", StringComparison.OrdinalIgnoreCase);
             EffortHighRadio.IsChecked = draft.Effort.Equals("high", StringComparison.OrdinalIgnoreCase);
 
             BuildRunLengthRows(draft.MaxTurns);
@@ -215,11 +216,13 @@ public partial class SettingsWindow : Window
     {
         string selectedModel = (ModelComboBox.SelectedValue as string) ?? _initialSettings.Model;
         int selectedTurns = _runLengthRows.FirstOrDefault(r => r.Radio.IsChecked == true).Preset?.Turns ?? _initialSettings.MaxTurns;
-        string effort = EffortLowRadio.IsChecked == true
-            ? "low"
-            : EffortHighRadio.IsChecked == true
-                ? "high"
-                : "medium";
+        string effort = EffortDefaultRadio.IsChecked == true
+            ? string.Empty
+            : EffortLowRadio.IsChecked == true
+                ? "low"
+                : EffortHighRadio.IsChecked == true
+                    ? "high"
+                    : "medium";
         int approvalTimeout = ApprovalTimeoutComboBox.SelectedValue is int at ? at : _initialSettings.ApprovalTimeoutSeconds;
         int sendGuardTimeout = SendGuardTimeoutComboBox.SelectedValue is int st ? st : _initialSettings.SendGuardTimeoutSeconds;
         string ptt = (PushToTalkComboBox.SelectedValue as string) ?? _initialSettings.PushToTalkHotkey;
@@ -285,7 +288,7 @@ public partial class SettingsWindow : Window
         SettingsDraft draft = ReadCurrentDraft();
         if (_settingsStore is not null)
         {
-            SettingsSaveResult result = SettingsFormState.SaveToStore(_settingsStore, draft);
+            SettingsSaveResult result = SettingsFormState.SaveToStore(_settingsStore, draft, _initialDraft);
             if (!result.Saved || result.UpdatedSettings is null)
             {
                 ShowValidationError(result.ErrorMessage ?? "Please check your settings and try again.");
@@ -384,6 +387,7 @@ public partial class SettingsWindow : Window
         var formControls = new List<(string Name, FrameworkElement Element)>
         {
             ("ModelComboBox", ModelComboBox),
+            ("EffortDefaultRadio", EffortDefaultRadio),
             ("EffortLowRadio", EffortLowRadio),
             ("EffortMediumRadio", EffortMediumRadio),
             ("EffortHighRadio", EffortHighRadio),

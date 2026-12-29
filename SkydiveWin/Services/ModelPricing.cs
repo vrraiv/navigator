@@ -101,6 +101,7 @@ public static class ModelPricing
     private sealed record ModelPriceRow(
         string CanonicalId,
         string DisplayName,
+        int CapabilityRank,
         ModelRateSet BaseRates,
         long? LongContextThresholdTokens = null,
         ModelRateSet? LongContextRates = null);
@@ -112,14 +113,15 @@ public static class ModelPricing
         new(
             "claude-haiku-5-5",
             "Claude Haiku 5.5",
+            CapabilityRank: 15,
             BaseRates: new ModelRateSet(0.10, 0.125, 0.01, 0.50),
             LongContextThresholdTokens: Haiku55LongContextThresholdTokens,
             LongContextRates: new ModelRateSet(0.50, 0.625, 0.05, 2.50)),
-        new("claude-haiku-4-5", "Claude Haiku 4.5", new ModelRateSet(1.00, 1.25, 0.10, 5.00)),
-        new("claude-sonnet-4-6", "Claude Sonnet 4.6", new ModelRateSet(3.00, 3.75, 0.30, 15.00)),
-        new("claude-sonnet-5-6", "Claude Sonnet 5.6", new ModelRateSet(2.00, 2.50, 0.10, 10.00)),
-        new("claude-opus-5-6", "Claude Opus 5.6", new ModelRateSet(4.00, 5.00, 0.20, 20.00)),
-        new("claude-fable-5-2", "Claude Fable 5.2", new ModelRateSet(8.00, 10.00, 0.20, 40.00))
+        new("claude-haiku-4-5", "Claude Haiku 4.5", CapabilityRank: 10, new ModelRateSet(1.00, 1.25, 0.10, 5.00)),
+        new("claude-sonnet-4-6", "Claude Sonnet 4.6", CapabilityRank: 20, new ModelRateSet(3.00, 3.75, 0.30, 15.00)),
+        new("claude-sonnet-5-6", "Claude Sonnet 5.6", CapabilityRank: 25, new ModelRateSet(2.00, 2.50, 0.10, 10.00)),
+        new("claude-opus-5-6", "Claude Opus 5.6", CapabilityRank: 30, new ModelRateSet(4.00, 5.00, 0.20, 20.00)),
+        new("claude-fable-5-2", "Claude Fable 5.2", CapabilityRank: 40, new ModelRateSet(8.00, 10.00, 0.20, 40.00))
     ];
 
     /// <summary>Current starting-model choices offered in Settings, ordered from fastest/cheapest to most capable.</summary>
@@ -143,6 +145,13 @@ public static class ModelPricing
 
     public static string? ResolveCanonicalModelId(string? modelId) =>
         FindRow(modelId)?.CanonicalId;
+
+    /// <summary>
+    /// Relative capability rank for known models (higher = stronger), used so escalation never offers to switch
+    /// from a stronger starting model to an equal or weaker/older one. Returns null for unknown models.
+    /// </summary>
+    public static int? GetCapabilityRank(string? modelId) =>
+        FindRow(modelId)?.CapabilityRank;
 
     /// <summary>
     /// Formats a model ID as a plain human-readable name (e.g. "claude-haiku-5-5" -> "Claude Haiku 5.5").

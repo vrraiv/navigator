@@ -325,11 +325,15 @@ public sealed class Phase3SettingsWindowTests
 
     [Theory]
     [InlineData("0", "3.00", "5.00", "Per-request")]
+    [InlineData("0,50", "3.00", "5.00", "Per-request")]
+    [InlineData("2,50", "3.00", "5.00", "Per-request")]
     [InlineData("50.01", "3.00", "5.00", "Per-request")]
     [InlineData("abc", "3.00", "5.00", "Per-request")]
     [InlineData("1.00", "-1", "5.00", "Per-session")]
+    [InlineData("1.00", "3,50", "5.00", "Per-session")]
     [InlineData("1.00", "100.01", "5.00", "Per-session")]
     [InlineData("1.00", "3.00", "0", "Per-day")]
+    [InlineData("1.00", "3.00", "2,50", "Per-day")]
     [InlineData("1.00", "3.00", "250.01", "Per-day")]
     public void SettingsFormState_Validate_RejectsOutOfRangeOrMalformedSpendLimits(
         string req, string sess, string day, string expectedField)
@@ -347,18 +351,25 @@ public sealed class Phase3SettingsWindowTests
     }
 
     [Theory]
-    [InlineData("Space", "Ctrl+Alt+S", "Ctrl+Shift+C", "modifier")]
-    [InlineData("Ctrl+Alt+999", "Ctrl+Alt+S", "Ctrl+Shift+C", "modifier")]
-    [InlineData("Ctrl+Shift+Esc", "Ctrl+Alt+S", "Ctrl+Shift+C", "reserved")]
-    [InlineData("Ctrl+Alt+Space", "Ctrl+Shift+Y", "Ctrl+Shift+C", "reserved")]
-    [InlineData("Ctrl+Alt+Space", "Ctrl+Alt+S", "Ctrl+Shift+N", "reserved")]
-    [InlineData("Ctrl+Alt+S", "Alt+Ctrl+S", "Ctrl+Shift+C", "same shortcut")]
-    [InlineData("Ctrl+Alt+Space", "Ctrl+Shift+C", "Shift+Ctrl+C", "same shortcut")]
+    [InlineData("RightAlt", "Space", "Ctrl+Alt+S", "Ctrl+Shift+C", "Ctrl, Alt, or Win")]
+    [InlineData("RightAlt", "Shift+C", "Ctrl+Alt+S", "Ctrl+Shift+C", "Shift alone")]
+    [InlineData("RightAlt", "Ctrl+Alt+999", "Ctrl+Alt+S", "Ctrl+Shift+C", "Ctrl, Alt, or Win")]
+    [InlineData("RightAlt", "Ctrl+Shift+Esc", "Ctrl+Alt+S", "Ctrl+Shift+C", "Esc")]
+    [InlineData("RightAlt", "Ctrl+Alt+Shift+Esc", "Ctrl+Alt+S", "Ctrl+Shift+C", "Esc")]
+    [InlineData("RightAlt", "Ctrl+Alt+Space", "Ctrl+Alt+S", "Alt+Esc", "Esc")]
+    [InlineData("RightAlt", "Ctrl+Alt+Space", "Ctrl+Shift+Y", "Ctrl+Shift+C", "reserved")]
+    [InlineData("RightAlt", "Ctrl+Alt+Shift+Y", "Ctrl+Alt+S", "Ctrl+Shift+C", "reserved")]
+    [InlineData("RightAlt", "Ctrl+Alt+Space", "Ctrl+Alt+S", "Ctrl+Shift+N", "reserved")]
+    [InlineData("RightAlt", "Ctrl+Alt+Space", "Ctrl+Alt+Shift+N", "Ctrl+Shift+C", "reserved")]
+    [InlineData("F9", "Ctrl+Alt+F9", "Ctrl+Alt+S", "Ctrl+Shift+C", "Push to talk")]
+    [InlineData("RightAlt", "Ctrl+Alt+S", "Alt+Ctrl+S", "Ctrl+Shift+C", "same shortcut")]
+    [InlineData("RightAlt", "Ctrl+Alt+Space", "Ctrl+Shift+C", "Shift+Ctrl+C", "same shortcut")]
     public void SettingsFormState_Validate_RejectsInvalidReservedOrDuplicateHotkeys(
-        string toggle, string region, string clear, string expectedReason)
+        string ptt, string toggle, string region, string clear, string expectedReason)
     {
         SettingsDraft draft = SettingsFormState.FromSettings(new AppSettings()) with
         {
+            PushToTalkHotkey = ptt,
             ToggleWindowHotkey = toggle,
             RegionSelectHotkey = region,
             ClearAnnotationsHotkey = clear
@@ -370,12 +381,23 @@ public sealed class Phase3SettingsWindowTests
     }
 
     [Fact]
-    public void SettingsFormState_FormatCapturedChord_AndLiveKillSwitchRebinding_WorkCleanly()
+    public void SettingsFormState_FormatCapturedChord_DigitsAndLiveKillSwitchRebinding_WorkCleanly()
     {
         Assert.Equal("Ctrl+Alt+N", SettingsFormState.FormatCapturedChord(ModifierKeys.Control | ModifierKeys.Alt, Key.N));
+        Assert.Equal("Ctrl+Alt+5", SettingsFormState.FormatCapturedChord(ModifierKeys.Control | ModifierKeys.Alt, Key.D5));
         Assert.Equal("Alt+Space", SettingsFormState.FormatCapturedChord(ModifierKeys.Alt, Key.System, Key.Space));
+        Assert.Null(SettingsFormState.FormatCapturedChord(ModifierKeys.Shift, Key.C));
         Assert.Null(SettingsFormState.FormatCapturedChord(ModifierKeys.Control, Key.LeftCtrl));
         Assert.Null(SettingsFormState.FormatCapturedChord(ModifierKeys.None, Key.A));
+
+        // Digit chords must stay digits (never Enum.TryParse<Key>("5") -> Key.Clear!).
+        SettingsDraft digitDraft = SettingsFormState.FromSettings(new AppSettings()) with
+        {
+            ToggleWindowHotkey = "ctrl+alt+5"
+        };
+        SettingsValidationResult digitVal = SettingsFormState.Validate(digitDraft);
+        Assert.True(digitVal.IsValid, digitVal.ErrorMessage);
+        Assert.Equal("Ctrl+Alt+5", digitVal.Update!.ToggleWindowHotkey);
 
         Assert.True(TrayIconService.TryParseHotKey("Ctrl+Alt+5", out uint mods, out uint vk));
         Assert.True(mods != 0 && vk == (uint)KeyInterop.VirtualKeyFromKey(Key.D5));
@@ -389,6 +411,150 @@ public sealed class Phase3SettingsWindowTests
         Assert.NotEqual(initialPtt, ks.PushToTalkVirtualKey);
         Assert.True(ks.SetClearAnnotationsHotkey("Ctrl+Alt+X"));
         Assert.NotEqual(initialClearVk, ks.ClearAnnotationsVirtualKey);
+    }
+
+    [Fact]
+    public void ModelEscalation_NeverDowngradesFromStrongerStartingModel_AndDefaultsToSonnet56()
+    {
+        Assert.Equal("claude-sonnet-5-6", new AppSettings().EscalationModel);
+        Assert.Equal("Claude Sonnet 5.6", ModelEscalationTracker.FormatFriendlyModelName("claude-sonnet-5-6"));
+        Assert.Equal("Claude Sonnet 4.6", ModelEscalationTracker.FormatFriendlyModelName("claude-sonnet-4-6"));
+
+        static ModelEscalationTracker StalledTracker(string startingModel)
+        {
+            var t = new ModelEscalationTracker(startingModel);
+            for (int i = 0; i < 3; i++)
+            {
+                t.RecordTurnOutcome(hadErrorOrTruncation: true, hadMeaningfulProgress: false, $"err {i}");
+            }
+            return t;
+        }
+
+        // Upgrading to a higher-ranked model is offered.
+        Assert.True(StalledTracker("claude-haiku-5-5").ShouldOfferEscalation(true, "claude-sonnet-5-6", 3));
+        Assert.True(StalledTracker("claude-sonnet-5-6").ShouldOfferEscalation(true, "claude-opus-5-6", 3));
+        Assert.True(StalledTracker("claude-opus-5-6").ShouldOfferEscalation(true, "claude-fable-5-2", 3));
+
+        // Same or weaker/older models are never offered.
+        Assert.False(StalledTracker("claude-sonnet-5-6").ShouldOfferEscalation(true, "claude-sonnet-4-6", 3));
+        Assert.False(StalledTracker("claude-sonnet-5-6").ShouldOfferEscalation(true, "claude-sonnet-5-6-20260301", 3));
+        Assert.False(StalledTracker("claude-opus-5-6").ShouldOfferEscalation(true, "claude-sonnet-5-6", 3));
+        Assert.False(StalledTracker("claude-opus-5-6").ShouldOfferEscalation(true, "claude-sonnet-4-6", 3));
+        Assert.False(StalledTracker("claude-fable-5-2").ShouldOfferEscalation(true, "claude-opus-5-6", 3));
+    }
+
+    [Fact]
+    public void SettingsFormState_PreservesBlankEffortAndConcurrentDiskEdits_AndSkipsNoOpRewrite()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            string basePath = Path.Combine(dir, "appsettings.json");
+            string userPath = Path.Combine(dir, "user-settings.json");
+            File.WriteAllText(basePath, """{ "Model": "claude-haiku-5-5", "Effort": "medium", "MaxTurns": 35, "WhisperModel": "auto" }""");
+            string commentedInitial = "// user note\n{\n  \"Effort\": \"\"\n}\n";
+            File.WriteAllText(userPath, commentedInitial);
+
+            var store = new UserSettingsStore(basePath, userPath);
+            Assert.Equal("", store.Current.Effort);
+
+            SettingsDraft baseline = SettingsFormState.FromSettings(store.Current);
+            Assert.Equal("", baseline.Effort);
+
+            // 1. Clicking Save with zero changes leaves the file (and its comment) completely untouched.
+            SettingsSaveResult noop = SettingsFormState.SaveToStore(store, baseline, baseline);
+            Assert.True(noop.Saved);
+            Assert.Equal(commentedInitial, File.ReadAllText(userPath));
+
+            // 2. While Settings is open, user hand-edits WhisperModel and MaxTurns in Notepad, then changes only MaxCostUsd in Settings.
+            File.WriteAllText(userPath, """{ "Effort": "", "WhisperModel": "base.en", "MaxTurns": 80 }""");
+            SettingsDraft edited = baseline with { MaxCostUsdText = "2.50" };
+            SettingsSaveResult saved = SettingsFormState.SaveToStore(store, edited, baseline);
+            Assert.True(saved.Saved, saved.ErrorMessage);
+
+            var reloaded = new UserSettingsStore(basePath, userPath).Current;
+            Assert.Equal("", reloaded.Effort);
+            Assert.Equal("base.en", reloaded.WhisperModel);
+            Assert.Equal(80, reloaded.MaxTurns);
+            Assert.Equal(2.50, reloaded.MaxCostUsd, precision: 4);
+        }
+        finally
+        {
+            DeleteTempDir(dir);
+        }
+    }
+
+    [Fact]
+    public async Task PressKey_PreviewOnlyAllowsKeysWhenNavigatorInFront_AndLiveAllowsSystemShellShortcuts()
+    {
+        async Task<(bool IsError, string Content)> RunKeyAsync(string key, bool dryRun)
+        {
+            bool isErr = false;
+            string content = string.Empty;
+            int call = 0;
+
+            using var client = new ClaudeAgentClient(new StubResponseHandler(body =>
+            {
+                call++;
+                if (call == 1)
+                {
+                    return $$"""
+                    {
+                      "id": "m1", "type": "message", "role": "assistant", "model": "claude-haiku-5-5", "stop_reason": "tool_use",
+                      "content": [{ "type": "tool_use", "id": "tk", "name": "press_key", "input": { "key": "{{key}}" } }],
+                      "usage": { "input_tokens": 500, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 20 }
+                    }
+                    """;
+                }
+
+                JsonObject req = JsonNode.Parse(body)!.AsObject();
+                foreach (JsonNode? msg in req["messages"]!.AsArray())
+                {
+                    if (msg?["content"] is not JsonArray blocks) continue;
+                    foreach (JsonNode? block in blocks)
+                    {
+                        if (block?["tool_use_id"]?.GetValue<string>() == "tk")
+                        {
+                            isErr = block["is_error"]?.GetValue<bool>() == true;
+                            content = block["content"]?.ToJsonString() ?? string.Empty;
+                        }
+                    }
+                }
+
+                return """
+                {
+                  "id": "m2", "type": "message", "role": "assistant", "model": "claude-haiku-5-5", "stop_reason": "tool_use",
+                  "content": [{ "type": "tool_use", "id": "td", "name": "done", "input": { "summary": "Done." } }],
+                  "usage": { "input_tokens": 500, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 20 }
+                }
+                """;
+            }));
+
+            var controller = new AgentController(
+                new AppSettings { OverlayPreviewDelayMs = 50 },
+                new FixedFrameCapture(),
+                new StubEditableUia(),
+                InputService.CreateSuppressed(),
+                new SilentOverlay(),
+                client,
+                apiKeyProvider: () => "sk-ant-test",
+                windowProbe: new FixedWindowProbe(WindowProbeInfo.Self(new IntPtr(0x5E77), "Navigator")));
+
+            await controller.RunAsync("Test key", dryRun: dryRun, IntPtr.Zero, CancellationToken.None);
+            return (isErr, content);
+        }
+
+        // Preview Only returns dry-run preview text even when Navigator's own bar has focus.
+        var (dryErr, dryContent) = await RunKeyAsync("Tab", dryRun: true);
+        Assert.False(dryErr, dryContent);
+        Assert.Contains("Dry Run", dryContent, StringComparison.OrdinalIgnoreCase);
+
+        // Live system shell shortcuts (Alt+Tab, Win+D) are allowed even when Navigator has focus.
+        var (altTabErr, _) = await RunKeyAsync("Alt+Tab", dryRun: false);
+        Assert.False(altTabErr);
+
+        var (winDErr, _) = await RunKeyAsync("Win+D", dryRun: false);
+        Assert.False(winDErr);
     }
 
     // -------------------------------------------------------------------------

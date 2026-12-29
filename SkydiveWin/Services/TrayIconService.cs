@@ -128,6 +128,30 @@ public sealed class TrayIconService : IDisposable
         return _regionHotKeyRegistered;
     }
 
+    /// <summary>
+    /// Unregisters both system hotkeys before re-registering them so swapping Toggle and Region chords
+    /// in a single Settings save never collides with Navigator's own previous registration.
+    /// </summary>
+    public void UnregisterSystemHotkeys()
+    {
+        if (_disposed || _hwnd == IntPtr.Zero)
+        {
+            return;
+        }
+
+        if (_hotKeyRegistered)
+        {
+            NativeMethods.UnregisterHotKey(_hwnd, ToggleHotKeyId);
+            _hotKeyRegistered = false;
+        }
+
+        if (_regionHotKeyRegistered)
+        {
+            NativeMethods.UnregisterHotKey(_hwnd, RegionHotKeyId);
+            _regionHotKeyRegistered = false;
+        }
+    }
+
     public void UpdateTooltip(string tooltip)
     {
         if (!_installed || _disposed || _hwnd == IntPtr.Zero)

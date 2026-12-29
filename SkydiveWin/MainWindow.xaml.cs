@@ -217,6 +217,9 @@ public partial class MainWindow : Window
 
     private void RegisterSystemHotkeys(bool notifyUserOnConflict)
     {
+        // Unregister both first so swapping Toggle and Region shortcuts in one save never collides with itself.
+        _trayIcon.UnregisterSystemHotkeys();
+
         string? registeredToggle = null;
         foreach (string candidate in TrayIconService.GetToggleHotkeyCandidates(_settings.ToggleWindowHotkey))
         {
@@ -313,7 +316,8 @@ public partial class MainWindow : Window
 
         if (_settingsStore is not null && _runCts is null)
         {
-            _settings = _settingsStore.ReloadFromDisk();
+            AppSettings reloaded = _settingsStore.ReloadFromDisk();
+            ApplyRuntimeHotkeysFromSettings(reloaded, notifyUserOnConflict: false);
         }
 
         double? todaySpend = _spendTracker?.DailySpendUsd;
@@ -336,14 +340,8 @@ public partial class MainWindow : Window
         win.Activate();
     }
 
-    private void OnUserSettingsChanged(AppSettings updated)
+    private void ApplyRuntimeHotkeysFromSettings(AppSettings updated, bool notifyUserOnConflict)
     {
-        if (!Dispatcher.CheckAccess())
-        {
-            Dispatcher.InvokeAsync(() => OnUserSettingsChanged(updated));
-            return;
-        }
-
         AppSettings previous = _settings;
         _settings = updated.Clone();
 
@@ -355,14 +353,26 @@ public partial class MainWindow : Window
             || !string.Equals(previous.RegionSelectHotkey, _settings.RegionSelectHotkey, StringComparison.OrdinalIgnoreCase);
         if (systemHotkeyChanged && _hwnd != IntPtr.Zero)
         {
-            RegisterSystemHotkeys(notifyUserOnConflict: true);
+            RegisterSystemHotkeys(notifyUserOnConflict);
         }
         else
         {
             UpdateHotkeyHintsAndTooltips();
         }
+    }
 
-        bool modelChanged = !string.Equals(previous.Model, _settings.Model, StringComparison.OrdinalIgnoreCase);
+    private void OnUserSettingsChanged(AppSettings updated)
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.InvokeAsync(() => OnUserSettingsChanged(updated));
+            return;
+        }
+
+        string previousModel = _settings.Model;
+        ApplyRuntimeHotkeysFromSettings(updated, notifyUserOnConflict: true);
+
+        bool modelChanged = !string.Equals(previousModel, _settings.Model, StringComparison.OrdinalIgnoreCase);
         WriteDiagnosticLog(
             $"Settings saved · Model: {_settings.Model} · Effort: {_settings.Effort} · MaxTurns: {_settings.MaxTurns} " +
             $"· Limits: ${_settings.MaxCostUsd:F2}/${_settings.MaxSessionCostUsd:F2}/${_settings.MaxDailyCostUsd:F2}");
@@ -373,6 +383,34 @@ public partial class MainWindow : Window
         else
         {
             AppendActivity("Saved settings — changes apply on your next request.");
+        }
+    }
+
+    private bool HideSettingsWindowForRun()
+    {
+        if (_settingsWindow is { IsLoaded: true, IsVisible: true })
+        {
+            _settingsWindow.Hide();
+            return true;
+        }
+
+        return false;
+    }
+
+    private void RestoreSettingsWindowAfterRun()
+    {
+        if (_settingsWindow is { IsLoaded: true, IsVisible: false })
+        {
+            bool prevShowActivated = _settingsWindow.ShowActivated;
+            _settingsWindow.ShowActivated = false;
+            try
+            {
+                _settingsWindow.Show();
+            }
+            finally
+            {
+                _settingsWindow.ShowActivated = prevShowActivated;
+            }
         }
     }
 
@@ -1461,7 +1499,8 @@ public partial class MainWindow : Window
         SetRunningUiState(true);
 
         // Hide MainWindow from DWM screen capture for the duration of the run,
-        // and wait two DWM frames before the first screenshot.
+        // and hide any open Settings window so it doesn't sit invisibly over the app underneath.
+        bool hidSettingsForRun = HideSettingsWindowForRun();
         SetCaptureExclusion(exclude: true);
 
         IntPtr focusTarget = region is { AnchorWindowHandle: var ah } && ah != IntPtr.Zero
@@ -1505,6 +1544,10 @@ public partial class MainWindow : Window
         finally
         {
             SetCaptureExclusion(exclude: false);
+            if (hidSettingsForRun)
+            {
+                RestoreSettingsWindowAfterRun();
+            }
             _killSwitch.AttachCancellationSource(null);
             _runCts?.Dispose();
             _runCts = null;
@@ -1526,6 +1569,7 @@ public partial class MainWindow : Window
         _runCts = new CancellationTokenSource();
         _killSwitch.AttachCancellationSource(_runCts);
         SetRunningUiState(true);
+        bool hidSettingsForRun = HideSettingsWindowForRun();
         SetCaptureExclusion(exclude: true);
 
         if (!dryRun && targetHwnd != IntPtr.Zero && NativeMethods.IsWindowVisible(targetHwnd))
@@ -1561,6 +1605,10 @@ public partial class MainWindow : Window
         finally
         {
             SetCaptureExclusion(exclude: false);
+            if (hidSettingsForRun)
+            {
+                RestoreSettingsWindowAfterRun();
+            }
             _killSwitch.AttachCancellationSource(null);
             _runCts?.Dispose();
             _runCts = null;

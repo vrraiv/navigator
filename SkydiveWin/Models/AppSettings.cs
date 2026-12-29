@@ -8,7 +8,7 @@ public sealed class AppSettings
     public string Model { get; set; } = "claude-haiku-5-5";
     public string WatcherVerifyModel { get; set; } = "claude-haiku-5-5";
     public bool EnableModelEscalation { get; set; } = true;
-    public string EscalationModel { get; set; } = "claude-sonnet-4-6";
+    public string EscalationModel { get; set; } = "claude-sonnet-5-6";
     public int EscalationFailureThreshold { get; set; } = 3;
     public bool AskBeforeEscalating { get; set; } = true;
     public string Effort { get; set; } = "medium";
@@ -114,7 +114,7 @@ public sealed class AppSettings
 
         if (string.IsNullOrWhiteSpace(EscalationModel))
         {
-            EscalationModel = "claude-sonnet-4-6";
+            EscalationModel = "claude-sonnet-5-6";
         }
         else
         {

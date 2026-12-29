@@ -214,7 +214,7 @@
             <Setter Property="BorderBrush" Value="#334155" />
             <Setter Property="BorderThickness" Value="1" />
             <Setter Property="FontFamily" Value="Segoe UI Variable Text, Segoe UI" />
-            <Setter Property="FontSize" Value="12" />
+            <Setter Property="FontSize" Value="11.5" />
             <Setter Property="Height" Value="33" />
             <Setter Property="Cursor" Value="Hand" />
             <Setter Property="FocusVisualStyle" Value="{x:Null}" />
@@ -226,7 +226,7 @@
                                 Background="{TemplateBinding Background}"
                                 BorderBrush="{TemplateBinding BorderBrush}"
                                 BorderThickness="{TemplateBinding BorderThickness}"
-                                Padding="10,0">
+                                Padding="6,0">
                             <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
                         </Border>
                         <ControlTemplate.Triggers>
@@ -338,9 +338,9 @@
                     <!-- Section 1: Model & Effort -->
                     <Grid Margin="0,0,0,12">
                         <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="1.35*" />
+                            <ColumnDefinition Width="1.1*" />
                             <ColumnDefinition Width="14" />
-                            <ColumnDefinition Width="1*" />
+                            <ColumnDefinition Width="1.2*" />
                         </Grid.ColumnDefinitions>
 
                         <StackPanel Grid.Column="0">
@@ -359,24 +359,32 @@
                             <TextBlock Text="EFFORT" Style="{StaticResource SectionHeading}" />
                             <Grid>
                                 <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="6" />
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="6" />
-                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="1.15*" />
+                                    <ColumnDefinition Width="5" />
+                                    <ColumnDefinition Width="0.85*" />
+                                    <ColumnDefinition Width="5" />
+                                    <ColumnDefinition Width="1.15*" />
+                                    <ColumnDefinition Width="5" />
+                                    <ColumnDefinition Width="0.85*" />
                                 </Grid.ColumnDefinitions>
-                                <RadioButton x:Name="EffortLowRadio"
+                                <RadioButton x:Name="EffortDefaultRadio"
                                              Grid.Column="0"
+                                             GroupName="EffortGroup"
+                                             Content="Default"
+                                             ToolTip="Use the model's built-in default effort"
+                                             Style="{StaticResource EffortSegmentButton}" />
+                                <RadioButton x:Name="EffortLowRadio"
+                                             Grid.Column="2"
                                              GroupName="EffortGroup"
                                              Content="Low"
                                              Style="{StaticResource EffortSegmentButton}" />
                                 <RadioButton x:Name="EffortMediumRadio"
-                                             Grid.Column="2"
+                                             Grid.Column="4"
                                              GroupName="EffortGroup"
                                              Content="Medium"
                                              Style="{StaticResource EffortSegmentButton}" />
                                 <RadioButton x:Name="EffortHighRadio"
-                                             Grid.Column="4"
+                                             Grid.Column="6"
                                              GroupName="EffortGroup"
                                              Content="High"
                                              Style="{StaticResource EffortSegmentButton}" />

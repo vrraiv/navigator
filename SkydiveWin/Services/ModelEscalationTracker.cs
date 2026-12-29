@@ -58,7 +58,16 @@ public sealed class ModelEscalationTracker
             return false;
         }
 
-        if (ActiveModel.Equals(escalationModel.Trim(), StringComparison.OrdinalIgnoreCase))
+        string target = escalationModel.Trim();
+        if (ModelPricing.IsSameConfiguredModel(ActiveModel, target))
+        {
+            return false;
+        }
+
+        // Never offer to "escalate" to an equal or weaker/older model (e.g. Opus 5.6 -> Sonnet 5.6 or Sonnet 5.6 -> Sonnet 4.6).
+        int? activeRank = ModelPricing.GetCapabilityRank(ActiveModel);
+        int? targetRank = ModelPricing.GetCapabilityRank(target);
+        if (activeRank.HasValue && targetRank.HasValue && targetRank.Value <= activeRank.Value)
         {
             return false;
         }
@@ -113,7 +122,16 @@ public sealed class ModelEscalationTracker
             return "stronger model";
         }
 
+        if (ModelPricing.ResolveCanonicalModelId(modelId) is not null)
+        {
+            return ModelPricing.FormatPlainName(modelId);
+        }
+
         string lower = modelId.Trim().ToLowerInvariant();
+        if (lower.Contains("fable"))
+        {
+            return "Claude Fable";
+        }
         if (lower.Contains("opus"))
         {
             return "Claude Opus";

@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Windows.Input;
+using SkydiveWin.Interop;
 using SkydiveWin.Models;
 
 namespace SkydiveWin.Services;
@@ -71,6 +72,92 @@ public sealed record ValidatedSettingsUpdate(
         target.RegionSelectHotkey = RegionSelectHotkey;
         target.ClearAnnotationsHotkey = ClearAnnotationsHotkey;
     }
+
+    /// <summary>
+    /// Applies ONLY the Settings-window fields that differ from <paramref name="baseline"/>, so unrelated fields
+    /// (including concurrent hand edits to user-settings.json while the window was open) are never overwritten.
+    /// Returns true if at least one field changed.
+    /// </summary>
+    public bool ApplyChangedTo(AppSettings target, ValidatedSettingsUpdate baseline)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        ArgumentNullException.ThrowIfNull(baseline);
+
+        bool changed = false;
+        if (!string.Equals(StartingModelId, baseline.StartingModelId, StringComparison.OrdinalIgnoreCase))
+        {
+            target.Model = StartingModelId;
+            changed = true;
+        }
+
+        if (MaxTurns != baseline.MaxTurns)
+        {
+            target.MaxTurns = MaxTurns;
+            changed = true;
+        }
+
+        if (!string.Equals(Effort, baseline.Effort, StringComparison.OrdinalIgnoreCase))
+        {
+            target.Effort = Effort;
+            changed = true;
+        }
+
+        if (Math.Abs(MaxCostUsd - baseline.MaxCostUsd) > 1e-9)
+        {
+            target.MaxCostUsd = MaxCostUsd;
+            changed = true;
+        }
+
+        if (Math.Abs(MaxSessionCostUsd - baseline.MaxSessionCostUsd) > 1e-9)
+        {
+            target.MaxSessionCostUsd = MaxSessionCostUsd;
+            changed = true;
+        }
+
+        if (Math.Abs(MaxDailyCostUsd - baseline.MaxDailyCostUsd) > 1e-9)
+        {
+            target.MaxDailyCostUsd = MaxDailyCostUsd;
+            changed = true;
+        }
+
+        if (ApprovalTimeoutSeconds != baseline.ApprovalTimeoutSeconds)
+        {
+            target.ApprovalTimeoutSeconds = ApprovalTimeoutSeconds;
+            changed = true;
+        }
+
+        if (SendGuardTimeoutSeconds != baseline.SendGuardTimeoutSeconds)
+        {
+            target.SendGuardTimeoutSeconds = SendGuardTimeoutSeconds;
+            changed = true;
+        }
+
+        if (!string.Equals(PushToTalkHotkey, baseline.PushToTalkHotkey, StringComparison.OrdinalIgnoreCase))
+        {
+            target.PushToTalkHotkey = PushToTalkHotkey;
+            changed = true;
+        }
+
+        if (!string.Equals(ToggleWindowHotkey, baseline.ToggleWindowHotkey, StringComparison.OrdinalIgnoreCase))
+        {
+            target.ToggleWindowHotkey = ToggleWindowHotkey;
+            changed = true;
+        }
+
+        if (!string.Equals(RegionSelectHotkey, baseline.RegionSelectHotkey, StringComparison.OrdinalIgnoreCase))
+        {
+            target.RegionSelectHotkey = RegionSelectHotkey;
+            changed = true;
+        }
+
+        if (!string.Equals(ClearAnnotationsHotkey, baseline.ClearAnnotationsHotkey, StringComparison.OrdinalIgnoreCase))
+        {
+            target.ClearAnnotationsHotkey = ClearAnnotationsHotkey;
+            changed = true;
+        }
+
+        return changed;
+    }
 }
 
 public sealed record SettingsValidationResult(
@@ -112,6 +199,7 @@ public static class SettingsFormState
 
     public static readonly IReadOnlyList<EffortOption> EffortOptions =
     [
+        new("", "Default"),
         new("low", "Low"),
         new("medium", "Medium"),
         new("high", "High")
@@ -139,14 +227,6 @@ public static class SettingsFormState
         new("F8", "F8"),
         new("F9", "F9")
     ];
-
-    private static readonly HashSet<string> ReservedSafetyChords = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "ctrl+shift+esc",
-        "ctrl+shift+escape",
-        "ctrl+shift+y",
-        "ctrl+shift+n"
-    };
 
     public static IReadOnlyList<StartingModelOption> GetStartingModelOptions(string? currentModelId)
     {
@@ -221,11 +301,10 @@ public static class SettingsFormState
         AppSettings clean = settings.Clone();
         clean.SanitizeInPlace();
 
-        string effort = string.IsNullOrWhiteSpace(clean.Effort) ? "medium" : clean.Effort;
         return new SettingsDraft(
             StartingModelId: clean.Model,
             MaxTurns: clean.MaxTurns,
-            Effort: effort,
+            Effort: clean.Effort,
             MaxCostUsdText: clean.MaxCostUsd.ToString("0.00", CultureInfo.InvariantCulture),
             MaxSessionCostUsdText: clean.MaxSessionCostUsd.ToString("0.00", CultureInfo.InvariantCulture),
             MaxDailyCostUsdText: clean.MaxDailyCostUsd.ToString("0.00", CultureInfo.InvariantCulture),
@@ -260,24 +339,24 @@ public static class SettingsFormState
         }
 
         string effort = (draft.Effort ?? string.Empty).Trim().ToLowerInvariant();
-        if (effort is not ("low" or "medium" or "high"))
+        if (effort is not ("" or "low" or "medium" or "high"))
         {
-            return SettingsValidationResult.Invalid("Choose Low, Medium, or High effort.");
+            return SettingsValidationResult.Invalid("Choose Default, Low, Medium, or High effort.");
         }
 
         if (!TryParseSpendLimit(draft.MaxCostUsdText, MinSpendLimitUsd, MaxRequestSpendLimitUsd, out double maxCostUsd))
         {
-            return SettingsValidationResult.Invalid("Per-request limit must be between $0.01 and $50.00.");
+            return SettingsValidationResult.Invalid("Per-request limit must be between $0.01 and $50.00 (use a decimal point, e.g. 1.00).");
         }
 
         if (!TryParseSpendLimit(draft.MaxSessionCostUsdText, MinSpendLimitUsd, MaxSessionSpendLimitUsd, out double maxSessionCostUsd))
         {
-            return SettingsValidationResult.Invalid("Per-session limit must be between $0.01 and $100.00.");
+            return SettingsValidationResult.Invalid("Per-session limit must be between $0.01 and $100.00 (use a decimal point, e.g. 3.00).");
         }
 
         if (!TryParseSpendLimit(draft.MaxDailyCostUsdText, MinSpendLimitUsd, MaxDailySpendLimitUsd, out double maxDailyCostUsd))
         {
-            return SettingsValidationResult.Invalid("Per-day limit must be between $0.01 and $250.00.");
+            return SettingsValidationResult.Invalid("Per-day limit must be between $0.01 and $250.00 (use a decimal point, e.g. 5.00).");
         }
 
         if (draft.ApprovalTimeoutSeconds != 0 && draft.ApprovalTimeoutSeconds is < 10 or > 600)
@@ -291,22 +370,22 @@ public static class SettingsFormState
         }
 
         string ptt = (draft.PushToTalkHotkey ?? string.Empty).Trim();
-        if (!KillSwitchService.TryResolveVirtualKey(ptt, out _))
+        if (!KillSwitchService.TryResolveVirtualKey(ptt, out uint pttVk))
         {
             return SettingsValidationResult.Invalid("Choose a valid Push to talk key.");
         }
 
-        if (!TryValidateChord(draft.ToggleWindowHotkey, "Show / hide Navigator", out string toggleChord, out string? toggleErr))
+        if (!TryValidateChord(draft.ToggleWindowHotkey, "Show / hide Navigator", ptt, pttVk, out string toggleChord, out string? toggleErr))
         {
             return SettingsValidationResult.Invalid(toggleErr!);
         }
 
-        if (!TryValidateChord(draft.RegionSelectHotkey, "Select screen area", out string regionChord, out string? regionErr))
+        if (!TryValidateChord(draft.RegionSelectHotkey, "Select screen area", ptt, pttVk, out string regionChord, out string? regionErr))
         {
             return SettingsValidationResult.Invalid(regionErr!);
         }
 
-        if (!TryValidateChord(draft.ClearAnnotationsHotkey, "Clear onscreen overlays", out string clearChord, out string? clearErr))
+        if (!TryValidateChord(draft.ClearAnnotationsHotkey, "Clear onscreen overlays", ptt, pttVk, out string clearChord, out string? clearErr))
         {
             return SettingsValidationResult.Invalid(clearErr!);
         }
@@ -345,7 +424,10 @@ public static class SettingsFormState
             ClearAnnotationsHotkey: clearChord));
     }
 
-    public static SettingsSaveResult SaveToStore(UserSettingsStore store, SettingsDraft draft)
+    public static SettingsSaveResult SaveToStore(
+        UserSettingsStore store,
+        SettingsDraft draft,
+        SettingsDraft? baselineDraft = null)
     {
         ArgumentNullException.ThrowIfNull(store);
         SettingsValidationResult validation = Validate(draft);
@@ -354,9 +436,35 @@ public static class SettingsFormState
             return new SettingsSaveResult(false, validation.ErrorMessage ?? "Invalid settings.", null);
         }
 
+        ValidatedSettingsUpdate? baselineUpdate = null;
+        if (baselineDraft is not null)
+        {
+            SettingsValidationResult baseVal = Validate(baselineDraft);
+            if (baseVal.IsValid)
+            {
+                baselineUpdate = baseVal.Update;
+            }
+        }
+
+        if (baselineUpdate is not null && validation.Update == baselineUpdate)
+        {
+            // Nothing changed in the Settings window — leave user-settings.json (and any comments in it) untouched.
+            return new SettingsSaveResult(true, null, store.Current);
+        }
+
         try
         {
-            AppSettings updated = store.SaveChanges(s => validation.Update.ApplyTo(s));
+            AppSettings updated = store.SaveChanges(s =>
+            {
+                if (baselineUpdate is not null)
+                {
+                    validation.Update.ApplyChangedTo(s, baselineUpdate);
+                }
+                else
+                {
+                    validation.Update.ApplyTo(s);
+                }
+            });
             return new SettingsSaveResult(true, null, updated);
         }
         catch (Exception ex)
@@ -367,7 +475,7 @@ public static class SettingsFormState
 
     /// <summary>
     /// Formats a captured WPF key combination (e.g. Ctrl+Alt+N) into a TrayIconService/KillSwitchService-compatible
-    /// shortcut string, or returns null when the press is incomplete (bare modifier or missing modifier).
+    /// shortcut string, or returns null when the press is incomplete (bare modifier, missing Ctrl/Alt/Win, or Shift-only).
     /// </summary>
     public static string? FormatCapturedChord(ModifierKeys modifiers, Key rawKey, Key systemKey = Key.None)
     {
@@ -378,7 +486,8 @@ public static class SettingsFormState
             return null;
         }
 
-        if (modifiers == ModifierKeys.None)
+        // Shift-only chords (e.g. Shift+C) would hijack uppercase typing in every app; require Ctrl, Alt, or Win.
+        if ((modifiers & (ModifierKeys.Control | ModifierKeys.Alt | ModifierKeys.Windows)) == ModifierKeys.None)
         {
             return null;
         }
@@ -436,7 +545,7 @@ public static class SettingsFormState
             cleaned = cleaned[1..].Trim();
         }
 
-        if (!double.TryParse(cleaned, NumberStyles.AllowDecimalPoint | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out double parsed))
+        if (!double.TryParse(cleaned, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out double parsed))
         {
             return false;
         }
@@ -450,20 +559,34 @@ public static class SettingsFormState
         return true;
     }
 
-    private static bool TryValidateChord(string? raw, string label, out string canonical, out string? error)
+    private static bool TryValidateChord(
+        string? raw,
+        string label,
+        string pushToTalkHotkey,
+        uint pushToTalkVk,
+        out string canonical,
+        out string? error)
     {
         canonical = string.Empty;
         error = null;
 
         if (string.IsNullOrWhiteSpace(raw))
         {
-            error = $"Enter a shortcut with a modifier (like Ctrl+Alt+S) for {label}.";
+            error = $"Enter a shortcut with Ctrl, Alt, or Win (like Ctrl+Alt+S) for {label}.";
             return false;
         }
 
         if (!TrayIconService.TryParseHotKey(raw.Trim(), out uint mods, out uint vk) || mods == 0 || vk == 0)
         {
-            error = $"{label} shortcut must include a modifier key plus a key (for example Ctrl+Alt+Space).";
+            error = $"{label} shortcut must include Ctrl, Alt, or Win plus a key (for example Ctrl+Alt+Space).";
+            return false;
+        }
+
+        // Shift alone (e.g. Shift+C) would hijack uppercase typing in every app.
+        const uint nonShiftMods = NativeMethods.MOD_CONTROL | NativeMethods.MOD_ALT | NativeMethods.MOD_WIN;
+        if ((mods & nonShiftMods) == 0)
+        {
+            error = $"{label} shortcut must include Ctrl, Alt, or Win (Shift alone blocks normal typing).";
             return false;
         }
 
@@ -473,10 +596,26 @@ public static class SettingsFormState
             formatted = raw.Trim();
         }
 
-        string normalized = CommandSurfacePolicy.NormalizeChord(formatted);
-        if (ReservedSafetyChords.Contains(normalized))
+        // Esc is handled first by KillSwitchService (double-tap Esc and Ctrl+Shift+Esc stop Navigator).
+        if (vk == NativeMethods.VK_ESCAPE)
         {
-            error = $"{formatted} is reserved for Navigator's stop or approval shortcuts. Choose another shortcut for {label}.";
+            error = $"{formatted} uses Esc, which is reserved for stopping Navigator. Choose another shortcut for {label}.";
+            return false;
+        }
+
+        // KillSwitchService checks Ctrl+Shift+Y / Ctrl+Shift+N regardless of extra modifiers while an approval card is up.
+        bool hasCtrlAndShift = (mods & NativeMethods.MOD_CONTROL) != 0 && (mods & NativeMethods.MOD_SHIFT) != 0;
+        if (hasCtrlAndShift && (vk == NativeMethods.VK_Y || vk == NativeMethods.VK_N))
+        {
+            error = $"{formatted} is reserved for Navigator's approval shortcuts (Ctrl+Shift with Y or N). Choose another shortcut for {label}.";
+            return false;
+        }
+
+        // Reusing the Push to talk key (e.g. F9 + Ctrl+Alt+F9) would start a voice recording on every press.
+        if (pushToTalkVk != 0 && vk == pushToTalkVk)
+        {
+            string pttLabel = UserFacingFormatter.FormatHotkeyForDisplay(pushToTalkHotkey);
+            error = $"{label} can't use the same key as Push to talk ({pttLabel}).";
             return false;
         }
 
@@ -517,7 +656,14 @@ public static class SettingsFormState
                     mainKey = "Esc";
                     break;
                 default:
-                    if (Enum.TryParse<Key>(rawPart, ignoreCase: true, out Key parsedKey))
+                    if (rawPart.Length == 1 && char.IsDigit(rawPart[0]))
+                    {
+                        mainKey = rawPart;
+                    }
+                    else if (!int.TryParse(rawPart, out _)
+                             && Enum.TryParse<Key>(rawPart, ignoreCase: true, out Key parsedKey)
+                             && Enum.IsDefined(parsedKey)
+                             && parsedKey != Key.None)
                     {
                         mainKey = FormatKeyToken(parsedKey) ?? rawPart;
                     }
@@ -547,7 +693,7 @@ public static class SettingsFormState
 
         if (key is >= Key.D0 and <= Key.D9)
         {
-            return key.ToString();
+            return ((char)('0' + (key - Key.D0))).ToString();
         }
 
         if (key is >= Key.F1 and <= Key.F24)
