@@ -2371,7 +2371,8 @@ public sealed class AgentController : IAgentController
                         input,
                         scaleMap,
                         _overlay.ModelPinnedAnnotationCount,
-                        _overlay.ActiveApprovalPhysicalRect);
+                        _overlay.ActiveApprovalPhysicalRect,
+                        _overlay.GetPinnedMarkBoundsByClientId());
                     if (!plan.Success || plan.Marks.Count == 0)
                     {
                         Log($"draw_annotation refused: {plan.ErrorMessage}");
@@ -2387,9 +2388,11 @@ public sealed class AgentController : IAgentController
                     Log(mark.Persist
                         ? $"Pinned {mark.Style} annotation \"{mark.Label}\" at ({mark.ModelX}, {mark.ModelY}, {mark.ModelWidth}×{mark.ModelHeight}, bg={(spec.IsLightBackground ? "light" : "dark")})"
                         : $"Annotated {mark.Style} \"{mark.Label}\" at ({mark.ModelX}, {mark.ModelY})");
-                    EmitActivity(mark.Persist
-                        ? $"Pinned highlight: \"{Truncate(mark.Label, 44)}\""
-                        : $"Highlighted \"{Truncate(mark.Label, 44)}\"");
+                    EmitActivity(string.IsNullOrWhiteSpace(mark.Label)
+                        ? (mark.Persist ? "Pinned highlight on screen." : "Highlighted on screen.")
+                        : (mark.Persist
+                            ? $"Pinned highlight: \"{Truncate(mark.Label, 44)}\""
+                            : $"Highlighted \"{Truncate(mark.Label, 44)}\""));
 
                     if (!mark.Persist)
                     {
@@ -2410,7 +2413,8 @@ public sealed class AgentController : IAgentController
                         input,
                         scaleMap,
                         _overlay.ModelPinnedAnnotationCount,
-                        _overlay.ActiveApprovalPhysicalRect);
+                        _overlay.ActiveApprovalPhysicalRect,
+                        _overlay.GetPinnedMarkBoundsByClientId());
                     if (!plan.Success || plan.Marks.Count == 0)
                     {
                         Log($"draw_annotations refused: {plan.ErrorMessage}");
@@ -2441,7 +2445,9 @@ public sealed class AgentController : IAgentController
 
                     Log($"Drew batch of {specs.Count} annotations (pinned={pinnedInBatch}, totalPinned={totalPinnedAfter}/{AnnotationBatchPlanner.MaxPinnedAnnotations}, clearExisting={plan.ClearExisting}, skippedForCap={plan.SkippedForPinnedLimit})");
                     EmitActivity(specs.Count == 1
-                        ? (pinnedInBatch > 0 ? $"Pinned highlight: \"{Truncate(plan.Marks[0].Label, 44)}\"" : $"Highlighted \"{Truncate(plan.Marks[0].Label, 44)}\"")
+                        ? (string.IsNullOrWhiteSpace(plan.Marks[0].Label)
+                            ? (pinnedInBatch > 0 ? "Pinned highlight on screen." : "Highlighted on screen.")
+                            : (pinnedInBatch > 0 ? $"Pinned highlight: \"{Truncate(plan.Marks[0].Label, 44)}\"" : $"Highlighted \"{Truncate(plan.Marks[0].Label, 44)}\""))
                         : (pinnedInBatch == specs.Count
                             ? $"Pinned {specs.Count} highlights on screen."
                             : pinnedInBatch > 0
@@ -4518,24 +4524,25 @@ public sealed class AgentController : IAgentController
         IntPtr regionAnchorHwnd,
         IntPtr decisionRootHwnd)
     {
+        PhysicalRect bounds = mark.PhysicalBounds;
         IntPtr anchorHwnd = IntPtr.Zero;
         if (mark.Persist && mark.AnchorToWindow)
         {
-            int centerPx = mark.PhysicalX + Math.Max(0, mark.PhysicalWidth) / 2;
-            int centerPy = mark.PhysicalY + Math.Max(0, mark.PhysicalHeight) / 2;
+            int centerPx = bounds.Left + Math.Max(0, bounds.Width) / 2;
+            int centerPy = bounds.Top + Math.Max(0, bounds.Height) / 2;
             anchorHwnd = ResolveAnnotationAnchorWindow(centerPx, centerPy, regionAnchorHwnd, decisionRootHwnd);
         }
 
-        int localSampleX = mark.PhysicalX - scaleMap.OriginX;
-        int localSampleY = mark.PhysicalY - scaleMap.OriginY;
+        int localSampleX = Math.Clamp(bounds.Left - scaleMap.OriginX, 0, Math.Max(0, scaleMap.PhysicalWidth - 1));
+        int localSampleY = Math.Clamp(bounds.Top - scaleMap.OriginY, 0, Math.Max(0, scaleMap.PhysicalHeight - 1));
         var bgSample = ScreenCaptureService.SampleRegionBackground(
             decisionFrame.NativeBgraPixels,
             scaleMap.PhysicalWidth,
             scaleMap.PhysicalHeight,
             localSampleX,
             localSampleY,
-            Math.Max(140, mark.PhysicalWidth),
-            Math.Max(70, mark.PhysicalHeight));
+            Math.Max(140, bounds.Width),
+            Math.Max(70, bounds.Height));
 
         return new AnnotationSpec(
             Id: mark.Id,
@@ -4552,7 +4559,18 @@ public sealed class AgentController : IAgentController
             Persist: mark.Persist,
             DurationMs: mark.DurationMs,
             AnchorWindowHandle: anchorHwnd,
-            IsLightBackground: bgSample.IsLight);
+            IsLightBackground: bgSample.IsLight,
+            IsSystemOwned: false,
+            ClientId: mark.ClientId,
+            StepNumber: mark.StepNumber,
+            PhysicalPoints: mark.PhysicalPoints,
+            Closed: mark.Closed,
+            ArrowEnd: mark.ArrowEnd,
+            Dashed: mark.Dashed,
+            Curved: mark.Curved,
+            ConnectorFromBounds: mark.ConnectorFromBounds,
+            ConnectorToBounds: mark.ConnectorToBounds,
+            SpotlightCutouts: mark.SpotlightCutouts);
     }
 
     public static AnnotationStyle ParseAnnotationStyle(string? rawStyle, bool hasSize, bool hasBody) =>

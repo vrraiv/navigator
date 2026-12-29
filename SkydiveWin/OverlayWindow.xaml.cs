@@ -19,17 +19,21 @@ public partial class OverlayWindow : Window, IOverlayPresenter
     private sealed class PinnedAnnotationItem
     {
         public required string Id { get; init; }
+        public string? ClientId { get; init; }
         public required AnnotationStyle Style { get; init; }
         public required UIElement Visual { get; init; }
         public required TranslateTransform Transform { get; init; }
         public required IntPtr AnchorHwnd { get; init; }
         public bool IsSystemOwned { get; init; }
+        public PhysicalRect InitialPhysicalBounds { get; init; }
         public int BaselineDeltaPhysicalX { get; init; }
         public int BaselineDeltaPhysicalY { get; init; }
-        public Rect SpotlightDipRect { get; init; }
+        public IReadOnlyList<Rect> SpotlightDipRects { get; init; } = Array.Empty<Rect>();
         public bool IsHiddenByAnchor { get; set; }
         public double OffsetDipX { get; set; }
         public double OffsetDipY { get; set; }
+        public int CurrentDeltaPhysicalX { get; set; }
+        public int CurrentDeltaPhysicalY { get; set; }
     }
 
     private const string AnchorOwnerKey = "overlay";
@@ -72,9 +76,49 @@ public partial class OverlayWindow : Window, IOverlayPresenter
     public int PersistentAnnotationCount => _pinnedItems.Count;
     public int ModelPinnedAnnotationCount => _pinnedItems.Count(i => !i.IsSystemOwned);
     public int VisibleModelPinnedAnnotationCount => _pinnedItems.Count(i => !i.IsSystemOwned && i.Visual.Visibility == Visibility.Visible);
+    public int ActiveSpotlightCutoutCount { get; private set; }
     public PhysicalRect? ActiveApprovalPhysicalRect => _activeApprovalPhysicalRect;
     public bool IsApprovalCardActive => _isApprovalCardActive;
     public bool HasActiveApprovalClip => _activeApprovalCanvasDipRect is { IsEmpty: false };
+
+    public IReadOnlyDictionary<string, PhysicalRect> GetPinnedMarkBoundsByClientId()
+    {
+        Dictionary<string, PhysicalRect> Snapshot()
+        {
+            var result = new Dictionary<string, PhysicalRect>(StringComparer.OrdinalIgnoreCase);
+            foreach (PinnedAnnotationItem item in _pinnedItems)
+            {
+                if (item.IsSystemOwned || item.IsHiddenByAnchor || string.IsNullOrWhiteSpace(item.ClientId))
+                {
+                    continue;
+                }
+
+                PhysicalRect b = item.InitialPhysicalBounds;
+                if (!b.IsEmpty)
+                {
+                    result[item.ClientId!] = new PhysicalRect(
+                        b.Left + item.CurrentDeltaPhysicalX,
+                        b.Top + item.CurrentDeltaPhysicalY,
+                        b.Width,
+                        b.Height);
+                }
+            }
+
+            return result;
+        }
+
+        if (Dispatcher.CheckAccess())
+        {
+            return Snapshot();
+        }
+
+        if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+        {
+            return new Dictionary<string, PhysicalRect>(StringComparer.OrdinalIgnoreCase);
+        }
+
+        return Dispatcher.Invoke(Snapshot);
+    }
 
     /// <summary>
     /// Verifies that WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW are active on the native HWND.
@@ -650,7 +694,7 @@ public partial class OverlayWindow : Window, IOverlayPresenter
 
         Color strokeColor = GetAccentColor(spec.Accent);
         Canvas visual;
-        Rect spotlightDipRect = Rect.Empty;
+        IReadOnlyList<Rect> spotlightDipRects = Array.Empty<Rect>();
 
         switch (spec.Style)
         {
@@ -664,7 +708,7 @@ public partial class OverlayWindow : Window, IOverlayPresenter
                 visual = BuildCalloutVisual(spec, strokeColor);
                 break;
             case AnnotationStyle.Spotlight:
-                (visual, spotlightDipRect) = BuildSpotlightVisual(spec, strokeColor);
+                (visual, spotlightDipRects) = BuildSpotlightVisual(spec, strokeColor);
                 break;
             case AnnotationStyle.MarginNote:
                 visual = BuildMarginNoteVisual(spec, strokeColor);
@@ -678,9 +722,27 @@ public partial class OverlayWindow : Window, IOverlayPresenter
             case AnnotationStyle.Box:
                 visual = BuildBoxVisual(spec, strokeColor);
                 break;
+            case AnnotationStyle.Polyline:
+                visual = BuildPolylineVisual(spec, strokeColor, smooth: false);
+                break;
+            case AnnotationStyle.Freehand:
+                visual = BuildPolylineVisual(spec, strokeColor, smooth: true);
+                break;
+            case AnnotationStyle.Step:
+                visual = BuildStepVisual(spec, strokeColor);
+                break;
+            case AnnotationStyle.Connector:
+                visual = BuildConnectorVisual(spec, strokeColor);
+                break;
             default:
                 visual = BuildTargetVisual(spec, strokeColor, animateRipple: !spec.Persist);
                 break;
+        }
+
+        // Optional numbered step medallion stamped onto any non-Step mark that carries step=1..99.
+        if (spec.Style != AnnotationStyle.Step && spec.StepNumber is >= 1 and <= AnnotationBatchPlanner.MaxStepNumber)
+        {
+            AttachCornerStepBadge(visual, spec, strokeColor);
         }
 
         if (spec.Persist)
@@ -708,14 +770,16 @@ public partial class OverlayWindow : Window, IOverlayPresenter
             _pinnedItems.Add(new PinnedAnnotationItem
             {
                 Id = spec.Id,
+                ClientId = spec.ClientId,
                 Style = spec.Style,
                 Visual = visual,
                 Transform = transform,
                 AnchorHwnd = anchorRoot,
                 IsSystemOwned = spec.IsSystemOwned,
+                InitialPhysicalBounds = ComputeInitialPhysicalBounds(spec),
                 BaselineDeltaPhysicalX = baseDx,
                 BaselineDeltaPhysicalY = baseDy,
-                SpotlightDipRect = spotlightDipRect
+                SpotlightDipRects = spotlightDipRects
             });
 
             spotlightAdded = spec.Style == AnnotationStyle.Spotlight;
@@ -873,6 +937,8 @@ public partial class OverlayWindow : Window, IOverlayPresenter
                     item.BaselineDeltaPhysicalY);
                 double dxDip = itemPxDx / scaleX;
                 double dyDip = itemPxDy / scaleY;
+                item.CurrentDeltaPhysicalX = itemPxDx;
+                item.CurrentDeltaPhysicalY = itemPxDy;
                 item.OffsetDipX = dxDip;
                 item.OffsetDipY = dyDip;
                 item.Transform.X = dxDip;
@@ -931,34 +997,52 @@ public partial class OverlayWindow : Window, IOverlayPresenter
     {
         if (_isApprovalCardActive)
         {
+            ActiveSpotlightCutoutCount = 0;
             SpotlightDimPath.Data = null;
             SpotlightDimPath.Visibility = Visibility.Collapsed;
             return;
         }
 
-        var activeSpotlights = _pinnedItems
-            .Where(i => i.Style == AnnotationStyle.Spotlight && !i.IsHiddenByAnchor && !i.SpotlightDipRect.IsEmpty)
-            .ToList();
-
-        if (activeSpotlights.Count == 0)
+        var spotlightDipRects = new List<DipRect>();
+        foreach (PinnedAnnotationItem item in _pinnedItems)
         {
+            if (item.Style != AnnotationStyle.Spotlight || item.IsHiddenByAnchor || item.SpotlightDipRects.Count == 0)
+            {
+                continue;
+            }
+
+            foreach (Rect r in item.SpotlightDipRects)
+            {
+                if (!r.IsEmpty && r.Width > 0 && r.Height > 0)
+                {
+                    spotlightDipRects.Add(new DipRect(
+                        r.X + item.OffsetDipX,
+                        r.Y + item.OffsetDipY,
+                        r.Width,
+                        r.Height));
+                }
+            }
+        }
+
+        if (spotlightDipRects.Count == 0)
+        {
+            ActiveSpotlightCutoutCount = 0;
             SpotlightDimPath.Data = null;
             SpotlightDimPath.Visibility = Visibility.Collapsed;
             return;
         }
-
-        var spotlightDipRects = activeSpotlights
-            .Select(item => new DipRect(
-                item.SpotlightDipRect.X + item.OffsetDipX,
-                item.SpotlightDipRect.Y + item.OffsetDipY,
-                item.SpotlightDipRect.Width,
-                item.SpotlightDipRect.Height))
-            .ToList();
 
         DipRect canvas = GetCanvasDipBounds();
+        var targetCutouts = AnnotationGeometry.ComputeSpotlightCutouts(
+            spotlightDipRects,
+            activeApprovalRect: null,
+            canvas);
         var cutouts = AnnotationGeometry.ComputeSpotlightCutouts(
             spotlightDipRects,
-            _activeApprovalCanvasDipRect);
+            _activeApprovalCanvasDipRect,
+            canvas);
+
+        ActiveSpotlightCutoutCount = targetCutouts.Count;
 
         Geometry dimGeometry = new RectangleGeometry(new Rect(0, 0, canvas.Width, canvas.Height));
         foreach (DipRect cutout in cutouts)
@@ -1071,7 +1155,8 @@ public partial class OverlayWindow : Window, IOverlayPresenter
 
         if (!string.IsNullOrWhiteSpace(spec.Label))
         {
-            PlaceBadgeNearPoint(container, spec.Label!, strokeColor, topLeft.X, topLeft.Y - 4, topLeft.Y + height + 5, spec.IsLightBackground);
+            double labelLeft = topLeft.X + (spec.StepNumber.HasValue ? 20.0 : 0.0);
+            PlaceBadgeNearPoint(container, spec.Label!, strokeColor, labelLeft, topLeft.Y - 4, topLeft.Y + height + 5, spec.IsLightBackground);
         }
 
         return container;
@@ -1097,7 +1182,8 @@ public partial class OverlayWindow : Window, IOverlayPresenter
 
         if (!string.IsNullOrWhiteSpace(spec.Label))
         {
-            PlaceBadgeNearPoint(container, spec.Label!, strokeColor, topLeft.X, topLeft.Y - 4, topLeft.Y + height + 5, spec.IsLightBackground);
+            double labelLeft = topLeft.X + (spec.StepNumber.HasValue ? 20.0 : 0.0);
+            PlaceBadgeNearPoint(container, spec.Label!, strokeColor, labelLeft, topLeft.Y - 4, topLeft.Y + height + 5, spec.IsLightBackground);
         }
 
         return container;
@@ -1395,7 +1481,8 @@ public partial class OverlayWindow : Window, IOverlayPresenter
 
         if (!string.IsNullOrWhiteSpace(spec.Label))
         {
-            PlaceBadgeNearPoint(container, spec.Label!, strokeColor, topLeft.X, topLeft.Y - 4, lineY + 6, spec.IsLightBackground);
+            double labelLeft = topLeft.X + (spec.StepNumber.HasValue ? 20.0 : 0.0);
+            PlaceBadgeNearPoint(container, spec.Label!, strokeColor, labelLeft, topLeft.Y - 4, lineY + 6, spec.IsLightBackground);
         }
 
         return container;
@@ -1501,35 +1588,528 @@ public partial class OverlayWindow : Window, IOverlayPresenter
         return container;
     }
 
-    private (Canvas Visual, Rect DipRect) BuildSpotlightVisual(AnnotationSpec spec, Color strokeColor)
+    private (Canvas Visual, IReadOnlyList<Rect> DipRects) BuildSpotlightVisual(AnnotationSpec spec, Color strokeColor)
     {
-        var (topLeft, width, height) = GetDipRect(spec);
-        var dipRect = new Rect(topLeft.X, topLeft.Y, width, height);
+        var dipRects = new List<Rect>();
+        if (spec.SpotlightCutouts is { Count: > 0 } cutouts)
+        {
+            foreach (PhysicalRect pr in cutouts)
+            {
+                if (pr.IsEmpty) continue;
+                Point tl = PhysicalToCanvasDip(pr.Left, pr.Top);
+                Point br = PhysicalToCanvasDip(pr.Right, pr.Bottom);
+                dipRects.Add(new Rect(tl.X, tl.Y, Math.Max(16, br.X - tl.X), Math.Max(16, br.Y - tl.Y)));
+            }
+        }
+
+        if (dipRects.Count == 0)
+        {
+            var (topLeft, width, height) = GetDipRect(spec);
+            dipRects.Add(new Rect(topLeft.X, topLeft.Y, width, height));
+        }
 
         var strokeBrush = new SolidColorBrush(strokeColor);
         strokeBrush.Freeze();
 
         var container = new Canvas { IsHitTestVisible = false };
-        var frame = new Border
+        foreach (Rect r in dipRects)
         {
-            Width = width,
-            Height = height,
-            CornerRadius = new CornerRadius(8),
-            BorderBrush = strokeBrush,
-            BorderThickness = new Thickness(2.2),
-            Background = Brushes.Transparent,
-            Effect = new DropShadowEffect { Color = strokeColor, BlurRadius = 14, ShadowDepth = 0, Opacity = 0.7 }
-        };
-        Canvas.SetLeft(frame, topLeft.X);
-        Canvas.SetTop(frame, topLeft.Y);
-        container.Children.Add(frame);
+            var frame = new Border
+            {
+                Width = r.Width,
+                Height = r.Height,
+                CornerRadius = new CornerRadius(8),
+                BorderBrush = strokeBrush,
+                BorderThickness = new Thickness(2.2),
+                Background = Brushes.Transparent,
+                Effect = new DropShadowEffect { Color = strokeColor, BlurRadius = 14, ShadowDepth = 0, Opacity = 0.7 }
+            };
+            Canvas.SetLeft(frame, r.X);
+            Canvas.SetTop(frame, r.Y);
+            container.Children.Add(frame);
+        }
 
         if (!string.IsNullOrWhiteSpace(spec.Label))
         {
-            PlaceBadgeNearPoint(container, spec.Label!, strokeColor, topLeft.X, topLeft.Y - 6, topLeft.Y + height + 6);
+            Rect primary = dipRects[0];
+            double labelLeft = primary.X + (spec.StepNumber.HasValue ? 20.0 : 0.0);
+            PlaceBadgeNearPoint(container, spec.Label!, strokeColor, labelLeft, primary.Y - 6, primary.Y + primary.Height + 6);
         }
 
-        return (container, dipRect);
+        return (container, dipRects);
+    }
+
+    private Canvas BuildPolylineVisual(AnnotationSpec spec, Color strokeColor, bool smooth)
+    {
+        var container = new Canvas { IsHitTestVisible = false };
+        if (spec.PhysicalPoints is not { Count: >= 2 } rawPts)
+        {
+            return container;
+        }
+
+        var dipPoints = new List<DipPoint>(rawPts.Count);
+        foreach (PhysicalPoint pp in rawPts)
+        {
+            Point dp = PhysicalToCanvasDip(pp.X, pp.Y);
+            dipPoints.Add(new DipPoint(dp.X, dp.Y));
+        }
+
+        PolylineLayout layout = AnnotationGeometry.ComputePolylineLayout(
+            dipPoints,
+            GetCanvasDipBounds(),
+            spec.Closed,
+            smooth,
+            spec.ArrowEnd);
+        if (!layout.IsValid)
+        {
+            return container;
+        }
+
+        Color inkAccent = GetInkAccentColor(strokeColor, spec.IsLightBackground);
+        var strokeBrush = new SolidColorBrush(inkAccent);
+        strokeBrush.Freeze();
+
+        var figure = new PathFigure
+        {
+            StartPoint = new Point(layout.Vertices[0].X, layout.Vertices[0].Y),
+            IsClosed = layout.Closed,
+            IsFilled = layout.Closed
+        };
+
+        if (smooth && layout.SmoothSegments.Count > 0)
+        {
+            foreach (CubicBezierSegmentData seg in layout.SmoothSegments)
+            {
+                figure.Segments.Add(new BezierSegment(
+                    new Point(seg.Control1.X, seg.Control1.Y),
+                    new Point(seg.Control2.X, seg.Control2.Y),
+                    new Point(seg.EndPoint.X, seg.EndPoint.Y),
+                    isStroked: true));
+            }
+        }
+        else
+        {
+            var polyPts = new PointCollection(layout.Vertices.Count - 1);
+            for (int i = 1; i < layout.Vertices.Count; i++)
+            {
+                polyPts.Add(new Point(layout.Vertices[i].X, layout.Vertices[i].Y));
+            }
+
+            figure.Segments.Add(new PolyLineSegment(polyPts, isStroked: true));
+        }
+
+        var geometry = new PathGeometry { Figures = { figure } };
+        geometry.Freeze();
+
+        // Soft glow underlay so hand-drawn strokes read clearly over both light pages and dark UIs.
+        var glowPath = new Path
+        {
+            Data = geometry,
+            Stroke = new SolidColorBrush(Color.FromArgb(0x40, strokeColor.R, strokeColor.G, strokeColor.B)),
+            StrokeThickness = 7.0,
+            StrokeStartLineCap = PenLineCap.Round,
+            StrokeEndLineCap = PenLineCap.Round,
+            StrokeLineJoin = PenLineJoin.Round,
+            Fill = layout.Closed
+                ? new SolidColorBrush(Color.FromArgb(0x22, strokeColor.R, strokeColor.G, strokeColor.B))
+                : null
+        };
+        container.Children.Add(glowPath);
+
+        var mainPath = new Path
+        {
+            Data = geometry,
+            Stroke = strokeBrush,
+            StrokeThickness = smooth ? 3.2 : 2.6,
+            StrokeStartLineCap = PenLineCap.Round,
+            StrokeEndLineCap = PenLineCap.Round,
+            StrokeLineJoin = PenLineJoin.Round
+        };
+        if (spec.Dashed)
+        {
+            mainPath.StrokeDashArray = new DoubleCollection { 5, 4 };
+        }
+        container.Children.Add(mainPath);
+
+        if (layout.EndArrowHead is { } head)
+        {
+            container.Children.Add(new Polygon
+            {
+                Points = new PointCollection
+                {
+                    new Point(head.Tip.X, head.Tip.Y),
+                    new Point(head.HeadLeft.X, head.HeadLeft.Y),
+                    new Point(head.HeadRight.X, head.HeadRight.Y)
+                },
+                Fill = strokeBrush
+            });
+        }
+
+        if (!string.IsNullOrWhiteSpace(spec.Label))
+        {
+            double labelLeft = layout.LabelAnchor.X + (spec.StepNumber.HasValue ? 20.0 : 0.0);
+            PlaceBadgeNearPoint(
+                container,
+                spec.Label!,
+                strokeColor,
+                labelLeft,
+                layout.LabelAnchor.Y - 8,
+                layout.LabelAnchor.Y + 12,
+                spec.IsLightBackground);
+        }
+
+        return container;
+    }
+
+    private Canvas BuildStepVisual(AnnotationSpec spec, Color strokeColor)
+    {
+        var container = new Canvas { IsHitTestVisible = false };
+        Point dipPt = PhysicalToCanvasDip(spec.PhysicalX, spec.PhysicalY);
+        int stepNum = Math.Clamp(spec.StepNumber ?? 1, 1, AnnotationBatchPlanner.MaxStepNumber);
+
+        StepBadgeLayout layout = AnnotationGeometry.ComputeStepBadgeLayout(
+            new DipPoint(dipPt.X, dipPt.Y),
+            hostRegion: null,
+            GetCanvasDipBounds(),
+            _activeApprovalCanvasDipRect,
+            diameter: 28.0);
+
+        Border medallion = CreateStepMedallion(stepNum, strokeColor, layout.BadgeRect.Width, spec.IsLightBackground);
+        Canvas.SetLeft(medallion, layout.BadgeRect.Left);
+        Canvas.SetTop(medallion, layout.BadgeRect.Top);
+        container.Children.Add(medallion);
+
+        if (!string.IsNullOrWhiteSpace(spec.Body))
+        {
+            var stack = new StackPanel();
+            Color inkAccent = GetInkAccentColor(strokeColor, spec.IsLightBackground);
+            if (!string.IsNullOrWhiteSpace(spec.Label))
+            {
+                stack.Children.Add(new TextBlock
+                {
+                    Text = spec.Label!.Length > 60 ? spec.Label[..57] + "..." : spec.Label,
+                    Foreground = new SolidColorBrush(inkAccent),
+                    FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI"),
+                    FontSize = 11.5,
+                    FontWeight = FontWeights.SemiBold,
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(0, 0, 0, 3)
+                });
+            }
+
+            stack.Children.Add(new TextBlock
+            {
+                Text = spec.Body!.Length > 260 ? spec.Body[..257] + "..." : spec.Body,
+                Foreground = new SolidColorBrush(spec.IsLightBackground
+                    ? Color.FromRgb(0x1E, 0x29, 0x3B)
+                    : Color.FromRgb(0xF1, 0xF5, 0xF9)),
+                FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI"),
+                FontSize = 11.8,
+                TextWrapping = TextWrapping.Wrap,
+                LineHeight = 16.5
+            });
+
+            var card = new Border
+            {
+                MaxWidth = 280,
+                CornerRadius = new CornerRadius(9),
+                Padding = new Thickness(10, 7, 10, 7),
+                Background = new SolidColorBrush(spec.IsLightBackground
+                    ? Color.FromArgb(0xF2, 0xFF, 0xFF, 0xFF)
+                    : Color.FromArgb(0xEE, 0x0F, 0x17, 0x2A)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(0x88, inkAccent.R, inkAccent.G, inkAccent.B)),
+                BorderThickness = new Thickness(1.1),
+                Child = stack
+            };
+            card.Measure(new Size(280, 260));
+            DipRect cardRect = AnnotationGeometry.ComputeCalloutCardRect(
+                layout.BadgeRect,
+                hasRegion: true,
+                card.DesiredSize.Width,
+                card.DesiredSize.Height,
+                GetCanvasDipBounds(),
+                _activeApprovalCanvasDipRect);
+            Canvas.SetLeft(card, cardRect.Left);
+            Canvas.SetTop(card, cardRect.Top);
+            container.Children.Add(card);
+        }
+        else if (!string.IsNullOrWhiteSpace(spec.Label))
+        {
+            var badge = CreateLabelBadge(spec.Label!, strokeColor, spec.IsLightBackground);
+            badge.Measure(new Size(320, 100));
+            double badgeW = badge.DesiredSize.Width;
+            double badgeH = badge.DesiredSize.Height;
+            DipRect canvas = GetCanvasDipBounds();
+            double rightLeft = layout.BadgeRect.Right + 8.0;
+            double leftLeft = layout.BadgeRect.Left - badgeW - 8.0;
+            bool fitsRight = rightLeft + badgeW + 8.0 <= canvas.Right;
+            DipRect badgeRect = AnnotationGeometry.PlaceFloatingCard(
+                fitsRight ? rightLeft : leftLeft,
+                layout.Center.Y - badgeH / 2.0,
+                badgeW,
+                badgeH,
+                canvas,
+                _activeApprovalCanvasDipRect,
+                bottomReserveDip: 12.0,
+                alternateLeft: fitsRight ? leftLeft : rightLeft);
+            Canvas.SetLeft(badge, badgeRect.Left);
+            Canvas.SetTop(badge, badgeRect.Top);
+            container.Children.Add(badge);
+        }
+
+        return container;
+    }
+
+    private Canvas BuildConnectorVisual(AnnotationSpec spec, Color strokeColor)
+    {
+        var container = new Canvas { IsHitTestVisible = false };
+
+        DipRect fromDip;
+        if (spec.ConnectorFromBounds is { IsEmpty: false } fb)
+        {
+            Point tl = PhysicalToCanvasDip(fb.Left, fb.Top);
+            Point br = PhysicalToCanvasDip(fb.Right, fb.Bottom);
+            fromDip = new DipRect(tl.X, tl.Y, Math.Max(1.0, br.X - tl.X), Math.Max(1.0, br.Y - tl.Y));
+        }
+        else if (spec.FromPhysicalX.HasValue && spec.FromPhysicalY.HasValue)
+        {
+            Point pt = PhysicalToCanvasDip(spec.FromPhysicalX.Value, spec.FromPhysicalY.Value);
+            fromDip = new DipRect(pt.X - 2, pt.Y - 2, 4, 4);
+        }
+        else
+        {
+            return container;
+        }
+
+        DipRect toDip;
+        if (spec.ConnectorToBounds is { IsEmpty: false } tb)
+        {
+            Point tl = PhysicalToCanvasDip(tb.Left, tb.Top);
+            Point br = PhysicalToCanvasDip(tb.Right, tb.Bottom);
+            toDip = new DipRect(tl.X, tl.Y, Math.Max(1.0, br.X - tl.X), Math.Max(1.0, br.Y - tl.Y));
+        }
+        else
+        {
+            Point pt = PhysicalToCanvasDip(spec.PhysicalX, spec.PhysicalY);
+            toDip = new DipRect(pt.X - 2, pt.Y - 2, 4, 4);
+        }
+
+        DipRect canvas = GetCanvasDipBounds();
+        ConnectorLayout layout = AnnotationGeometry.ComputeConnectorLayout(
+            fromDip,
+            toDip,
+            canvas,
+            spec.Curved,
+            spec.ArrowEnd);
+        if (!layout.IsValid)
+        {
+            return container;
+        }
+
+        Color inkAccent = GetInkAccentColor(strokeColor, spec.IsLightBackground);
+        var strokeBrush = new SolidColorBrush(inkAccent);
+        strokeBrush.Freeze();
+
+        var figure = new PathFigure { StartPoint = new Point(layout.Start.X, layout.Start.Y) };
+        if (layout.Curved)
+        {
+            figure.Segments.Add(new QuadraticBezierSegment(
+                new Point(layout.Control.X, layout.Control.Y),
+                new Point(layout.End.X, layout.End.Y),
+                isStroked: true));
+        }
+        else
+        {
+            figure.Segments.Add(new LineSegment(new Point(layout.End.X, layout.End.Y), isStroked: true));
+        }
+
+        var geometry = new PathGeometry { Figures = { figure } };
+        geometry.Freeze();
+
+        var glowPath = new Path
+        {
+            Data = geometry,
+            Stroke = new SolidColorBrush(Color.FromArgb(0x36, strokeColor.R, strokeColor.G, strokeColor.B)),
+            StrokeThickness = 6.0,
+            StrokeStartLineCap = PenLineCap.Round,
+            StrokeEndLineCap = PenLineCap.Round
+        };
+        container.Children.Add(glowPath);
+
+        var linePath = new Path
+        {
+            Data = geometry,
+            Stroke = strokeBrush,
+            StrokeThickness = 2.4,
+            StrokeStartLineCap = PenLineCap.Round,
+            StrokeEndLineCap = PenLineCap.Round
+        };
+        if (spec.Dashed)
+        {
+            linePath.StrokeDashArray = new DoubleCollection { 5, 4 };
+        }
+        container.Children.Add(linePath);
+
+        // Anchor dot at connector start so origin is clear.
+        const double startDotSize = 7.0;
+        var startDot = new Ellipse
+        {
+            Width = startDotSize,
+            Height = startDotSize,
+            Fill = strokeBrush
+        };
+        Canvas.SetLeft(startDot, layout.Start.X - startDotSize / 2.0);
+        Canvas.SetTop(startDot, layout.Start.Y - startDotSize / 2.0);
+        container.Children.Add(startDot);
+
+        if (layout.EndArrowHead is { } head)
+        {
+            container.Children.Add(new Polygon
+            {
+                Points = new PointCollection
+                {
+                    new Point(head.Tip.X, head.Tip.Y),
+                    new Point(head.HeadLeft.X, head.HeadLeft.Y),
+                    new Point(head.HeadRight.X, head.HeadRight.Y)
+                },
+                Fill = strokeBrush
+            });
+        }
+
+        if (!string.IsNullOrWhiteSpace(spec.Label))
+        {
+            var pill = CreateLabelBadge(spec.Label!, strokeColor, spec.IsLightBackground);
+            pill.Measure(new Size(260, 80));
+            DipRect pillRect = AnnotationGeometry.PlaceFloatingCard(
+                layout.Midpoint.X - pill.DesiredSize.Width / 2.0,
+                layout.Midpoint.Y - pill.DesiredSize.Height / 2.0,
+                pill.DesiredSize.Width,
+                pill.DesiredSize.Height,
+                canvas,
+                _activeApprovalCanvasDipRect,
+                bottomReserveDip: 12.0);
+            Canvas.SetLeft(pill, pillRect.Left);
+            Canvas.SetTop(pill, pillRect.Top);
+            container.Children.Add(pill);
+        }
+
+        return container;
+    }
+
+    private void AttachCornerStepBadge(Canvas container, AnnotationSpec spec, Color strokeColor)
+    {
+        if (spec.StepNumber is not (>= 1 and <= AnnotationBatchPlanner.MaxStepNumber))
+        {
+            return;
+        }
+
+        DipPoint anchor;
+        DipRect? hostRegion = null;
+        if (spec.Style == AnnotationStyle.Spotlight && spec.SpotlightCutouts is { Count: > 0 } cutouts)
+        {
+            Point tl = PhysicalToCanvasDip(cutouts[0].Left, cutouts[0].Top);
+            Point br = PhysicalToCanvasDip(cutouts[0].Right, cutouts[0].Bottom);
+            hostRegion = new DipRect(tl.X, tl.Y, Math.Max(16, br.X - tl.X), Math.Max(16, br.Y - tl.Y));
+            anchor = new DipPoint(tl.X, tl.Y);
+        }
+        else if (spec.PhysicalWidth > 8 && spec.PhysicalHeight > 8)
+        {
+            var (tl, w, h) = GetDipRect(spec);
+            hostRegion = new DipRect(tl.X, tl.Y, w, h);
+            anchor = new DipPoint(tl.X, tl.Y);
+        }
+        else
+        {
+            Point pt = PhysicalToCanvasDip(spec.PhysicalX, spec.PhysicalY);
+            anchor = new DipPoint(pt.X - 18, pt.Y - 18);
+        }
+
+        StepBadgeLayout stepLayout = AnnotationGeometry.ComputeStepBadgeLayout(
+            anchor,
+            hostRegion,
+            GetCanvasDipBounds(),
+            _activeApprovalCanvasDipRect,
+            diameter: 24.0);
+
+        Border medallion = CreateStepMedallion(spec.StepNumber.Value, strokeColor, stepLayout.BadgeRect.Width, spec.IsLightBackground);
+        Canvas.SetLeft(medallion, stepLayout.BadgeRect.Left);
+        Canvas.SetTop(medallion, stepLayout.BadgeRect.Top);
+        container.Children.Add(medallion);
+    }
+
+    private static Border CreateStepMedallion(int stepNumber, Color accentColor, double diameter, bool isLightBackground)
+    {
+        Color fillColor = GetInkAccentColor(accentColor, isLightBackground);
+        return new Border
+        {
+            Width = diameter,
+            Height = diameter,
+            CornerRadius = new CornerRadius(diameter / 2.0),
+            Background = new SolidColorBrush(fillColor),
+            BorderBrush = new SolidColorBrush(isLightBackground
+                ? Colors.White
+                : Color.FromRgb(0x0F, 0x17, 0x2A)),
+            BorderThickness = new Thickness(2.0),
+            Effect = new DropShadowEffect
+            {
+                Color = isLightBackground ? Color.FromRgb(0x0F, 0x17, 0x2A) : Colors.Black,
+                BlurRadius = 8,
+                ShadowDepth = 2,
+                Opacity = isLightBackground ? 0.25 : 0.55
+            },
+            Child = new TextBlock
+            {
+                Text = stepNumber.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                Foreground = Brushes.White,
+                FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI"),
+                FontSize = stepNumber >= 10 ? 11.0 : 12.5,
+                FontWeight = FontWeights.Bold,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            }
+        };
+    }
+
+    private static PhysicalRect ComputeInitialPhysicalBounds(AnnotationSpec spec)
+    {
+        if (spec.Style == AnnotationStyle.Spotlight && spec.SpotlightCutouts is { Count: > 0 } cutouts)
+        {
+            int left = cutouts.Min(c => c.Left);
+            int top = cutouts.Min(c => c.Top);
+            int right = cutouts.Max(c => c.Right);
+            int bottom = cutouts.Max(c => c.Bottom);
+            return new PhysicalRect(left, top, Math.Max(16, right - left), Math.Max(16, bottom - top));
+        }
+
+        if (spec.Style is AnnotationStyle.Polyline or AnnotationStyle.Freehand && spec.PhysicalPoints is { Count: > 0 } pts)
+        {
+            int minX = pts.Min(p => p.X);
+            int minY = pts.Min(p => p.Y);
+            int maxX = pts.Max(p => p.X);
+            int maxY = pts.Max(p => p.Y);
+            return new PhysicalRect(minX - 12, minY - 12, Math.Max(24, (maxX - minX) + 24), Math.Max(24, (maxY - minY) + 24));
+        }
+
+        if (spec.Style == AnnotationStyle.Connector && spec.FromPhysicalX.HasValue && spec.FromPhysicalY.HasValue)
+        {
+            int left = Math.Min(spec.PhysicalX, spec.FromPhysicalX.Value) - 16;
+            int top = Math.Min(spec.PhysicalY, spec.FromPhysicalY.Value) - 16;
+            int right = Math.Max(spec.PhysicalX, spec.FromPhysicalX.Value) + 16;
+            int bottom = Math.Max(spec.PhysicalY, spec.FromPhysicalY.Value) + 16;
+            return new PhysicalRect(left, top, Math.Max(32, right - left), Math.Max(32, bottom - top));
+        }
+
+        if (spec.Style == AnnotationStyle.Step)
+        {
+            return new PhysicalRect(spec.PhysicalX - 20, spec.PhysicalY - 20, 40, 40);
+        }
+
+        if (spec.PhysicalWidth > 0 && spec.PhysicalHeight > 0)
+        {
+            return new PhysicalRect(spec.PhysicalX, spec.PhysicalY, spec.PhysicalWidth, spec.PhysicalHeight);
+        }
+
+        return new PhysicalRect(spec.PhysicalX - 24, spec.PhysicalY - 24, 48, 48);
     }
 
     private (Point TopLeft, double Width, double Height) GetDipRect(AnnotationSpec spec)
