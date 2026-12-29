@@ -134,6 +134,13 @@ Parallel tool use is off, so each `draw_annotation` call costs one turn. Six hig
 
 - **Build:** Freehand paths and polylines, numbered step badges, connectors between two marks and more than one spotlight cutout. Each has a geometry test and an overlay check.
 - **Scroll-following is a time-boxed experiment.** Marks track their window today, not its content, so they drift when a page scrolls. If marks cannot follow a scrolling PDF and a browser page reliably, the experiment stops and marks fade on scroll instead.
+  - **Experiment result (December 29, 2026 — stopped, switched to fade-on-scroll):** Measured against live Chrome HTML, Chrome PDFium, and Edge Acrobat PDF windows:
+    1. **UI Automation `ScrollPattern`:** Fast on top-level Chrome HTML (~1.15 ms/read across scrollable descendants), but absent or unreliable on Chrome PDFium and Edge Acrobat PDF viewers, and drifts on sticky headers, nested scroll containers, and dynamic page heights.
+    2. **Visual / pixel tracking (`PrintWindow`):** Measured 117–273 ms/frame on Chrome and Edge (~4–8 FPS lag), and fragile around sticky browser chrome, occlusion, blank PDF margins, and fast scroll flings.
+    3. **Decision:** Stopped scroll-following per the rule above and implemented per-window **fade-on-scroll** for anchored model-drawn marks (and linked connectors) on mouse wheel / precision touchpad, `PageUp` / `PageDown`, native `OBJID_VSCROLL` / `OBJID_HSCROLL`, and DPI-scaled scrollbar-band clicks/drags, leaving handoff prompts and marks on other windows untouched.
+  - **Known limitations:**
+    - Arrow keys, Space, Home, and End are intentionally excluded so normal typing and cursor navigation do not dismiss pinned marks.
+    - Following a link or in-page navigation changes page content without a scroll event, leaving marks on screen until cleared or scrolled; fading a mark when the pixels under it change is a candidate follow-up if needed later.
 
 ## Later, for the owner to decide after Phase 5
 

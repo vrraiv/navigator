@@ -99,6 +99,7 @@ public partial class OverlayWindow : Window, IOverlayPresenter
     public bool IsApprovalCardActive => _isApprovalCardActive;
     public bool HasActiveApprovalClip => _activeApprovalCanvasDipRect is { IsEmpty: false };
     internal bool IsScrollHookInstalled => _scrollDismissTracker.IsHookInstalled;
+    internal uint ScrollHookThreadId => _scrollDismissTracker.HookThreadId;
     internal int FadingPinnedVisualCount => _fadingPinnedVisuals.Count;
 
     public IReadOnlyDictionary<string, PhysicalRect> GetPinnedMarkBoundsByClientId()

@@ -1,36 +1,68 @@
+using System.Text.Json.Nodes;
+using System.Windows;
+using SkydiveWin.Models;
 using SkydiveWin.Services;
 using Xunit;
 
 namespace SkydiveWin.Tests;
 
 /// <summary>
-/// Pure, screen-free unit tests for Phase 5b fade-on-scroll policy (mouse wheel, precision touchpad
-/// jitter accumulation, cooldown deduplication, PageUp/PageDown keys, WinEvent native scrollbars,
-/// and scrollbar-band drags). Never installs OS hooks or reads the real desktop.
+/// Pure, screen-free unit tests for Phase 5b fade-on-scroll policy (signed decaying wheel/touchpad
+/// totals, per-window cooldown, physical + injected PageUp/PageDown keys, WinEvent native scrollbars,
+/// live scrollbar-band drags, track clicks, DPI-scaled scrollbar bands, and model-facing scroll-fade
+/// messaging). Never installs OS hooks or reads the real desktop.
 /// </summary>
 public sealed class Phase5ScrollDismissTests
 {
     private static readonly IntPtr WinA = new(0x1111);
     private static readonly IntPtr WinB = new(0x2222);
+    private static readonly ScreenScaleMap Map1080p = new(0, 0, 1920, 1080, 1408, 792);
 
     [Fact]
-    public void ScrollDismissPolicy_WheelThresholdAbsorbsTouchpadJitterAndTriggersOnRealScroll()
+    public void ScrollDismissPolicy_WheelUsesSignedDecaySoSpacedNudgesAddUpAndBackAndForthCancels()
     {
         var policy = new ScrollDismissPolicy();
 
         // Standard mouse wheel detent (120 or -120) triggers immediately.
         Assert.True(policy.EvaluateWheel(WinA, -120, nowMs: 1000));
 
-        // Precision touchpad micro-jitters on WinB below threshold (90) do not trigger...
-        Assert.False(policy.EvaluateWheel(WinB, -25, nowMs: 1000));
-        Assert.False(policy.EvaluateWheel(WinB, -35, nowMs: 1120));
-        // ...until cumulative motion within 600 ms crosses 90.
-        Assert.True(policy.EvaluateWheel(WinB, -35, nowMs: 1240));
+        // Three small nudges of -40 spaced 800 ms apart (a full mouse notch over 1.6s) MUST add up and trigger.
+        Assert.False(policy.EvaluateWheel(WinB, -40, nowMs: 1000));
+        Assert.False(policy.EvaluateWheel(WinB, -40, nowMs: 1800));
+        Assert.True(policy.EvaluateWheel(WinB, -40, nowMs: 2600));
 
-        // After quiet gap > WheelAccumulationWindowMs (600 ms), tiny isolated jitters reset and do not add up.
-        Assert.False(policy.EvaluateWheel(WinB, -40, nowMs: 2000));
-        Assert.False(policy.EvaluateWheel(WinB, -40, nowMs: 2800)); // 800 ms gap resets accumulator
-        Assert.False(policy.EvaluateWheel(WinB, -40, nowMs: 3600)); // 800 ms gap resets accumulator
+        // Alternating back-and-forth touchpad micro-jitter (+25, -25, +25, -25) has ~0 net movement and must NOT trigger.
+        Assert.False(policy.EvaluateWheel(WinA, +25, nowMs: 4000));
+        Assert.False(policy.EvaluateWheel(WinA, -25, nowMs: 4100));
+        Assert.False(policy.EvaluateWheel(WinA, +25, nowMs: 4200));
+        Assert.False(policy.EvaluateWheel(WinA, -25, nowMs: 4300));
+        Assert.False(policy.EvaluateWheel(WinA, +25, nowMs: 4400));
+        Assert.False(policy.EvaluateWheel(WinA, -25, nowMs: 4500));
+
+        // Scroll slightly down (-60) then immediately back up (+60): net is ~0, marks stay.
+        Assert.False(policy.EvaluateWheel(WinA, -60, nowMs: 5000));
+        Assert.False(policy.EvaluateWheel(WinA, +60, nowMs: 5100));
+
+        // Widely spaced tiny accidental brushes (-20 every 10 seconds) decay and never cross threshold.
+        Assert.False(policy.EvaluateWheel(WinB, -20, nowMs: 10_000));
+        Assert.False(policy.EvaluateWheel(WinB, -20, nowMs: 20_000));
+        Assert.False(policy.EvaluateWheel(WinB, -20, nowMs: 30_000));
+        Assert.False(policy.EvaluateWheel(WinB, -20, nowMs: 40_000));
+    }
+
+    [Fact]
+    public void ScrollDismissPolicy_WheelTracksVerticalAndHorizontalAxesIndependently()
+    {
+        var policy = new ScrollDismissPolicy();
+
+        // A horizontal wiggle does not cancel a vertical scroll accumulation.
+        Assert.False(policy.EvaluateWheel(WinA, -55, nowMs: 1000, isHorizontal: false));
+        Assert.False(policy.EvaluateWheel(WinA, +55, nowMs: 1050, isHorizontal: true));
+        Assert.True(policy.EvaluateWheel(WinA, -55, nowMs: 1100, isHorizontal: false));
+
+        // Horizontal scroll triggers independently after cooldown.
+        Assert.False(policy.EvaluateWheel(WinA, +50, nowMs: 2000, isHorizontal: true));
+        Assert.True(policy.EvaluateWheel(WinA, +50, nowMs: 2100, isHorizontal: true));
     }
 
     [Fact]
@@ -70,6 +102,45 @@ public sealed class Phase5ScrollDismissTests
     }
 
     [Fact]
+    public void KillSwitchAndPolicy_HandleBothPhysicalAndInjectedPageKeys()
+    {
+        // Physical PageDown/PageUp while pinned annotations are active -> emit scroll key.
+        Assert.True(KillSwitchService.ShouldEmitScrollKey((uint)ScrollDismissPolicy.VkPageDown, isKeyDown: true, isInjected: false, pinnedAnnotationsActive: true, altDown: false, pushToTalkVk: 0xA5));
+        Assert.True(KillSwitchService.ShouldEmitScrollKey((uint)ScrollDismissPolicy.VkPageUp, isKeyDown: true, isInjected: false, pinnedAnnotationsActive: true, altDown: false, pushToTalkVk: 0xA5));
+
+        // Injected PageDown/PageUp (e.g., Navigator's own press_key) -> also emit scroll key!
+        Assert.True(KillSwitchService.ShouldEmitScrollKey((uint)ScrollDismissPolicy.VkPageDown, isKeyDown: true, isInjected: true, pinnedAnnotationsActive: true, altDown: false, pushToTalkVk: 0xA5));
+        Assert.True(KillSwitchService.ShouldEmitScrollKey((uint)ScrollDismissPolicy.VkPageUp, isKeyDown: true, isInjected: true, pinnedAnnotationsActive: true, altDown: false, pushToTalkVk: 0xA5));
+
+        // Alt+PageDown, idle (no pinned marks), key-up, and non-scroll keys stay ignored.
+        Assert.False(KillSwitchService.ShouldEmitScrollKey((uint)ScrollDismissPolicy.VkPageDown, isKeyDown: true, isInjected: true, pinnedAnnotationsActive: true, altDown: true, pushToTalkVk: 0xA5));
+        Assert.False(KillSwitchService.ShouldEmitScrollKey((uint)ScrollDismissPolicy.VkPageDown, isKeyDown: true, isInjected: true, pinnedAnnotationsActive: false, altDown: false, pushToTalkVk: 0xA5));
+        Assert.False(KillSwitchService.ShouldEmitScrollKey((uint)ScrollDismissPolicy.VkPageDown, isKeyDown: false, isInjected: true, pinnedAnnotationsActive: true, altDown: false, pushToTalkVk: 0xA5));
+        Assert.False(KillSwitchService.ShouldEmitScrollKey(0x28, isKeyDown: true, isInjected: true, pinnedAnnotationsActive: true, altDown: false, pushToTalkVk: 0xA5)); // Down arrow
+
+        // If user bound physical PTT to PageDown, physical press defers to PTT while injected press still fades.
+        Assert.False(KillSwitchService.ShouldEmitScrollKey((uint)ScrollDismissPolicy.VkPageDown, isKeyDown: true, isInjected: false, pinnedAnnotationsActive: true, altDown: false, pushToTalkVk: (uint)ScrollDismissPolicy.VkPageDown));
+        Assert.True(KillSwitchService.ShouldEmitScrollKey((uint)ScrollDismissPolicy.VkPageDown, isKeyDown: true, isInjected: true, pinnedAnnotationsActive: true, altDown: false, pushToTalkVk: (uint)ScrollDismissPolicy.VkPageDown));
+
+        // Key-chord parser for press_key tool.
+        Assert.True(ScrollDismissPolicy.TryParseScrollKey("pagedown", out int vk1, out bool alt1));
+        Assert.Equal(ScrollDismissPolicy.VkPageDown, vk1);
+        Assert.False(alt1);
+
+        Assert.True(ScrollDismissPolicy.TryParseScrollKey("Shift+PgUp", out int vk2, out bool alt2));
+        Assert.Equal(ScrollDismissPolicy.VkPageUp, vk2);
+        Assert.False(alt2);
+
+        Assert.True(ScrollDismissPolicy.TryParseScrollKey("Alt+PageDown", out int vk3, out bool alt3));
+        Assert.Equal(ScrollDismissPolicy.VkPageDown, vk3);
+        Assert.True(alt3);
+
+        Assert.False(ScrollDismissPolicy.TryParseScrollKey("Down", out _, out _));
+        Assert.False(ScrollDismissPolicy.TryParseScrollKey("Space", out _, out _));
+        Assert.False(ScrollDismissPolicy.TryParseScrollKey("End", out _, out _));
+    }
+
+    [Fact]
     public void ScrollDismissPolicy_NativeScrollEventsMatchOnlyVScrollAndHScroll()
     {
         var policy = new ScrollDismissPolicy();
@@ -81,32 +152,57 @@ public sealed class Phase5ScrollDismissTests
     }
 
     [Fact]
-    public void ScrollDismissPolicy_ScrollbarBandDragCatchesCustomScrollbarsAndIgnoresContentSelectionOrWindowResize()
+    public void ScrollDismissPolicy_ScrollbarBandFadesLiveOnMoveCatchesTrackClicksAndScalesWithDpi()
     {
         var policy = new ScrollDismissPolicy();
         var winRect = new PhysicalRect(100, 80, 1000, 760); // Right = 1100, Bottom = 840
 
         // 1. Text selection inside content area -> NOT recorded as scrollbar drag.
         Assert.False(policy.RecordPointerDown(WinA, winRect, new PhysicalPoint(500, 300)));
-        Assert.Equal(IntPtr.Zero, policy.EvaluatePointerUp(new PhysicalPoint(500, 420), nowMs: 1000));
+        Assert.False(policy.HasPendingDrag);
+        Assert.Equal(IntPtr.Zero, policy.EvaluatePointerMove(new PhysicalPoint(500, 360), nowMs: 1000));
+        Assert.Equal(IntPtr.Zero, policy.EvaluatePointerUp(new PhysicalPoint(500, 420), nowMs: 1050));
 
-        // 2. Vertical scrollbar drag inside right 42px strip (x = 1084, down -> up 80px) -> triggers WinA!
+        // 2. Live vertical thumb drag inside right scrollbar band fades DURING EvaluatePointerMove (before button release!).
         Assert.True(policy.RecordPointerDown(WinA, winRect, new PhysicalPoint(1084, 240)));
-        Assert.Equal(WinA, policy.EvaluatePointerUp(new PhysicalPoint(1086, 320), nowMs: 2000));
+        Assert.True(policy.HasPendingDrag);
+        Assert.Equal(IntPtr.Zero, policy.EvaluatePointerMove(new PhysicalPoint(1084, 248), nowMs: 2000)); // 8px < 16px
+        Assert.Equal(WinA, policy.EvaluatePointerMove(new PhysicalPoint(1085, 260), nowMs: 2020));        // 20px >= 16px -> fades live!
+        Assert.False(policy.HasPendingDrag);
+        Assert.Equal(IntPtr.Zero, policy.EvaluatePointerUp(new PhysicalPoint(1086, 400), nowMs: 2400));   // release is clean no-op
 
-        // 3. Horizontal window-resize drag starting near right border (dx=60, dy=4) -> ignored (not vertical scroll!).
-        Assert.True(policy.RecordPointerDown(WinA, winRect, new PhysicalPoint(1095, 300)));
-        Assert.Equal(IntPtr.Zero, policy.EvaluatePointerUp(new PhysicalPoint(1155, 304), nowMs: 3000));
-
-        // 4. Tiny click inside vertical scrollbar strip (dy=5 < 16px) -> ignored.
+        // 3. Zero-drag track click (press & release inside vertical scrollbar band) -> triggers fade!
         Assert.True(policy.RecordPointerDown(WinA, winRect, new PhysicalPoint(1084, 300)));
-        Assert.Equal(IntPtr.Zero, policy.EvaluatePointerUp(new PhysicalPoint(1084, 305), nowMs: 4000));
+        Assert.Equal(WinA, policy.EvaluatePointerUp(new PhysicalPoint(1084, 300), nowMs: 3000));
 
-        // 5. Horizontal scrollbar drag inside bottom 34px strip (y = 824, dx = 90) -> triggers WinB!
+        // 4. Horizontal window-resize drag starting near right border cancels pending drag on move so release does NOT trigger.
+        Assert.True(policy.RecordPointerDown(WinA, winRect, new PhysicalPoint(1095, 300)));
+        Assert.Equal(IntPtr.Zero, policy.EvaluatePointerMove(new PhysicalPoint(1125, 302), nowMs: 4000)); // dx=30, dy=2 -> cancelled
+        Assert.False(policy.HasPendingDrag);
+        Assert.Equal(IntPtr.Zero, policy.EvaluatePointerUp(new PhysicalPoint(1095, 300), nowMs: 4100));   // even returning inside band stays cancelled
+
+        // 5. Off-axis resize drag without intermediate move event is still ignored on release.
+        Assert.True(policy.RecordPointerDown(WinA, winRect, new PhysicalPoint(1095, 300)));
+        Assert.Equal(IntPtr.Zero, policy.EvaluatePointerUp(new PhysicalPoint(1155, 304), nowMs: 5000));
+
+        // 6. Aborted track click (down in vertical band, released out in page content) -> ignored.
+        Assert.True(policy.RecordPointerDown(WinA, winRect, new PhysicalPoint(1084, 300)));
+        Assert.Equal(IntPtr.Zero, policy.EvaluatePointerUp(new PhysicalPoint(900, 320), nowMs: 6000));
+
+        // 7. Horizontal scrollbar track click & live drag on WinB inside bottom band.
         Assert.True(policy.RecordPointerDown(WinB, winRect, new PhysicalPoint(400, 824)));
-        Assert.Equal(WinB, policy.EvaluatePointerUp(new PhysicalPoint(490, 826), nowMs: 5000));
+        Assert.Equal(WinB, policy.EvaluatePointerUp(new PhysicalPoint(401, 824), nowMs: 7000));
 
-        // 6. Tiny window (< 200x140) -> ignored.
+        // 8. High DPI (200% on 4K): scrollbar band scales from 36 DIPs to 72 physical px, and drag threshold from 16 to 32 px.
+        var bigWinRect = new PhysicalRect(0, 0, 2000, 1400); // Right = 2000
+        var pointAt55FromRight = new PhysicalPoint(1945, 500); // 55px from right: outside 100% band (36px), inside 200% band (72px)
+        Assert.False(policy.RecordPointerDown(WinA, bigWinRect, pointAt55FromRight, dpiScale: 1.0));
+        Assert.True(policy.RecordPointerDown(WinA, bigWinRect, pointAt55FromRight, dpiScale: 2.0));
+        // At 200% DPI, 20px drag is still below the 32px scaled threshold; 36px triggers live!
+        Assert.Equal(IntPtr.Zero, policy.EvaluatePointerMove(new PhysicalPoint(1945, 520), nowMs: 8000));
+        Assert.Equal(WinA, policy.EvaluatePointerMove(new PhysicalPoint(1945, 536), nowMs: 8020));
+
+        // 9. Tiny window (< 200x140 DIPs) -> ignored.
         Assert.False(policy.RecordPointerDown(WinA, new PhysicalRect(0, 0, 150, 100), new PhysicalPoint(140, 60)));
     }
 
@@ -114,14 +210,199 @@ public sealed class Phase5ScrollDismissTests
     public void ScrollDismissPolicy_ForgetWindowAndClearResetPendingStateAndCooldown()
     {
         var policy = new ScrollDismissPolicy();
+        var winRect = new PhysicalRect(100, 80, 1000, 760);
 
         Assert.True(policy.EvaluateWheel(WinA, -120, nowMs: 1000));
         Assert.False(policy.EvaluateWheel(WinA, -120, nowMs: 1050)); // in cooldown
 
+        Assert.True(policy.RecordPointerDown(WinA, winRect, new PhysicalPoint(1084, 300)));
+        Assert.True(policy.HasPendingDrag);
+
         policy.ForgetWindow(WinA);
+        Assert.False(policy.HasPendingDrag);
         Assert.True(policy.EvaluateWheel(WinA, -120, nowMs: 1060)); // cooldown cleared for WinA
 
         policy.Clear();
         Assert.True(policy.EvaluateWheel(WinA, -120, nowMs: 1070));
+    }
+
+    [Fact]
+    public void ModelPromptToolSchemasAndConnectorErrorsMentionScrollFade()
+    {
+        string sysText = ClaudeAgentClient.BuildCachedSystemBlocks(1408, 792)[0]!["text"]!.GetValue<string>();
+        Assert.Contains("fade automatically when their window scrolls", sysText, StringComparison.OrdinalIgnoreCase);
+
+        JsonArray tools = ClaudeAgentClient.BuildCachedToolsArray(1408, 792);
+        string singleDesc = tools.First(t => t?["name"]?.GetValue<string>() == "draw_annotation")!["description"]!.GetValue<string>();
+        string batchDesc = tools.First(t => t?["name"]?.GetValue<string>() == "draw_annotations")!["description"]!.GetValue<string>();
+        Assert.Contains("scroll", singleDesc, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("fade automatically when their window scrolls", batchDesc, StringComparison.OrdinalIgnoreCase);
+
+        // Connector referencing a mark that faded on scroll reports a scroll-aware error.
+        JsonObject missingConn = JsonNode.Parse("""
+        {
+          "marks": [
+            { "style": "connector", "from_mark": "old-mark", "x": 500, "y": 240 }
+          ]
+        }
+        """)!.AsObject();
+        AnnotationPlanResult missingRes = AnnotationBatchPlanner.ParseBatchAnnotations(missingConn, Map1080p, currentPinnedCount: 0);
+        Assert.False(missingRes.Success);
+        Assert.Contains("faded when its window scrolled", missingRes.ErrorMessage!, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task AgentController_PressKeyPageDownFadesMarksAndToolResultsMentionScrollFade()
+    {
+        var overlay = new ScrollRecordingOverlay();
+        var capturedToolResults = new List<string>();
+        int apiCalls = 0;
+
+        using var client = new ClaudeAgentClient(new StubResponseHandler(reqBody =>
+        {
+            apiCalls++;
+            if (apiCalls >= 2)
+            {
+                capturedToolResults.Add(reqBody);
+            }
+
+            return apiCalls switch
+            {
+                1 => """
+                {
+                  "id": "m1", "type": "message", "role": "assistant", "model": "claude-haiku-5-5", "stop_reason": "tool_use",
+                  "content": [{
+                    "type": "tool_use",
+                    "id": "t_pin",
+                    "name": "draw_annotations",
+                    "input": {
+                      "marks": [
+                        { "id": "p1", "style": "box", "x": 140, "y": 140, "width": 200, "height": 60, "label": "First" }
+                      ]
+                    }
+                  }],
+                  "usage": { "input_tokens": 500, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 50 }
+                }
+                """,
+                2 => """
+                {
+                  "id": "m2", "type": "message", "role": "assistant", "model": "claude-haiku-5-5", "stop_reason": "tool_use",
+                  "content": [{
+                    "type": "tool_use",
+                    "id": "t_alt_pgdn",
+                    "name": "press_key",
+                    "input": { "key": "Alt+PageDown" }
+                  }],
+                  "usage": { "input_tokens": 500, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 30 }
+                }
+                """,
+                3 => """
+                {
+                  "id": "m3", "type": "message", "role": "assistant", "model": "claude-haiku-5-5", "stop_reason": "tool_use",
+                  "content": [{
+                    "type": "tool_use",
+                    "id": "t_pgdn",
+                    "name": "press_key",
+                    "input": { "key": "pagedown" }
+                  }],
+                  "usage": { "input_tokens": 500, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 30 }
+                }
+                """,
+                _ => """
+                {
+                  "id": "m4", "type": "message", "role": "assistant", "model": "claude-haiku-5-5", "stop_reason": "tool_use",
+                  "content": [{ "type": "tool_use", "id": "td", "name": "done", "input": { "summary": "Scrolled." } }],
+                  "usage": { "input_tokens": 500, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 20 }
+                }
+                """
+            };
+        }));
+
+        var controller = new AgentController(
+            new AppSettings { OverlayPreviewDelayMs = 50 },
+            new FixedFrameCapture(),
+            new ScrollStubUia(WinA),
+            InputService.CreateSuppressed(),
+            overlay,
+            client,
+            apiKeyProvider: () => "sk-ant-test",
+            windowProbe: new FixedProbe(new WindowProbeInfo(WinA, "chrome", "Chrome_WidgetWin_1", "Guide - Google Chrome", false, false)));
+
+        await controller.RunAsync("Highlight then page down", dryRun: false, WinA, CancellationToken.None);
+
+        Assert.Equal(4, apiCalls);
+        // draw_annotations tool result told the model that anchored marks fade automatically when their window scrolls.
+        Assert.Contains("fade automatically when their window scrolls", capturedToolResults[0], StringComparison.OrdinalIgnoreCase);
+
+        // Alt+PageDown did NOT trigger fade; bare pagedown DID trigger fade for WinA!
+        Assert.Single(overlay.ScrollKeyNotifications);
+        Assert.Equal((WinA, ScrollDismissPolicy.VkPageDown, false), overlay.ScrollKeyNotifications[0]);
+    }
+
+    private sealed class ScrollRecordingOverlay : IOverlayPresenter
+    {
+        public List<AnnotationSpec> PinnedSpecs { get; } = new();
+        public List<(IntPtr Hwnd, int Vk, bool Alt)> ScrollKeyNotifications { get; } = new();
+        public int PersistentAnnotationCount => PinnedSpecs.Count;
+        public int ModelPinnedAnnotationCount => PinnedSpecs.Count(s => !s.IsSystemOwned);
+        public event Action<int>? PersistentAnnotationCountChanged { add { } remove { } }
+
+        public void NotifyForegroundScrollKey(IntPtr foregroundRootHwnd, int virtualKey, bool altDown)
+        {
+            ScrollKeyNotifications.Add((foregroundRootHwnd, virtualKey, altDown));
+            if (!altDown && virtualKey is ScrollDismissPolicy.VkPageUp or ScrollDismissPolicy.VkPageDown)
+            {
+                PinnedSpecs.RemoveAll(s => !s.IsSystemOwned && s.AnchorWindowHandle == foregroundRootHwnd);
+            }
+        }
+
+        public void UpdateStatus(AgentRunState state, double sessionCostUsd, bool isDryRun = false) { }
+        public void UpdateListeningLevel(double level) { }
+        public void ClearAnnotations() { }
+        public void ClearPersistentAnnotations() => PinnedSpecs.Clear();
+        public void ShowActionHud(string actionText, OverlayAccent accent = OverlayAccent.Annotation) { }
+        public void HideActionHud() { }
+        public void ShowToast(string title, string message, OverlayAccent accent = OverlayAccent.Annotation, int durationMs = 4500) { }
+        public void ShowAnnotation(AnnotationSpec spec)
+        {
+            if (spec.Persist) PinnedSpecs.Add(spec);
+        }
+        public void ShowAnnotations(IReadOnlyList<AnnotationSpec> specs, bool clearExisting = false)
+        {
+            if (clearExisting) PinnedSpecs.RemoveAll(s => !s.IsSystemOwned);
+            foreach (var s in specs) ShowAnnotation(s);
+        }
+        public void ShowSelectedRegionFrame(int physicalLeft, int physicalTop, int physicalWidth, int physicalHeight) { }
+        public void ClearSelectedRegionFrame() { }
+        public void ShowCursorTrail(int startPhysicalX, int startPhysicalY, int endPhysicalX, int endPhysicalY, int durationMs = 350) { }
+        public void ShowTargetHighlight(int physicalX, int physicalY, string? label, OverlayAccent accent, int durationMs = 900) { }
+        public void ShowBoundingBox(int physicalX, int physicalY, int physicalWidth, int physicalHeight, string? label, OverlayAccent accent, int durationMs = 1500) { }
+    }
+
+    private sealed class FixedProbe(WindowProbeInfo info) : IWindowProbe
+    {
+        public WindowProbeInfo GetForeground() => info;
+        public WindowProbeInfo GetAtPoint(int physicalX, int physicalY) => info;
+    }
+
+    private sealed class ScrollStubUia(IntPtr targetHwnd) : IUiAutomationService
+    {
+        public IntPtr ResolveTargetWindow(IntPtr preferredFallbackWindow) => targetHwnd;
+        public Task<ForegroundUiContext> ExtractForegroundContextAsync(ScreenScaleMap scaleMap, IntPtr preferredWindow, CancellationToken ct) =>
+            Task.FromResult(new ForegroundUiContext
+            {
+                SnapshotId = 1,
+                TargetWindowHandle = targetHwnd,
+                WindowTitle = "Guide - Google Chrome",
+                ProcessName = "chrome"
+            });
+        public Task<ResolvedLiveElement> ResolveLiveElementForActionAsync(int snapshotId, int elementId, ScreenScaleMap scaleMap, CancellationToken ct) =>
+            Task.FromResult(new ResolvedLiveElement(false, false, 0, 0, Rect.Empty, "", "", false, IntPtr.Zero, "none"));
+        public Task<FocusVerificationResult> VerifyFocusAfterClickAsync(int snapshotId, int elementId, Rect expectedBounds, int maxPollMs, CancellationToken ct) =>
+            Task.FromResult(new FocusVerificationResult(false, null, "none"));
+        public Task<FocusedUiSummary?> QueryLiveFocusSummaryAsync(CancellationToken ct) => Task.FromResult<FocusedUiSummary?>(null);
+        public Task<PointHitTestSummary> HitTestPhysicalPointAsync(int physicalX, int physicalY, CancellationToken ct) =>
+            Task.FromResult(new PointHitTestSummary(false, null, "", "", Rect.Empty, false));
+        public Task<string?> TryReadElementValueAsync(int snapshotId, int elementId, CancellationToken ct) => Task.FromResult<string?>(null);
     }
 }

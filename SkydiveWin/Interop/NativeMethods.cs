@@ -64,15 +64,18 @@ internal static class NativeMethods
     // Keyboard & Mouse Hooks
     public const int WH_KEYBOARD_LL = 13;
     public const int WH_MOUSE_LL = 14;
+    public const int WM_QUIT = 0x0012;
     public const int WM_KEYDOWN = 0x0100;
     public const int WM_KEYUP = 0x0101;
     public const int WM_SYSKEYDOWN = 0x0104;
     public const int WM_SYSKEYUP = 0x0105;
     public const uint LLKHF_INJECTED = 0x00000010;
+    public const int WM_MOUSEMOVE = 0x0200;
     public const int WM_LBUTTONDOWN = 0x0201;
     public const int WM_MOUSEWHEEL = 0x020A;
     public const int WM_MOUSEHWHEEL = 0x020E;
     public const uint LLMHF_INJECTED = 0x00000001;
+    public const uint PM_NOREMOVE = 0x0000;
 
     // Virtual Keys
     public const int VK_SHIFT = 0x10;
@@ -295,6 +298,17 @@ internal static class NativeMethods
         public uint flags;
         public uint time;
         public IntPtr dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MSG
+    {
+        public IntPtr hwnd;
+        public uint message;
+        public IntPtr wParam;
+        public IntPtr lParam;
+        public uint time;
+        public POINT pt;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -587,6 +601,24 @@ internal static class NativeMethods
     public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
 
     [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool PostThreadMessage(uint idThread, uint Msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    public static extern int GetMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
+
+    [DllImport("user32.dll")]
+    public static extern bool PeekMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax, uint wRemoveMsg);
+
+    [DllImport("user32.dll")]
+    public static extern bool TranslateMessage(ref MSG lpMsg);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr DispatchMessage(ref MSG lpMsg);
+
+    [DllImport("user32.dll")]
+    public static extern uint GetDpiForWindow(IntPtr hwnd);
+
+    [DllImport("user32.dll", SetLastError = true)]
     public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
 
     [DllImport("user32.dll", SetLastError = true)]
@@ -728,6 +760,29 @@ internal static class NativeMethods
                 CloseHandle(hProc);
             }
         }
+    }
+
+    public static double GetWindowDpiScale(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero)
+        {
+            return 1.0;
+        }
+
+        try
+        {
+            uint dpi = GetDpiForWindow(hwnd);
+            if (dpi >= 96 && dpi <= 480)
+            {
+                return dpi / 96.0;
+            }
+        }
+        catch
+        {
+            // Fall back to 100% scale if GetDpiForWindow is unavailable.
+        }
+
+        return 1.0;
     }
 
     public static string GetWindowClassName(IntPtr hWnd)

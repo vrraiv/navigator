@@ -145,9 +145,29 @@ public sealed class KillSwitchService : IDisposable
             {
                 var info = Marshal.PtrToStructure<NativeMethods.KBDLLHOOKSTRUCT>(lParam);
 
-                // Only respond to physical hardware key presses, not our own SendInput keystrokes.
+                // Only respond to physical hardware key presses for kill-switch, approvals, clear-all, and PTT
+                // so agent-injected SendInput keystrokes can never self-approve or stop a run.
+                // Exception: injected PageUp / PageDown (e.g., Navigator's own press_key or touchpad/macro drivers)
+                // still scroll the foreground window and should fade its pinned marks cleanly.
                 bool isInjected = (info.flags & NativeMethods.LLKHF_INJECTED) != 0;
-                if (!isInjected)
+                if (isInjected)
+                {
+                    if (isKeyDown)
+                    {
+                        bool altDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_MENU) & 0x8000) != 0;
+                        if (ShouldEmitScrollKey(
+                                info.vkCode,
+                                isKeyDown: true,
+                                isInjected: true,
+                                pinnedAnnotationsActive: Volatile.Read(ref _pinnedAnnotationsActive) == 1,
+                                altDown: altDown,
+                                pushToTalkVk: (uint)Volatile.Read(ref _pushToTalkVk)))
+                        {
+                            DispatchScrollKeyEvent(ScrollKeyPressed, (int)info.vkCode, altDown: false);
+                        }
+                    }
+                }
+                else
                 {
                     if (isKeyDown && info.vkCode == NativeMethods.VK_ESCAPE)
                     {
@@ -228,15 +248,18 @@ public sealed class KillSwitchService : IDisposable
                     else
                     {
                         uint pttVk = (uint)Volatile.Read(ref _pushToTalkVk);
-                        if (isKeyDown
-                            && Volatile.Read(ref _pinnedAnnotationsActive) == 1
-                            && (info.vkCode == NativeMethods.VK_PRIOR || info.vkCode == NativeMethods.VK_NEXT)
-                            && info.vkCode != pttVk)
+                        if (isKeyDown)
                         {
                             bool altDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_MENU) & 0x8000) != 0;
-                            if (!altDown)
+                            if (ShouldEmitScrollKey(
+                                    info.vkCode,
+                                    isKeyDown: true,
+                                    isInjected: false,
+                                    pinnedAnnotationsActive: Volatile.Read(ref _pinnedAnnotationsActive) == 1,
+                                    altDown: altDown,
+                                    pushToTalkVk: pttVk))
                             {
-                                DispatchScrollKeyEvent(ScrollKeyPressed, (int)info.vkCode, altDown);
+                                DispatchScrollKeyEvent(ScrollKeyPressed, (int)info.vkCode, altDown: false);
                             }
                         }
 
@@ -345,6 +368,32 @@ public sealed class KillSwitchService : IDisposable
                 // Ignore listener errors from hook dispatch.
             }
         }, (handler, vkCode, altDown));
+    }
+
+    public static bool ShouldEmitScrollKey(
+        uint vkCode,
+        bool isKeyDown,
+        bool isInjected,
+        bool pinnedAnnotationsActive,
+        bool altDown,
+        uint pushToTalkVk)
+    {
+        if (!isKeyDown || !pinnedAnnotationsActive || altDown)
+        {
+            return false;
+        }
+
+        if (vkCode != NativeMethods.VK_PRIOR && vkCode != NativeMethods.VK_NEXT)
+        {
+            return false;
+        }
+
+        if (!isInjected && pushToTalkVk != 0 && vkCode == pushToTalkVk)
+        {
+            return false;
+        }
+
+        return true;
     }
 
     public static bool TryResolveVirtualKey(string? hotkeyName, out uint vk)

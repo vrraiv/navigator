@@ -16,13 +16,16 @@ namespace SkydiveWin.Services;
 public sealed class ScrollDismissPolicy
 {
     public const int WheelTriggerThreshold = 90;         // Standard mouse detent is 120; absorbs tiny touchpad jitter.
-    public const long WheelAccumulationWindowMs = 600;
+    public const double WheelDecayHalfLifeMs = 5000.0;   // Signed running total decays smoothly so spaced nudges still add up while alternating jitter cancels.
     public const long WindowCooldownMs = 350;
-    public const int ScrollbarDragMinDeltaPx = 16;
-    public const int VerticalScrollbarBandWidthPx = 42;
-    public const int VerticalScrollbarRightMarginPx = 4;
-    public const int HorizontalScrollbarBandHeightPx = 34;
-    public const int HorizontalScrollbarBottomMarginPx = 4;
+    public const double ScrollbarDragMinDeltaDip = 16.0;
+    public const double VerticalScrollbarBandWidthDip = 36.0;
+    public const double VerticalScrollbarRightMarginDip = 2.0;
+    public const double VerticalScrollbarTopInsetDip = 44.0;
+    public const double VerticalScrollbarBottomInsetDip = 20.0;
+    public const double HorizontalScrollbarBandHeightDip = 30.0;
+    public const double HorizontalScrollbarBottomMarginDip = 2.0;
+    public const double HorizontalScrollbarLeftInsetDip = 16.0;
     public const int VkPageUp = NativeMethods.VK_PRIOR;
     public const int VkPageDown = NativeMethods.VK_NEXT;
     public const int ObjIdVScroll = NativeMethods.OBJID_VSCROLL;
@@ -30,32 +33,42 @@ public sealed class ScrollDismissPolicy
 
     private sealed class WindowScrollState
     {
-        public int AccumulatedWheelAbs;
-        public long LastWheelTickMs;
+        public double SignedVerticalWheel;
+        public long LastVerticalWheelTickMs = long.MinValue;
+        public double SignedHorizontalWheel;
+        public long LastHorizontalWheelTickMs = long.MinValue;
         public long LastTriggeredTickMs = long.MinValue;
     }
 
     private readonly record struct PendingScrollbarDrag(
         IntPtr RootHwnd,
         PhysicalPoint DownPoint,
-        bool IsVerticalTrack);
+        PhysicalRect BandRect,
+        bool IsVerticalTrack,
+        int MinDragDeltaPx);
 
     private readonly object _sync = new();
     private readonly Dictionary<IntPtr, WindowScrollState> _states = new();
     private PendingScrollbarDrag? _pendingDrag;
+    private int _hasPendingDrag;
 
     /// <summary>
-    /// Accumulates wheel/touchpad deltas for <paramref name="rootHwnd"/> and returns true when
-    /// accumulated movement crosses <see cref="WheelTriggerThreshold"/> outside the window cooldown.
+    /// Fast lock-free flag allowing the mouse hook to skip WM_MOUSEMOVE / WM_LBUTTONUP in nanoseconds
+    /// whenever no scrollbar-band press is currently in progress.
     /// </summary>
-    public bool EvaluateWheel(IntPtr rootHwnd, int wheelDelta, long nowMs)
+    public bool HasPendingDrag => Volatile.Read(ref _hasPendingDrag) != 0;
+
+    /// <summary>
+    /// Accumulates signed wheel/touchpad deltas per axis with exponential decay so spaced small nudges
+    /// in the same direction add up to a scroll while back-and-forth micro-jitter cancels out.
+    /// </summary>
+    public bool EvaluateWheel(IntPtr rootHwnd, int wheelDelta, long nowMs, bool isHorizontal = false)
     {
         if (rootHwnd == IntPtr.Zero || wheelDelta == 0)
         {
             return false;
         }
 
-        int absDelta = Math.Abs(wheelDelta);
         lock (_sync)
         {
             WindowScrollState state = GetOrCreate(rootHwnd);
@@ -64,19 +77,30 @@ public sealed class ScrollDismissPolicy
                 return false;
             }
 
-            if (nowMs - state.LastWheelTickMs > WheelAccumulationWindowMs)
+            ref double running = ref (isHorizontal ? ref state.SignedHorizontalWheel : ref state.SignedVerticalWheel);
+            ref long lastTick = ref (isHorizontal ? ref state.LastHorizontalWheelTickMs : ref state.LastVerticalWheelTickMs);
+
+            if (running != 0.0 && lastTick != long.MinValue)
             {
-                state.AccumulatedWheelAbs = 0;
+                long dt = nowMs - lastTick;
+                if (dt >= 60_000)
+                {
+                    running = 0.0;
+                }
+                else if (dt > 0)
+                {
+                    running *= Math.Pow(0.5, dt / WheelDecayHalfLifeMs);
+                }
             }
 
-            state.LastWheelTickMs = nowMs;
-            state.AccumulatedWheelAbs += absDelta;
-            if (state.AccumulatedWheelAbs < WheelTriggerThreshold)
+            lastTick = nowMs;
+            running += wheelDelta;
+            if (Math.Abs(running) < WheelTriggerThreshold)
             {
                 return false;
             }
 
-            state.AccumulatedWheelAbs = 0;
+            ResetWheelTotals(state);
             state.LastTriggeredTickMs = nowMs;
             return true;
         }
@@ -101,6 +125,45 @@ public sealed class ScrollDismissPolicy
     }
 
     /// <summary>
+    /// Parses a key string sent through Navigator's press_key tool (such as "PageDown", "pgdn",
+    /// "page_up", or "Shift+PageDown") into a scroll virtual key while flagging Alt chords.
+    /// </summary>
+    public static bool TryParseScrollKey(string? keyChord, out int virtualKey, out bool altDown)
+    {
+        virtualKey = 0;
+        altDown = false;
+        if (string.IsNullOrWhiteSpace(keyChord))
+        {
+            return false;
+        }
+
+        string[] parts = keyChord.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (parts.Length == 0)
+        {
+            return false;
+        }
+
+        foreach (string part in parts)
+        {
+            string norm = part.Trim().ToLowerInvariant();
+            if (norm is "alt" or "menu" or "lalt" or "ralt")
+            {
+                altDown = true;
+            }
+            else if (norm is "pageup" or "pgup" or "page_up" or "prior")
+            {
+                virtualKey = NativeMethods.VK_PRIOR;
+            }
+            else if (norm is "pagedown" or "pgdn" or "page_down" or "next")
+            {
+                virtualKey = NativeMethods.VK_NEXT;
+            }
+        }
+
+        return virtualKey != 0;
+    }
+
+    /// <summary>
     /// Evaluates WinEvent EVENT_OBJECT_VALUECHANGE on OBJID_VSCROLL / OBJID_HSCROLL for a tracked window.
     /// </summary>
     public bool EvaluateNativeScrollEvent(IntPtr rootHwnd, int idObject, long nowMs)
@@ -119,39 +182,55 @@ public sealed class ScrollDismissPolicy
     }
 
     /// <summary>
-    /// Records a left-button press if it lands inside a tracked window's right vertical or bottom horizontal
+    /// Records a left-button press if it lands inside a tracked window's DPI-scaled vertical or horizontal
     /// scrollbar band (catching custom/PDFium canvas scrollbars that do not emit native OBJID_VSCROLL events).
     /// </summary>
-    public bool RecordPointerDown(IntPtr rootHwnd, PhysicalRect windowRect, PhysicalPoint downPt)
+    public bool RecordPointerDown(IntPtr rootHwnd, PhysicalRect windowRect, PhysicalPoint downPt, double dpiScale = 1.0)
     {
+        double scale = double.IsFinite(dpiScale) ? Math.Clamp(dpiScale, 1.0, 4.0) : 1.0;
+        int minWinW = (int)Math.Round(200.0 * scale);
+        int minWinH = (int)Math.Round(140.0 * scale);
+
         lock (_sync)
         {
-            _pendingDrag = null;
+            SetPendingDragLocked(null);
 
-            if (rootHwnd == IntPtr.Zero || windowRect.Width < 200 || windowRect.Height < 140)
+            if (rootHwnd == IntPtr.Zero || windowRect.Width < minWinW || windowRect.Height < minWinH)
             {
                 return false;
             }
 
-            bool inVerticalBand = downPt.X >= windowRect.Right - VerticalScrollbarBandWidthPx
-                && downPt.X <= windowRect.Right - VerticalScrollbarRightMarginPx
-                && downPt.Y >= windowRect.Top + 40
-                && downPt.Y <= windowRect.Bottom - 20;
+            int vBandWidth = (int)Math.Round(VerticalScrollbarBandWidthDip * scale);
+            int vRightMargin = (int)Math.Round(VerticalScrollbarRightMarginDip * scale);
+            int vTopInset = (int)Math.Round(VerticalScrollbarTopInsetDip * scale);
+            int vBottomInset = (int)Math.Round(VerticalScrollbarBottomInsetDip * scale);
+            int minDragDelta = Math.Max(8, (int)Math.Round(ScrollbarDragMinDeltaDip * scale));
 
-            if (inVerticalBand)
+            var verticalBand = new PhysicalRect(
+                windowRect.Right - vBandWidth,
+                windowRect.Top + vTopInset,
+                Math.Max(0, vBandWidth - vRightMargin),
+                Math.Max(0, windowRect.Height - vTopInset - vBottomInset));
+
+            if (!verticalBand.IsEmpty && ContainsPoint(verticalBand, downPt))
             {
-                _pendingDrag = new PendingScrollbarDrag(rootHwnd, downPt, IsVerticalTrack: true);
+                SetPendingDragLocked(new PendingScrollbarDrag(rootHwnd, downPt, verticalBand, IsVerticalTrack: true, minDragDelta));
                 return true;
             }
 
-            bool inHorizontalBand = downPt.Y >= windowRect.Bottom - HorizontalScrollbarBandHeightPx
-                && downPt.Y <= windowRect.Bottom - HorizontalScrollbarBottomMarginPx
-                && downPt.X >= windowRect.Left + 16
-                && downPt.X <= windowRect.Right - VerticalScrollbarBandWidthPx;
+            int hBandHeight = (int)Math.Round(HorizontalScrollbarBandHeightDip * scale);
+            int hBottomMargin = (int)Math.Round(HorizontalScrollbarBottomMarginDip * scale);
+            int hLeftInset = (int)Math.Round(HorizontalScrollbarLeftInsetDip * scale);
 
-            if (inHorizontalBand)
+            var horizontalBand = new PhysicalRect(
+                windowRect.Left + hLeftInset,
+                windowRect.Bottom - hBandHeight,
+                Math.Max(0, windowRect.Width - hLeftInset - vBandWidth),
+                Math.Max(0, hBandHeight - hBottomMargin));
+
+            if (!horizontalBand.IsEmpty && ContainsPoint(horizontalBand, downPt))
             {
-                _pendingDrag = new PendingScrollbarDrag(rootHwnd, downPt, IsVerticalTrack: false);
+                SetPendingDragLocked(new PendingScrollbarDrag(rootHwnd, downPt, horizontalBand, IsVerticalTrack: false, minDragDelta));
                 return true;
             }
 
@@ -160,8 +239,49 @@ public sealed class ScrollDismissPolicy
     }
 
     /// <summary>
-    /// Completes a tracked scrollbar-band drag on button release and returns the scrolled window handle
-    /// when movement along the scrollbar axis meets <see cref="ScrollbarDragMinDeltaPx"/>.
+    /// Evaluates mouse movement while a scrollbar-band press is pending so thumb drags fade marks live
+    /// instead of waiting for button release, while immediately cancelling off-axis window-resize drags.
+    /// </summary>
+    public IntPtr EvaluatePointerMove(PhysicalPoint movePt, long nowMs)
+    {
+        if (!HasPendingDrag)
+        {
+            return IntPtr.Zero;
+        }
+
+        lock (_sync)
+        {
+            if (_pendingDrag is not { } d)
+            {
+                SetPendingDragLocked(null);
+                return IntPtr.Zero;
+            }
+
+            int dx = Math.Abs(movePt.X - d.DownPoint.X);
+            int dy = Math.Abs(movePt.Y - d.DownPoint.Y);
+            int axisDelta = d.IsVerticalTrack ? dy : dx;
+            int crossDelta = d.IsVerticalTrack ? dx : dy;
+
+            if (axisDelta >= d.MinDragDeltaPx && axisDelta > crossDelta * 2)
+            {
+                SetPendingDragLocked(null);
+                return TryTriggerWindowLocked(d.RootHwnd, nowMs) ? d.RootHwnd : IntPtr.Zero;
+            }
+
+            if (crossDelta >= d.MinDragDeltaPx && crossDelta > axisDelta * 2)
+            {
+                // Off-axis drag (e.g. horizontal window resize from right border or dragging into content): cancel.
+                SetPendingDragLocked(null);
+            }
+
+            return IntPtr.Zero;
+        }
+    }
+
+    /// <summary>
+    /// Completes a tracked scrollbar-band press on button release: catches both fast thumb drags
+    /// and zero-drag clicks on custom scrollbar tracks (press and release inside the same band),
+    /// while still ignoring off-axis window-resize drags and aborted clicks released outside the band.
     /// </summary>
     public IntPtr EvaluatePointerUp(PhysicalPoint upPt, long nowMs)
     {
@@ -169,7 +289,7 @@ public sealed class ScrollDismissPolicy
         lock (_sync)
         {
             drag = _pendingDrag;
-            _pendingDrag = null;
+            SetPendingDragLocked(null);
         }
 
         if (drag is not { } d)
@@ -179,12 +299,18 @@ public sealed class ScrollDismissPolicy
 
         int dx = Math.Abs(upPt.X - d.DownPoint.X);
         int dy = Math.Abs(upPt.Y - d.DownPoint.Y);
+        int axisDelta = d.IsVerticalTrack ? dy : dx;
+        int crossDelta = d.IsVerticalTrack ? dx : dy;
 
-        bool scrolled = d.IsVerticalTrack
-            ? dy >= ScrollbarDragMinDeltaPx && dy > dx * 2
-            : dx >= ScrollbarDragMinDeltaPx && dx > dy * 2;
+        bool isOffAxisDrag = crossDelta >= d.MinDragDeltaPx && crossDelta > axisDelta * 2;
+        if (isOffAxisDrag)
+        {
+            return IntPtr.Zero;
+        }
 
-        if (!scrolled)
+        bool isAxisDrag = axisDelta >= d.MinDragDeltaPx && axisDelta > crossDelta * 2;
+        bool isTrackClick = ContainsPoint(d.BandRect, upPt);
+        if (!isAxisDrag && !isTrackClick)
         {
             return IntPtr.Zero;
         }
@@ -204,7 +330,7 @@ public sealed class ScrollDismissPolicy
             _states.Remove(rootHwnd);
             if (_pendingDrag is { } d && d.RootHwnd == rootHwnd)
             {
-                _pendingDrag = null;
+                SetPendingDragLocked(null);
             }
         }
     }
@@ -214,24 +340,43 @@ public sealed class ScrollDismissPolicy
         lock (_sync)
         {
             _states.Clear();
-            _pendingDrag = null;
+            SetPendingDragLocked(null);
         }
+    }
+
+    private void SetPendingDragLocked(PendingScrollbarDrag? drag)
+    {
+        _pendingDrag = drag;
+        Volatile.Write(ref _hasPendingDrag, drag.HasValue ? 1 : 0);
     }
 
     private bool TryTriggerWindow(IntPtr rootHwnd, long nowMs)
     {
         lock (_sync)
         {
-            WindowScrollState state = GetOrCreate(rootHwnd);
-            if (IsInCooldown(state, nowMs))
-            {
-                return false;
-            }
-
-            state.AccumulatedWheelAbs = 0;
-            state.LastTriggeredTickMs = nowMs;
-            return true;
+            return TryTriggerWindowLocked(rootHwnd, nowMs);
         }
+    }
+
+    private bool TryTriggerWindowLocked(IntPtr rootHwnd, long nowMs)
+    {
+        WindowScrollState state = GetOrCreate(rootHwnd);
+        if (IsInCooldown(state, nowMs))
+        {
+            return false;
+        }
+
+        ResetWheelTotals(state);
+        state.LastTriggeredTickMs = nowMs;
+        return true;
+    }
+
+    private static void ResetWheelTotals(WindowScrollState state)
+    {
+        state.SignedVerticalWheel = 0.0;
+        state.LastVerticalWheelTickMs = long.MinValue;
+        state.SignedHorizontalWheel = 0.0;
+        state.LastHorizontalWheelTickMs = long.MinValue;
     }
 
     private WindowScrollState GetOrCreate(IntPtr rootHwnd)
@@ -245,6 +390,9 @@ public sealed class ScrollDismissPolicy
         return state;
     }
 
+    private static bool ContainsPoint(PhysicalRect rect, PhysicalPoint pt) =>
+        pt.X >= rect.Left && pt.X <= rect.Right && pt.Y >= rect.Top && pt.Y <= rect.Bottom;
+
     private static bool IsInCooldown(WindowScrollState state, long nowMs) =>
         state.LastTriggeredTickMs != long.MinValue
         && (nowMs - state.LastTriggeredTickMs) >= 0
@@ -252,17 +400,21 @@ public sealed class ScrollDismissPolicy
 }
 
 /// <summary>
-/// On-demand low-level mouse hook (WH_MOUSE_LL) installed ONLY while anchored model-drawn annotations
-/// are pinned on screen. Detects mouse-wheel/touchpad scrolls and scrollbar-band drags on tracked windows
-/// without intercepting or blocking mouse moves, and coordinates with keyboard PageUp/PageDown and WinEvent
-/// OBJID_VSCROLL/OBJID_HSCROLL notifications via <see cref="ScrollDismissPolicy"/>.
+/// On-demand low-level mouse hook (WH_MOUSE_LL) running on its own dedicated Win32 message-loop thread
+/// ONLY while anchored model-drawn annotations are pinned on screen. Keeps the system cursor completely
+/// decoupled from WPF UI-thread stalls, detects wheel/touchpad scrolls and live scrollbar-band clicks/drags
+/// without intercepting input, and coordinates with PageUp/PageDown and WinEvent OBJID_VSCROLL/OBJID_HSCROLL.
 /// </summary>
 public sealed class ScrollDismissTracker : IDisposable
 {
+    private readonly object _lifecycleLock = new();
     private readonly NativeMethods.LowLevelMouseProc _mouseProc;
     private readonly Func<IntPtr, bool> _isTrackedWindow;
     private readonly Action<IntPtr> _onWindowScrolled;
     private readonly ScrollDismissPolicy _policy = new();
+    private Thread? _hookThread;
+    private int _hookThreadId;
+    private int _hookGeneration;
     private IntPtr _mouseHook = IntPtr.Zero;
     private bool _disposed;
 
@@ -273,40 +425,44 @@ public sealed class ScrollDismissTracker : IDisposable
         _mouseProc = MouseHookCallback;
     }
 
-    public bool IsHookInstalled => _mouseHook != IntPtr.Zero;
+    public bool IsHookInstalled => Volatile.Read(ref _mouseHook) != IntPtr.Zero;
+    internal uint HookThreadId => unchecked((uint)Volatile.Read(ref _hookThreadId));
 
     /// <summary>
-    /// Installs or uninstalls the WH_MOUSE_LL hook on the calling UI thread.
-    /// Must be called from the thread pumping messages (WPF UI thread).
+    /// Starts or stops the dedicated WH_MOUSE_LL hook thread. Safe to call from any thread (including WPF UI thread);
+    /// the hook callback never blocks on WPF so joining the hook thread during deactivation cannot deadlock.
     /// </summary>
     public void SetActive(bool active)
     {
-        if (_disposed)
+        lock (_lifecycleLock)
         {
-            return;
-        }
+            if (_disposed)
+            {
+                return;
+            }
 
-        if (active)
-        {
-            InstallMouseHook();
-        }
-        else
-        {
-            UninstallMouseHook();
-            _policy.Clear();
+            if (active)
+            {
+                StartHookThreadLocked();
+            }
+            else
+            {
+                StopHookThreadLocked();
+                _policy.Clear();
+            }
         }
     }
 
     public void ForgetWindow(IntPtr rootHwnd) => _policy.ForgetWindow(rootHwnd);
 
-    public bool NotifyWheelForVerification(IntPtr rootHwnd, int wheelDelta)
+    public bool NotifyWheelForVerification(IntPtr rootHwnd, int wheelDelta, bool isHorizontal = false)
     {
         if (_disposed || !_isTrackedWindow(rootHwnd))
         {
             return false;
         }
 
-        if (_policy.EvaluateWheel(rootHwnd, wheelDelta, Environment.TickCount64))
+        if (_policy.EvaluateWheel(rootHwnd, wheelDelta, Environment.TickCount64, isHorizontal))
         {
             _onWindowScrolled(rootHwnd);
             return true;
@@ -347,25 +503,103 @@ public sealed class ScrollDismissTracker : IDisposable
         return false;
     }
 
-    private void InstallMouseHook()
+    private void StartHookThreadLocked()
     {
-        if (_mouseHook != IntPtr.Zero || _disposed)
+        if (_disposed)
         {
             return;
         }
 
-        using var proc = Process.GetCurrentProcess();
-        using var mod = proc.MainModule;
-        IntPtr hMod = NativeMethods.GetModuleHandle(mod?.ModuleName);
-        _mouseHook = NativeMethods.SetWindowsHookEx(NativeMethods.WH_MOUSE_LL, _mouseProc, hMod, 0);
+        if (_hookThread is { IsAlive: true } && Volatile.Read(ref _mouseHook) != IntPtr.Zero)
+        {
+            return;
+        }
+
+        // If an earlier hook thread died unexpectedly, clean up before restarting.
+        StopHookThreadLocked();
+
+        int generation = Interlocked.Increment(ref _hookGeneration);
+        var ready = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var thread = new Thread(() => RunHookMessageLoop(generation, ready))
+        {
+            IsBackground = true,
+            Name = "Navigator.ScrollMouseHook",
+            Priority = ThreadPriority.AboveNormal
+        };
+
+        _hookThread = thread;
+        thread.Start();
+        ready.Task.Wait(TimeSpan.FromMilliseconds(1000));
     }
 
-    private void UninstallMouseHook()
+    private void StopHookThreadLocked()
     {
-        if (_mouseHook != IntPtr.Zero)
+        Interlocked.Increment(ref _hookGeneration);
+        Thread? thread = _hookThread;
+        uint tid = unchecked((uint)Volatile.Read(ref _hookThreadId));
+        _hookThread = null;
+
+        if (tid != 0)
         {
-            NativeMethods.UnhookWindowsHookEx(_mouseHook);
-            _mouseHook = IntPtr.Zero;
+            NativeMethods.PostThreadMessage(tid, NativeMethods.WM_QUIT, IntPtr.Zero, IntPtr.Zero);
+        }
+
+        if (thread is not null && thread.IsAlive && thread != Thread.CurrentThread)
+        {
+            thread.Join(1500);
+        }
+    }
+
+    private void RunHookMessageLoop(int generation, TaskCompletionSource<bool> ready)
+    {
+        IntPtr hook = IntPtr.Zero;
+        try
+        {
+            if (_disposed || Volatile.Read(ref _hookGeneration) != generation)
+            {
+                ready.TrySetResult(false);
+                return;
+            }
+
+            // Force Win32 message queue creation BEFORE signaling ready so PostThreadMessage(WM_QUIT) always succeeds.
+            NativeMethods.PeekMessage(out _, IntPtr.Zero, 0, 0, NativeMethods.PM_NOREMOVE);
+            uint tid = NativeMethods.GetCurrentThreadId();
+            Volatile.Write(ref _hookThreadId, unchecked((int)tid));
+
+            using var proc = Process.GetCurrentProcess();
+            using var mod = proc.MainModule;
+            IntPtr hMod = NativeMethods.GetModuleHandle(mod?.ModuleName);
+            hook = NativeMethods.SetWindowsHookEx(NativeMethods.WH_MOUSE_LL, _mouseProc, hMod, 0);
+            Volatile.Write(ref _mouseHook, hook);
+
+            ready.TrySetResult(hook != IntPtr.Zero);
+            if (hook == IntPtr.Zero || _disposed || Volatile.Read(ref _hookGeneration) != generation)
+            {
+                return;
+            }
+
+            while (!_disposed
+                   && Volatile.Read(ref _hookGeneration) == generation
+                   && NativeMethods.GetMessage(out NativeMethods.MSG msg, IntPtr.Zero, 0, 0) > 0)
+            {
+                NativeMethods.TranslateMessage(ref msg);
+                NativeMethods.DispatchMessage(ref msg);
+            }
+        }
+        catch
+        {
+            ready.TrySetResult(false);
+        }
+        finally
+        {
+            if (hook != IntPtr.Zero)
+            {
+                NativeMethods.UnhookWindowsHookEx(hook);
+            }
+
+            Volatile.Write(ref _mouseHook, IntPtr.Zero);
+            Volatile.Write(ref _hookThreadId, 0);
+            ready.TrySetResult(false);
         }
     }
 
@@ -374,8 +608,22 @@ public sealed class ScrollDismissTracker : IDisposable
         if (nCode >= 0 && !_disposed)
         {
             int msg = wParam.ToInt32();
-            // Fast-path: ignore WM_MOUSEMOVE and every non-scroll message in nanoseconds.
-            if (msg is NativeMethods.WM_MOUSEWHEEL or NativeMethods.WM_MOUSEHWHEEL)
+            if (msg == NativeMethods.WM_MOUSEMOVE)
+            {
+                // Fast-path: 99.99% of mouse moves skip marshalling completely when no scrollbar drag is pending.
+                if (_policy.HasPendingDrag)
+                {
+                    var info = Marshal.PtrToStructure<NativeMethods.MSLLHOOKSTRUCT>(lParam);
+                    IntPtr scrolledRoot = _policy.EvaluatePointerMove(
+                        new PhysicalPoint(info.pt.X, info.pt.Y),
+                        Environment.TickCount64);
+                    if (scrolledRoot != IntPtr.Zero && _isTrackedWindow(scrolledRoot))
+                    {
+                        DispatchScrollDetected(scrolledRoot);
+                    }
+                }
+            }
+            else if (msg is NativeMethods.WM_MOUSEWHEEL or NativeMethods.WM_MOUSEHWHEEL)
             {
                 var info = Marshal.PtrToStructure<NativeMethods.MSLLHOOKSTRUCT>(lParam);
                 short delta = unchecked((short)((info.mouseData >> 16) & 0xFFFF));
@@ -383,9 +631,10 @@ public sealed class ScrollDismissTracker : IDisposable
                 {
                     IntPtr hit = NativeMethods.WindowFromPoint(info.pt);
                     IntPtr root = hit != IntPtr.Zero ? NativeMethods.GetRootWindow(hit) : IntPtr.Zero;
+                    bool isHorizontal = msg == NativeMethods.WM_MOUSEHWHEEL;
                     if (root != IntPtr.Zero
                         && _isTrackedWindow(root)
-                        && _policy.EvaluateWheel(root, delta, Environment.TickCount64))
+                        && _policy.EvaluateWheel(root, delta, Environment.TickCount64, isHorizontal))
                     {
                         DispatchScrollDetected(root);
                     }
@@ -400,26 +649,31 @@ public sealed class ScrollDismissTracker : IDisposable
                     && _isTrackedWindow(root)
                     && NativeMethods.GetWindowRect(root, out var wr))
                 {
+                    double dpiScale = NativeMethods.GetWindowDpiScale(root);
                     _policy.RecordPointerDown(
                         root,
                         new PhysicalRect(wr.Left, wr.Top, wr.Width, wr.Height),
-                        new PhysicalPoint(info.pt.X, info.pt.Y));
+                        new PhysicalPoint(info.pt.X, info.pt.Y),
+                        dpiScale);
                 }
             }
             else if (msg == NativeMethods.WM_LBUTTONUP)
             {
-                var info = Marshal.PtrToStructure<NativeMethods.MSLLHOOKSTRUCT>(lParam);
-                IntPtr scrolledRoot = _policy.EvaluatePointerUp(
-                    new PhysicalPoint(info.pt.X, info.pt.Y),
-                    Environment.TickCount64);
-                if (scrolledRoot != IntPtr.Zero && _isTrackedWindow(scrolledRoot))
+                if (_policy.HasPendingDrag)
                 {
-                    DispatchScrollDetected(scrolledRoot);
+                    var info = Marshal.PtrToStructure<NativeMethods.MSLLHOOKSTRUCT>(lParam);
+                    IntPtr scrolledRoot = _policy.EvaluatePointerUp(
+                        new PhysicalPoint(info.pt.X, info.pt.Y),
+                        Environment.TickCount64);
+                    if (scrolledRoot != IntPtr.Zero && _isTrackedWindow(scrolledRoot))
+                    {
+                        DispatchScrollDetected(scrolledRoot);
+                    }
                 }
             }
         }
 
-        return NativeMethods.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+        return NativeMethods.CallNextHookEx(Volatile.Read(ref _mouseHook), nCode, wParam, lParam);
     }
 
     private void DispatchScrollDetected(IntPtr rootHwnd)
@@ -445,13 +699,16 @@ public sealed class ScrollDismissTracker : IDisposable
 
     public void Dispose()
     {
-        if (_disposed)
+        lock (_lifecycleLock)
         {
-            return;
-        }
+            if (_disposed)
+            {
+                return;
+            }
 
-        _disposed = true;
-        UninstallMouseHook();
-        _policy.Clear();
+            _disposed = true;
+            StopHookThreadLocked();
+            _policy.Clear();
+        }
     }
 }

@@ -22,6 +22,7 @@ public interface IOverlayPresenter
     void ClearAnnotations();
     void ClearPersistentAnnotations();
     void RemovePersistentAnnotation(string id) { }
+    void NotifyForegroundScrollKey(IntPtr foregroundRootHwnd, int virtualKey, bool altDown) { }
 
     void ShowActionHud(string actionText, OverlayAccent accent = OverlayAccent.Annotation);
     void HideActionHud();

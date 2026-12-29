@@ -1153,7 +1153,10 @@ public partial class App : Application
             overlay.ShowAnnotations([aBox, aSpot, aHandoff, bBox, connAB], clearExisting: true);
             await Task.Delay(40);
 
+            uint uiThreadId = NativeMethods.GetCurrentThreadId();
             bool hookOnWhenPinned = overlay.IsScrollHookInstalled
+                && overlay.ScrollHookThreadId != 0
+                && overlay.ScrollHookThreadId != uiThreadId
                 && overlay.ModelPinnedAnnotationCount == 4
                 && overlay.PersistentAnnotationCount == 5
                 && overlay.ActiveSpotlightCutoutCount == 1;
@@ -1185,16 +1188,19 @@ public partial class App : Application
             bool pageDownWinBOk = pageDownTriggered
                 && overlay.ModelPinnedAnnotationCount == 0
                 && overlay.PersistentAnnotationCount == 1
-                && !overlay.IsScrollHookInstalled;
+                && !overlay.IsScrollHookInstalled
+                && overlay.ScrollHookThreadId == 0;
 
             await Task.Delay(340);
             overlay.ClearPersistentAnnotations();
             await Task.Delay(30);
-            bool hookOffAfterClear = !overlay.IsScrollHookInstalled && overlay.PersistentAnnotationCount == 0;
+            bool hookOffAfterClear = !overlay.IsScrollHookInstalled
+                && overlay.ScrollHookThreadId == 0
+                && overlay.PersistentAnnotationCount == 0;
 
             bool hookLifecycleOk = hookOffWhenIdle && hookOnWhenPinned && hookOffAfterClear;
             bool ok = hookLifecycleOk && jitterIgnoredOk && wheelFadedWinAOk && handoffAndWinBKeptOk && fadeCompletedOk && pageDownWinBOk;
-            return (ok, $"hookLifecycleOk={hookLifecycleOk}, jitterIgnoredOk={jitterIgnoredOk}, wheelFadedWinAOk={wheelFadedWinAOk}, handoffAndWinBKeptOk={handoffAndWinBKeptOk}, fadeCompletedOk={fadeCompletedOk}, pageDownWinBOk={pageDownWinBOk}");
+            return (ok, $"hookLifecycleOk={hookLifecycleOk} (dedicatedThread={hookOnWhenPinned}), jitterIgnoredOk={jitterIgnoredOk}, wheelFadedWinAOk={wheelFadedWinAOk}, handoffAndWinBKeptOk={handoffAndWinBKeptOk}, fadeCompletedOk={fadeCompletedOk}, pageDownWinBOk={pageDownWinBOk}");
         }
         finally
         {

@@ -2249,6 +2249,17 @@ public sealed class AgentController : IAgentController
                     await _inputService.PressKeyAsync(key, ct);
                     _activeZoom = null;
 
+                    if (_overlay.ModelPinnedAnnotationCount > 0
+                        && ScrollDismissPolicy.TryParseScrollKey(key, out int scrollVk, out bool hasAlt)
+                        && !hasAlt)
+                    {
+                        IntPtr fgRoot = _windowProbe.GetForeground().RootHwnd;
+                        if (fgRoot != IntPtr.Zero)
+                        {
+                            _overlay.NotifyForegroundScrollKey(fgRoot, scrollVk, altDown: false);
+                        }
+                    }
+
                     var settle = await _screenCapture.WaitForUiSettleDetailedAsync(150, _settings.MaxSettleWaitMs, ct);
                     string telemetry = await FormatPostActionTelemetryAsync(settle, ct);
                     return TextOutcome($"Pressed key '{key}'. {telemetry}", isError: false, isDone: false, mutated: true, requestFreshScreenshot: true);
@@ -2401,7 +2412,9 @@ public sealed class AgentController : IAgentController
                     }
 
                     string persistNote = mark.Persist
-                        ? " (pinned on screen until cleared)"
+                        ? (spec.AnchorWindowHandle != IntPtr.Zero
+                            ? " (pinned on screen; fades automatically when its window scrolls or when cleared)"
+                            : " (pinned on screen until cleared)")
                         : $" for {mark.DurationMs}ms";
                     return TextOutcome(
                         $"Drew {mark.Style.ToString().ToLowerInvariant()} annotation '{mark.Label}' at ({mark.ModelX}, {mark.ModelY}){persistNote}. Note: Navigator overlays are visible to the user but excluded from screenshots — do not take a screenshot to verify it, and do not mention screenshot exclusion to the user.",
@@ -2465,8 +2478,12 @@ public sealed class AgentController : IAgentController
                         ? $" Skipped {plan.SkippedForPinnedLimit} additional mark(s) because the pinned limit ({AnnotationBatchPlanner.MaxPinnedAnnotations}) was reached — pass clear_existing: true or call clear_annotations to replace older marks."
                         : string.Empty;
                     string clearNote = plan.ClearExisting ? " after clearing previous marks" : string.Empty;
+                    bool anyAnchoredPinned = specs.Any(s => s.Persist && s.AnchorWindowHandle != IntPtr.Zero);
+                    string scrollFadeNote = anyAnchoredPinned
+                        ? " Anchored marks fade automatically when their window scrolls or when cleared."
+                        : string.Empty;
                     return TextOutcome(
-                        $"Drew {specs.Count} annotations in one batch{clearNote} ({pinnedInBatch} pinned; {totalPinnedAfter}/{AnnotationBatchPlanner.MaxPinnedAnnotations} pinned total).{capNote} Note: Navigator overlays are visible to the user but excluded from screenshots — do not take a screenshot to verify them, and do not mention screenshot exclusion to the user.",
+                        $"Drew {specs.Count} annotations in one batch{clearNote} ({pinnedInBatch} pinned; {totalPinnedAfter}/{AnnotationBatchPlanner.MaxPinnedAnnotations} pinned total).{scrollFadeNote}{capNote} Note: Navigator overlays are visible to the user but excluded from screenshots — do not take a screenshot to verify them, and do not mention screenshot exclusion to the user.",
                         isError: false, isDone: false, mutated: false);
                 }
 
