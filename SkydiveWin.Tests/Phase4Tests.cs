@@ -336,8 +336,8 @@ public sealed class Phase4Tests
         var toolsWith = ClaudeAgentClient.BuildCachedToolsArray(1408, 792, includeInteractiveArtifactTools: true);
         var toolsWithout = ClaudeAgentClient.BuildCachedToolsArray(1408, 792, includeInteractiveArtifactTools: false);
 
-        Assert.Equal(24, toolsWith.Count);
-        Assert.Equal(22, toolsWithout.Count);
+        Assert.Equal(25, toolsWith.Count);
+        Assert.Equal(23, toolsWithout.Count);
         Assert.Contains(toolsWith, t => t?["name"]?.GetValue<string>() == "render_artifact");
         Assert.Contains(toolsWith, t => t?["name"]?.GetValue<string>() == "close_artifacts");
         Assert.Contains(toolsWith, t => t?["name"]?.GetValue<string>() == "watch_screen");
@@ -443,8 +443,8 @@ public sealed class Phase4Tests
         Assert.Equal("hybrid-eq", artifactSpy.RenderedRequests[0].Id);
         Assert.Equal(1, artifactSpy.CloseCalls);
 
-        // Turn 1 advertised 24 tools because artifact runtime is available
-        Assert.Equal(24, capturedPayloads[0]["tools"]!.AsArray().Count);
+        // Turn 1 advertised 25 tools because artifact runtime is available
+        Assert.Equal(25, capturedPayloads[0]["tools"]!.AsArray().Count);
 
         // Turn 2 reported the CSP error back as is_error=true (without embedding an image inside the error tool_result!)
         var turn2Content = capturedPayloads[1]["messages"]!.AsArray()[2]!["content"]!.AsArray();
@@ -489,7 +489,7 @@ public sealed class Phase4Tests
 
         await controller.RunAsync("Hello", dryRun: true, IntPtr.Zero, CancellationToken.None);
 
-        Assert.Equal(22, capturedPayloads[0]["tools"]!.AsArray().Count);
+        Assert.Equal(23, capturedPayloads[0]["tools"]!.AsArray().Count);
     }
 
     [Fact]

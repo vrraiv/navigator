@@ -19,7 +19,9 @@ public partial class ApprovalWindow : Window
     private int _remainingSeconds;
     private bool _fullCommandReviewed = true;
     private bool _isExpanded;
+    private bool _isClosed;
     private IntPtr _hwnd;
+    private (Rect Dip, PhysicalRect? Phys)? _lastNotifiedBounds;
 
     public ApprovalWindow(ApprovalRequest request)
     {
@@ -70,10 +72,13 @@ public partial class ApprovalWindow : Window
         _countdownTimer.Tick += OnCountdownTick;
 
         Loaded += OnLoaded;
+        SizeChanged += OnWindowBoundsChanged;
+        LocationChanged += OnWindowBoundsChanged;
         Closed += OnClosed;
     }
 
     public Task<ApprovalDecision> DecisionTask => _tcs.Task;
+    public event Action<Rect?, PhysicalRect?>? BoundsChanged;
 
     protected override void OnSourceInitialized(EventArgs e)
     {
@@ -155,11 +160,52 @@ public partial class ApprovalWindow : Window
         PositionAboveOverlayPill();
     }
 
+    private void OnWindowBoundsChanged(object? sender, EventArgs e)
+    {
+        if (IsLoaded && !_isClosed)
+        {
+            NotifyBoundsChanged();
+        }
+    }
+
+    protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
+    {
+        base.OnDpiChanged(oldDpi, newDpi);
+        if (IsLoaded && !_isClosed)
+        {
+            PositionAboveOverlayPill();
+        }
+    }
+
     private void PositionAboveOverlayPill()
     {
         var workArea = SystemParameters.WorkArea;
         Left = Math.Max(workArea.Left + 16, workArea.Right - ActualWidth - 20);
         Top = Math.Max(workArea.Top + 16, workArea.Bottom - ActualHeight - 76);
+        NotifyBoundsChanged();
+    }
+
+    private void NotifyBoundsChanged()
+    {
+        if (_isClosed || !IsLoaded || ActualWidth <= 0 || ActualHeight <= 0)
+        {
+            return;
+        }
+
+        var dipRect = new Rect(Left, Top, ActualWidth, ActualHeight);
+        PhysicalRect? physRect = null;
+        if (_hwnd != IntPtr.Zero && NativeMethods.GetWindowRect(_hwnd, out var wr) && wr.Width > 0 && wr.Height > 0)
+        {
+            physRect = new PhysicalRect(wr.Left, wr.Top, wr.Width, wr.Height);
+        }
+
+        if (_lastNotifiedBounds is { } prev && prev.Dip == dipRect && prev.Phys == physRect)
+        {
+            return;
+        }
+
+        _lastNotifiedBounds = (dipRect, physRect);
+        BoundsChanged?.Invoke(dipRect, physRect);
     }
 
     private void BringAboveOverlay()
@@ -239,7 +285,11 @@ public partial class ApprovalWindow : Window
 
     private void OnClosed(object? sender, EventArgs e)
     {
+        _isClosed = true;
+        SizeChanged -= OnWindowBoundsChanged;
+        LocationChanged -= OnWindowBoundsChanged;
         _countdownTimer.Stop();
+        BoundsChanged?.Invoke(null, null);
         _tcs.TrySetResult(new ApprovalDecision(false, "Approval card closed"));
     }
 }

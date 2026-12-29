@@ -124,7 +124,7 @@ public sealed class Phase3Tests
     public void ClaudeAgentClient_ExposesPhase3AnnotationSchemaAndClearTool()
     {
         var tools = ClaudeAgentClient.BuildCachedToolsArray(1408, 792);
-        Assert.Equal(22, tools.Count);
+        Assert.Equal(23, tools.Count);
 
         var drawTool = tools.First(t => t?["name"]?.GetValue<string>() == "draw_annotation")!.AsObject();
         var props = drawTool["input_schema"]!["properties"]!.AsObject();
@@ -134,6 +134,11 @@ public sealed class Phase3Tests
         Assert.NotNull(props["from_x"]);
         Assert.NotNull(props["from_y"]);
         Assert.NotNull(props["anchor_to_window"]);
+
+        var batchTool = tools.First(t => t?["name"]?.GetValue<string>() == "draw_annotations")!.AsObject();
+        var batchProps = batchTool["input_schema"]!["properties"]!.AsObject();
+        Assert.NotNull(batchProps["marks"]);
+        Assert.NotNull(batchProps["clear_existing"]);
 
         Assert.Contains(tools, t => t?["name"]?.GetValue<string>() == "clear_annotations");
     }
