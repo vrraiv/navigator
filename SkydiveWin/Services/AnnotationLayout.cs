@@ -118,6 +118,20 @@ public readonly record struct BracketLayout(
     double BottomY,
     DipPoint CaptionPreferredTopLeft);
 
+public enum LiveConnectorVisibility
+{
+    Visible,
+    Hidden,
+    Removed
+}
+
+public readonly record struct LiveConnectorEndpoint(bool Exists, bool IsHidden, PhysicalRect LiveBounds);
+
+public readonly record struct LiveConnectorState(
+    LiveConnectorVisibility Visibility,
+    PhysicalRect FromBounds,
+    PhysicalRect ToBounds);
+
 public sealed record PlannedAnnotation(
     string Id,
     AnnotationStyle Style,
@@ -144,17 +158,25 @@ public sealed record PlannedAnnotation(
     bool ArrowEnd = false,
     bool Dashed = false,
     bool Curved = true,
+    string? FromMarkClientId = null,
+    string? ToMarkClientId = null,
     PhysicalRect? ConnectorFromBounds = null,
     PhysicalRect? ConnectorToBounds = null,
     IReadOnlyList<PhysicalRect>? SpotlightCutouts = null)
 {
-    /// <summary>Approximate physical footprint of this mark on screen for anchoring and connector resolution.</summary>
+    /// <summary>Approximate physical footprint of this mark on screen for sizing and connector resolution.</summary>
     public PhysicalRect PhysicalBounds => ComputePhysicalBounds();
 
     /// <summary>
-    /// Exact overlap test against an active approval card (checks individual cutouts on multi-cutout spotlights
-    /// and individual segments on paths, arrows, and connectors so distant L-shaped paths or multi-cutouts
-    /// are not falsely rejected while crossing strokes always are).
+    /// Physical point probed to pick the anchored window this mark follows:
+    /// arrow tip, first path vertex, connector destination, first spotlight cutout center,
+    /// margin-note document anchor (if set), or region/point center.
+    /// </summary>
+    public PhysicalPoint AnchorProbePoint => ComputeAnchorProbePoint();
+
+    /// <summary>
+    /// Overlap test against an active approval card (checks individual cutouts on multi-cutout spotlights,
+    /// individual segments plus closed-polygon enclosure and sampled curve bow on paths and connectors).
     /// </summary>
     public bool IntersectsPhysicalRect(PhysicalRect target)
     {
@@ -178,23 +200,54 @@ public sealed record PlannedAnnotation(
 
         if (Style is AnnotationStyle.Polyline or AnnotationStyle.Freehand && PhysicalPoints is { Count: >= 2 } pts)
         {
-            for (int i = 0; i < pts.Count - 1; i++)
+            if (Style == AnnotationStyle.Freehand)
             {
-                if (AnnotationGeometry.SegmentIntersectsPhysicalRect(pts[i], pts[i + 1], target))
+                if (AnnotationGeometry.FreehandCurveIntersectsPhysicalRect(pts, Closed, target))
+                {
+                    return true;
+                }
+            }
+            else
+            {
+                for (int i = 0; i < pts.Count - 1; i++)
+                {
+                    if (AnnotationGeometry.SegmentIntersectsPhysicalRect(pts[i], pts[i + 1], target))
+                    {
+                        return true;
+                    }
+                }
+
+                if (Closed && pts.Count >= 3 && AnnotationGeometry.SegmentIntersectsPhysicalRect(pts[^1], pts[0], target))
                 {
                     return true;
                 }
             }
 
-            if (Closed && pts.Count >= 3 && AnnotationGeometry.SegmentIntersectsPhysicalRect(pts[^1], pts[0], target))
+            // Closed path enclosing the approval card (even if no boundary segment touches it).
+            if (Closed && pts.Count >= 3)
             {
-                return true;
+                var targetCenter = new PhysicalPoint(target.Left + target.Width / 2, target.Top + target.Height / 2);
+                if (AnnotationGeometry.PointInPolygon(targetCenter, pts))
+                {
+                    return true;
+                }
             }
 
             return false;
         }
 
-        if (Style is AnnotationStyle.Arrow or AnnotationStyle.Connector && FromPhysicalX.HasValue && FromPhysicalY.HasValue)
+        if (Style == AnnotationStyle.Connector && FromPhysicalX.HasValue && FromPhysicalY.HasValue)
+        {
+            PhysicalRect fromRect = ConnectorFromBounds is { IsEmpty: false } fb
+                ? fb
+                : new PhysicalRect(FromPhysicalX.Value - 2, FromPhysicalY.Value - 2, 4, 4);
+            PhysicalRect toRect = ConnectorToBounds is { IsEmpty: false } tb
+                ? tb
+                : new PhysicalRect(PhysicalX - 2, PhysicalY - 2, 4, 4);
+            return AnnotationGeometry.ConnectorIntersectsPhysicalRect(fromRect, toRect, Curved, target);
+        }
+
+        if (Style == AnnotationStyle.Arrow && FromPhysicalX.HasValue && FromPhysicalY.HasValue)
         {
             return AnnotationGeometry.SegmentIntersectsPhysicalRect(
                 new PhysicalPoint(FromPhysicalX.Value, FromPhysicalY.Value),
@@ -203,6 +256,51 @@ public sealed record PlannedAnnotation(
         }
 
         return PhysicalBounds.Intersects(target);
+    }
+
+    private PhysicalPoint ComputeAnchorProbePoint()
+    {
+        switch (Style)
+        {
+            case AnnotationStyle.Arrow:
+                return new PhysicalPoint(PhysicalX, PhysicalY);
+
+            case AnnotationStyle.Polyline:
+            case AnnotationStyle.Freehand:
+                if (PhysicalPoints is { Count: > 0 } pts)
+                {
+                    return pts[0];
+                }
+                return new PhysicalPoint(PhysicalX, PhysicalY);
+
+            case AnnotationStyle.Connector:
+                if (ConnectorToBounds is { IsEmpty: false } toB)
+                {
+                    return new PhysicalPoint(toB.Left + toB.Width / 2, toB.Top + toB.Height / 2);
+                }
+                return new PhysicalPoint(PhysicalX, PhysicalY);
+
+            case AnnotationStyle.Spotlight:
+                if (SpotlightCutouts is { Count: > 0 } cutouts && !cutouts[0].IsEmpty)
+                {
+                    return new PhysicalPoint(
+                        cutouts[0].Left + cutouts[0].Width / 2,
+                        cutouts[0].Top + cutouts[0].Height / 2);
+                }
+                return new PhysicalPoint(PhysicalX + Math.Max(0, PhysicalWidth) / 2, PhysicalY + Math.Max(0, PhysicalHeight) / 2);
+
+            case AnnotationStyle.MarginNote:
+                if (FromPhysicalX.HasValue && FromPhysicalY.HasValue)
+                {
+                    return new PhysicalPoint(FromPhysicalX.Value, FromPhysicalY.Value);
+                }
+                return new PhysicalPoint(PhysicalX + Math.Max(0, PhysicalWidth) / 2, PhysicalY + Math.Max(0, PhysicalHeight) / 2);
+
+            default:
+                return new PhysicalPoint(
+                    PhysicalX + Math.Max(0, PhysicalWidth) / 2,
+                    PhysicalY + Math.Max(0, PhysicalHeight) / 2);
+        }
     }
 
     private PhysicalRect ComputePhysicalBounds()
@@ -805,6 +903,161 @@ public static class AnnotationGeometry
             && Clip(dy, rect.Bottom - y0, ref tMin, ref tMax);
     }
 
+    /// <summary>Ray-casting point-in-polygon check so closed paths enclosing an approval card are caught.</summary>
+    public static bool PointInPolygon(PhysicalPoint point, IReadOnlyList<PhysicalPoint> polygon)
+    {
+        if (polygon.Count < 3)
+        {
+            return false;
+        }
+
+        bool inside = false;
+        int j = polygon.Count - 1;
+        for (int i = 0; i < polygon.Count; i++)
+        {
+            bool crossesY = (polygon[i].Y > point.Y) != (polygon[j].Y > point.Y);
+            if (crossesY)
+            {
+                double intersectX = polygon[i].X + (double)(point.Y - polygon[i].Y) * (polygon[j].X - polygon[i].X) / (polygon[j].Y - polygon[i].Y);
+                if (point.X < intersectX)
+                {
+                    inside = !inside;
+                }
+            }
+
+            j = i;
+        }
+
+        return inside;
+    }
+
+    /// <summary>
+    /// Samples Catmull-Rom cubic Bezier segments into sub-chords so curves bowing into an approval card are caught.
+    /// </summary>
+    public static bool FreehandCurveIntersectsPhysicalRect(
+        IReadOnlyList<PhysicalPoint> points,
+        bool closed,
+        PhysicalRect target)
+    {
+        if (points.Count < 2 || target.IsEmpty)
+        {
+            return false;
+        }
+
+        var dipPts = new DipPoint[points.Count];
+        for (int i = 0; i < points.Count; i++)
+        {
+            dipPts[i] = new DipPoint(points[i].X, points[i].Y);
+        }
+
+        PolylineLayout layout = ComputePolylineLayout(dipPts, DipRect.Empty, closed, smooth: true, arrowEnd: false);
+        if (!layout.IsValid || layout.SmoothSegments.Count == 0)
+        {
+            return false;
+        }
+
+        DipPoint start = layout.Vertices[0];
+        foreach (CubicBezierSegmentData seg in layout.SmoothSegments)
+        {
+            PhysicalPoint prev = new((int)Math.Round(start.X), (int)Math.Round(start.Y));
+            for (int step = 1; step <= 4; step++)
+            {
+                double t = step / 4.0;
+                double omt = 1.0 - t;
+                double x = omt * omt * omt * start.X
+                         + 3.0 * omt * omt * t * seg.Control1.X
+                         + 3.0 * omt * t * t * seg.Control2.X
+                         + t * t * t * seg.EndPoint.X;
+                double y = omt * omt * omt * start.Y
+                         + 3.0 * omt * omt * t * seg.Control1.Y
+                         + 3.0 * omt * t * t * seg.Control2.Y
+                         + t * t * t * seg.EndPoint.Y;
+                var curr = new PhysicalPoint((int)Math.Round(x), (int)Math.Round(y));
+                if (SegmentIntersectsPhysicalRect(prev, curr, target))
+                {
+                    return true;
+                }
+
+                prev = curr;
+            }
+
+            start = seg.EndPoint;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Checks a connector (straight or curved quadratic Bezier) against <paramref name="target"/> using sub-chord sampling.
+    /// </summary>
+    public static bool ConnectorIntersectsPhysicalRect(
+        PhysicalRect fromBounds,
+        PhysicalRect toBounds,
+        bool curved,
+        PhysicalRect target)
+    {
+        if (target.IsEmpty)
+        {
+            return false;
+        }
+
+        var fromDip = new DipRect(fromBounds.Left, fromBounds.Top, fromBounds.Width, fromBounds.Height);
+        var toDip = new DipRect(toBounds.Left, toBounds.Top, toBounds.Width, toBounds.Height);
+        ConnectorLayout layout = ComputeConnectorLayout(fromDip, toDip, DipRect.Empty, curved, arrowEnd: false);
+        if (!layout.IsValid)
+        {
+            var a = new PhysicalPoint(fromBounds.Left + fromBounds.Width / 2, fromBounds.Top + fromBounds.Height / 2);
+            var b = new PhysicalPoint(toBounds.Left + toBounds.Width / 2, toBounds.Top + toBounds.Height / 2);
+            return SegmentIntersectsPhysicalRect(a, b, target);
+        }
+
+        PhysicalPoint prev = new((int)Math.Round(layout.Start.X), (int)Math.Round(layout.Start.Y));
+        int steps = curved ? 6 : 1;
+        for (int step = 1; step <= steps; step++)
+        {
+            double t = step / (double)steps;
+            double omt = 1.0 - t;
+            double x = omt * omt * layout.Start.X + 2.0 * omt * t * layout.Control.X + t * t * layout.End.X;
+            double y = omt * omt * layout.Start.Y + 2.0 * omt * t * layout.Control.Y + t * t * layout.End.Y;
+            var curr = new PhysicalPoint((int)Math.Round(x), (int)Math.Round(y));
+            if (SegmentIntersectsPhysicalRect(prev, curr, target))
+            {
+                return true;
+            }
+
+            prev = curr;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Computes the live visibility and physical endpoints for a pinned mark-linked connector when either
+    /// linked endpoint mark moves, hides (minimizes), or is removed (window closed / mark cleared).
+    /// </summary>
+    public static LiveConnectorState ResolveLiveConnectorState(
+        LiveConnectorEndpoint? fromLinked,
+        LiveConnectorEndpoint? toLinked,
+        PhysicalRect staticFromBounds,
+        PhysicalRect staticToBounds,
+        bool isApprovalCardActive)
+    {
+        if (fromLinked is { Exists: false } || toLinked is { Exists: false })
+        {
+            return new LiveConnectorState(LiveConnectorVisibility.Removed, PhysicalRect.Empty, PhysicalRect.Empty);
+        }
+
+        PhysicalRect liveFrom = fromLinked?.LiveBounds ?? staticFromBounds;
+        PhysicalRect liveTo = toLinked?.LiveBounds ?? staticToBounds;
+
+        if (isApprovalCardActive || fromLinked is { IsHidden: true } || toLinked is { IsHidden: true })
+        {
+            return new LiveConnectorState(LiveConnectorVisibility.Hidden, liveFrom, liveTo);
+        }
+
+        return new LiveConnectorState(LiveConnectorVisibility.Visible, liveFrom, liveTo);
+    }
+
     private static ArrowHeadGeometry ComputeArrowHead(DipPoint from, DipPoint tip, double headLen, double headSpread)
     {
         double angle = Math.Atan2(tip.Y - from.Y, tip.X - from.X);
@@ -1279,10 +1532,11 @@ public static class AnnotationBatchPlanner
         ScreenScaleMap scaleMap,
         int currentPinnedCount,
         PhysicalRect? activeApprovalPhysicalRect = null,
-        IReadOnlyDictionary<string, PhysicalRect>? existingPinnedMarkBounds = null)
+        IReadOnlyDictionary<string, PhysicalRect>? existingPinnedMarkBounds = null,
+        int highestPinnedStepNumber = 0)
     {
         ArgumentNullException.ThrowIfNull(input);
-        int autoStep = 1;
+        int autoStep = Math.Max(0, highestPinnedStepNumber) + 1;
         if (!TryParseSingleMark(
                 input,
                 indexForError: 1,
@@ -1318,7 +1572,8 @@ public static class AnnotationBatchPlanner
         ScreenScaleMap scaleMap,
         int currentPinnedCount,
         PhysicalRect? activeApprovalPhysicalRect = null,
-        IReadOnlyDictionary<string, PhysicalRect>? existingPinnedMarkBounds = null)
+        IReadOnlyDictionary<string, PhysicalRect>? existingPinnedMarkBounds = null,
+        int highestPinnedStepNumber = 0)
     {
         ArgumentNullException.ThrowIfNull(input);
 
@@ -1391,7 +1646,7 @@ public static class AnnotationBatchPlanner
 
         var batchDeclaredIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var parsedMarks = new PlannedAnnotation?[marksArray.Count];
-        int autoStep = 1;
+        int autoStep = clearExisting ? 1 : Math.Max(0, highestPinnedStepNumber) + 1;
 
         // Pass 1: parse all non-connector marks so connectors can reference any mark in the batch regardless of order.
         for (int i = 0; i < markObjects.Length; i++)
@@ -1668,17 +1923,23 @@ public static class AnnotationBatchPlanner
         {
             if (stepNumber.HasValue)
             {
-                autoStepCounter = Math.Min(MaxStepNumber, Math.Max(autoStepCounter, stepNumber.Value + 1));
+                autoStepCounter = Math.Max(autoStepCounter, stepNumber.Value + 1);
             }
             else
             {
-                stepNumber = Math.Clamp(autoStepCounter, 1, MaxStepNumber);
-                autoStepCounter = Math.Min(MaxStepNumber, autoStepCounter + 1);
+                if (autoStepCounter > MaxStepNumber)
+                {
+                    error = $"Mark #{indexForError}: automatic step numbering exceeded {MaxStepNumber}. Pass an explicit 'step' (1..{MaxStepNumber}) or clear existing marks.";
+                    return false;
+                }
+
+                stepNumber = Math.Max(1, autoStepCounter);
+                autoStepCounter = stepNumber.Value + 1;
             }
         }
         else if (stepNumber.HasValue)
         {
-            autoStepCounter = Math.Min(MaxStepNumber, Math.Max(autoStepCounter, stepNumber.Value + 1));
+            autoStepCounter = Math.Max(autoStepCounter, stepNumber.Value + 1);
         }
 
         bool persist = AgentController.GetOptionalBool(obj, "persist") ?? defaultPersist;
@@ -1884,6 +2145,8 @@ public static class AnnotationBatchPlanner
             ArrowEnd: arrowEnd,
             Dashed: dashed,
             Curved: curved,
+            FromMarkClientId: fromMarkId,
+            ToMarkClientId: toMarkId,
             ConnectorFromBounds: connectorFromBounds,
             ConnectorToBounds: connectorToBounds,
             SpotlightCutouts: spotlightCutouts);

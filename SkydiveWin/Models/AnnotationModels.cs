@@ -48,6 +48,8 @@ public sealed record AnnotationSpec(
     bool ArrowEnd = false,
     bool Dashed = false,
     bool Curved = true,
+    string? FromMarkClientId = null,
+    string? ToMarkClientId = null,
     PhysicalRect? ConnectorFromBounds = null,
     PhysicalRect? ConnectorToBounds = null,
     IReadOnlyList<PhysicalRect>? SpotlightCutouts = null);

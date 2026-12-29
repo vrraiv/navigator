@@ -20,8 +20,9 @@ public partial class OverlayWindow : Window, IOverlayPresenter
     {
         public required string Id { get; init; }
         public string? ClientId { get; init; }
+        public int? StepNumber { get; init; }
         public required AnnotationStyle Style { get; init; }
-        public required UIElement Visual { get; init; }
+        public required UIElement Visual { get; set; }
         public required TranslateTransform Transform { get; init; }
         public required IntPtr AnchorHwnd { get; init; }
         public bool IsSystemOwned { get; init; }
@@ -34,6 +35,12 @@ public partial class OverlayWindow : Window, IOverlayPresenter
         public double OffsetDipY { get; set; }
         public int CurrentDeltaPhysicalX { get; set; }
         public int CurrentDeltaPhysicalY { get; set; }
+        public string? FromMarkItemId { get; init; }
+        public string? ToMarkItemId { get; init; }
+        public AnnotationSpec? ConnectorSpec { get; init; }
+        public PhysicalRect LastConnectorFromBounds { get; set; }
+        public PhysicalRect LastConnectorToBounds { get; set; }
+        public bool HasLinkedConnectorEndpoints => FromMarkItemId is not null || ToMarkItemId is not null;
     }
 
     private const string AnchorOwnerKey = "overlay";
@@ -47,6 +54,7 @@ public partial class OverlayWindow : Window, IOverlayPresenter
     private readonly HashSet<UIElement> _transientModelVisuals = new();
     private UIElement? _selectedRegionVisual;
     private bool _isApprovalCardActive;
+    private volatile int _highestPinnedStepNumber;
     private DipRect? _activeApprovalCanvasDipRect;
     private PhysicalRect? _activeApprovalPhysicalRect;
 
@@ -76,6 +84,7 @@ public partial class OverlayWindow : Window, IOverlayPresenter
     public int PersistentAnnotationCount => _pinnedItems.Count;
     public int ModelPinnedAnnotationCount => _pinnedItems.Count(i => !i.IsSystemOwned);
     public int VisibleModelPinnedAnnotationCount => _pinnedItems.Count(i => !i.IsSystemOwned && i.Visual.Visibility == Visibility.Visible);
+    public int HighestPinnedStepNumber => _highestPinnedStepNumber;
     public int ActiveSpotlightCutoutCount { get; private set; }
     public PhysicalRect? ActiveApprovalPhysicalRect => _activeApprovalPhysicalRect;
     public bool IsApprovalCardActive => _isApprovalCardActive;
@@ -253,9 +262,16 @@ public partial class OverlayWindow : Window, IOverlayPresenter
     {
         foreach (PinnedAnnotationItem item in _pinnedItems)
         {
+            if (item.HasLinkedConnectorEndpoints)
+            {
+                continue;
+            }
+
             bool visible = !item.IsHiddenByAnchor && (!_isApprovalCardActive || item.IsSystemOwned);
             item.Visual.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
         }
+
+        RefreshLinkedConnectors();
 
         Visibility transientVisibility = _isApprovalCardActive ? Visibility.Collapsed : Visibility.Visible;
         foreach (UIElement visual in _transientModelVisuals)
@@ -489,6 +505,8 @@ public partial class OverlayWindow : Window, IOverlayPresenter
         PersistentAnnotationCanvas.Children.Remove(removed.Visual);
         _pinnedItems.RemoveAt(idx);
 
+        RefreshLinkedConnectors();
+
         if (_pinnedItems.Count == 0)
         {
             _anchorTracker.UntrackOwner(AnchorOwnerKey);
@@ -664,8 +682,27 @@ public partial class OverlayWindow : Window, IOverlayPresenter
             }
         }
 
+        // Add non-connector marks first so connectors referencing marks later in the same batch
+        // bind directly to their live PinnedAnnotationItem endpoints.
         foreach (AnnotationSpec spec in specs)
         {
+            if (spec.Style == AnnotationStyle.Connector)
+            {
+                continue;
+            }
+
+            AddAnnotationVisualOnUiThread(spec, out bool spotlightAdded, out bool pinnedAdded);
+            anySpotlightChanged |= spotlightAdded;
+            anyPinnedChanged |= pinnedAdded;
+        }
+
+        foreach (AnnotationSpec spec in specs)
+        {
+            if (spec.Style != AnnotationStyle.Connector)
+            {
+                continue;
+            }
+
             AddAnnotationVisualOnUiThread(spec, out bool spotlightAdded, out bool pinnedAdded);
             anySpotlightChanged |= spotlightAdded;
             anyPinnedChanged |= pinnedAdded;
@@ -693,73 +730,109 @@ public partial class OverlayWindow : Window, IOverlayPresenter
         }
 
         Color strokeColor = GetAccentColor(spec.Accent);
+        string? linkedFromItemId = null;
+        string? linkedToItemId = null;
+        bool startConnectorHidden = false;
+        AnnotationSpec effectiveSpec = spec;
+
+        if (spec.Style == AnnotationStyle.Connector && spec.Persist && (spec.FromMarkClientId is not null || spec.ToMarkClientId is not null))
+        {
+            PinnedAnnotationItem? fromTarget = FindLatestPinnedByClientId(spec.FromMarkClientId);
+            PinnedAnnotationItem? toTarget = FindLatestPinnedByClientId(spec.ToMarkClientId);
+            linkedFromItemId = fromTarget?.Id;
+            linkedToItemId = toTarget?.Id;
+
+            if (fromTarget is not null || toTarget is not null)
+            {
+                PhysicalRect liveFrom = fromTarget is not null
+                    ? GetLivePhysicalBounds(fromTarget)
+                    : (spec.ConnectorFromBounds ?? new PhysicalRect((spec.FromPhysicalX ?? spec.PhysicalX) - 2, (spec.FromPhysicalY ?? spec.PhysicalY) - 2, 4, 4));
+                PhysicalRect liveTo = toTarget is not null
+                    ? GetLivePhysicalBounds(toTarget)
+                    : (spec.ConnectorToBounds ?? new PhysicalRect(spec.PhysicalX - 2, spec.PhysicalY - 2, 4, 4));
+                effectiveSpec = spec with
+                {
+                    ConnectorFromBounds = liveFrom,
+                    ConnectorToBounds = liveTo,
+                    FromPhysicalX = liveFrom.Left + liveFrom.Width / 2,
+                    FromPhysicalY = liveFrom.Top + liveFrom.Height / 2,
+                    PhysicalX = liveTo.Left + liveTo.Width / 2,
+                    PhysicalY = liveTo.Top + liveTo.Height / 2
+                };
+                startConnectorHidden = (fromTarget?.IsHiddenByAnchor == true) || (toTarget?.IsHiddenByAnchor == true);
+            }
+        }
+
         Canvas visual;
         IReadOnlyList<Rect> spotlightDipRects = Array.Empty<Rect>();
 
-        switch (spec.Style)
+        switch (effectiveSpec.Style)
         {
             case AnnotationStyle.Highlight:
-                visual = BuildHighlightVisual(spec, strokeColor);
+                visual = BuildHighlightVisual(effectiveSpec, strokeColor);
                 break;
             case AnnotationStyle.Arrow:
-                visual = BuildArrowVisual(spec, strokeColor);
+                visual = BuildArrowVisual(effectiveSpec, strokeColor);
                 break;
             case AnnotationStyle.Callout:
-                visual = BuildCalloutVisual(spec, strokeColor);
+                visual = BuildCalloutVisual(effectiveSpec, strokeColor);
                 break;
             case AnnotationStyle.Spotlight:
-                (visual, spotlightDipRects) = BuildSpotlightVisual(spec, strokeColor);
+                (visual, spotlightDipRects) = BuildSpotlightVisual(effectiveSpec, strokeColor);
                 break;
             case AnnotationStyle.MarginNote:
-                visual = BuildMarginNoteVisual(spec, strokeColor);
+                visual = BuildMarginNoteVisual(effectiveSpec, strokeColor);
                 break;
             case AnnotationStyle.Underline:
-                visual = BuildUnderlineVisual(spec, strokeColor);
+                visual = BuildUnderlineVisual(effectiveSpec, strokeColor);
                 break;
             case AnnotationStyle.Bracket:
-                visual = BuildBracketVisual(spec, strokeColor);
+                visual = BuildBracketVisual(effectiveSpec, strokeColor);
                 break;
             case AnnotationStyle.Box:
-                visual = BuildBoxVisual(spec, strokeColor);
+                visual = BuildBoxVisual(effectiveSpec, strokeColor);
                 break;
             case AnnotationStyle.Polyline:
-                visual = BuildPolylineVisual(spec, strokeColor, smooth: false);
+                visual = BuildPolylineVisual(effectiveSpec, strokeColor, smooth: false);
                 break;
             case AnnotationStyle.Freehand:
-                visual = BuildPolylineVisual(spec, strokeColor, smooth: true);
+                visual = BuildPolylineVisual(effectiveSpec, strokeColor, smooth: true);
                 break;
             case AnnotationStyle.Step:
-                visual = BuildStepVisual(spec, strokeColor);
+                visual = BuildStepVisual(effectiveSpec, strokeColor);
                 break;
             case AnnotationStyle.Connector:
-                visual = BuildConnectorVisual(spec, strokeColor);
+                visual = BuildConnectorVisual(effectiveSpec, strokeColor);
                 break;
             default:
-                visual = BuildTargetVisual(spec, strokeColor, animateRipple: !spec.Persist);
+                visual = BuildTargetVisual(effectiveSpec, strokeColor, animateRipple: !effectiveSpec.Persist);
                 break;
         }
 
         // Optional numbered step medallion stamped onto any non-Step mark that carries step=1..99.
-        if (spec.Style != AnnotationStyle.Step && spec.StepNumber is >= 1 and <= AnnotationBatchPlanner.MaxStepNumber)
+        if (effectiveSpec.Style != AnnotationStyle.Step && effectiveSpec.StepNumber is >= 1 and <= AnnotationBatchPlanner.MaxStepNumber)
         {
-            AttachCornerStepBadge(visual, spec, strokeColor);
+            AttachCornerStepBadge(visual, effectiveSpec, strokeColor);
         }
 
-        if (spec.Persist)
+        if (effectiveSpec.Persist)
         {
             var transform = new TranslateTransform(0, 0);
             visual.RenderTransform = transform;
-            if (!spec.IsSystemOwned && _isApprovalCardActive)
+            if ((!effectiveSpec.IsSystemOwned && _isApprovalCardActive) || startConnectorHidden)
             {
                 visual.Visibility = Visibility.Collapsed;
             }
 
+            bool isMarkLinkedConnector = linkedFromItemId is not null || linkedToItemId is not null;
             IntPtr anchorRoot = IntPtr.Zero;
             int baseDx = 0;
             int baseDy = 0;
-            if (spec.AnchorWindowHandle != IntPtr.Zero)
+            // Mark-linked connectors rebuild directly from their linked endpoints' live positions instead of
+            // anchoring as a rigid item to one window (so cross-window drags track each end accurately).
+            if (!isMarkLinkedConnector && effectiveSpec.AnchorWindowHandle != IntPtr.Zero)
             {
-                IntPtr root = NativeMethods.GetRootWindow(spec.AnchorWindowHandle);
+                IntPtr root = NativeMethods.GetRootWindow(effectiveSpec.AnchorWindowHandle);
                 if (root != IntPtr.Zero && _anchorTracker.TrackWindow(root, out baseDx, out baseDy, AnchorOwnerKey))
                 {
                     anchorRoot = root;
@@ -769,20 +842,26 @@ public partial class OverlayWindow : Window, IOverlayPresenter
             PersistentAnnotationCanvas.Children.Add(visual);
             _pinnedItems.Add(new PinnedAnnotationItem
             {
-                Id = spec.Id,
-                ClientId = spec.ClientId,
-                Style = spec.Style,
+                Id = effectiveSpec.Id,
+                ClientId = effectiveSpec.ClientId,
+                StepNumber = effectiveSpec.StepNumber,
+                Style = effectiveSpec.Style,
                 Visual = visual,
                 Transform = transform,
                 AnchorHwnd = anchorRoot,
-                IsSystemOwned = spec.IsSystemOwned,
-                InitialPhysicalBounds = ComputeInitialPhysicalBounds(spec),
+                IsSystemOwned = effectiveSpec.IsSystemOwned,
+                InitialPhysicalBounds = ComputeInitialPhysicalBounds(effectiveSpec),
                 BaselineDeltaPhysicalX = baseDx,
                 BaselineDeltaPhysicalY = baseDy,
-                SpotlightDipRects = spotlightDipRects
+                SpotlightDipRects = spotlightDipRects,
+                FromMarkItemId = linkedFromItemId,
+                ToMarkItemId = linkedToItemId,
+                ConnectorSpec = isMarkLinkedConnector ? effectiveSpec : null,
+                LastConnectorFromBounds = effectiveSpec.ConnectorFromBounds ?? PhysicalRect.Empty,
+                LastConnectorToBounds = effectiveSpec.ConnectorToBounds ?? PhysicalRect.Empty
             });
 
-            spotlightAdded = spec.Style == AnnotationStyle.Spotlight;
+            spotlightAdded = effectiveSpec.Style == AnnotationStyle.Spotlight;
             pinnedAdded = true;
         }
         else
@@ -951,9 +1030,16 @@ public partial class OverlayWindow : Window, IOverlayPresenter
             }
         }
 
+        bool connectorsRemoved = RefreshLinkedConnectors();
+
         if (spotlightChanged)
         {
             RebuildSpotlightDimLayer();
+        }
+
+        if (connectorsRemoved)
+        {
+            NotifyPinCountChanged();
         }
     }
 
@@ -982,6 +1068,11 @@ public partial class OverlayWindow : Window, IOverlayPresenter
             }
         }
 
+        if (RefreshLinkedConnectors())
+        {
+            removedAny = true;
+        }
+
         if (spotlightChanged)
         {
             RebuildSpotlightDimLayer();
@@ -992,6 +1083,162 @@ public partial class OverlayWindow : Window, IOverlayPresenter
             NotifyPinCountChanged();
         }
     }
+
+    private PinnedAnnotationItem? FindLatestPinnedByClientId(string? clientId)
+    {
+        if (string.IsNullOrWhiteSpace(clientId))
+        {
+            return null;
+        }
+
+        for (int i = _pinnedItems.Count - 1; i >= 0; i--)
+        {
+            PinnedAnnotationItem item = _pinnedItems[i];
+            if (!item.IsSystemOwned
+                && !string.IsNullOrWhiteSpace(item.ClientId)
+                && item.ClientId!.Equals(clientId, StringComparison.OrdinalIgnoreCase))
+            {
+                return item;
+            }
+        }
+
+        return null;
+    }
+
+    private PinnedAnnotationItem? FindPinnedByItemId(string itemId)
+    {
+        for (int i = 0; i < _pinnedItems.Count; i++)
+        {
+            if (_pinnedItems[i].Id.Equals(itemId, StringComparison.Ordinal))
+            {
+                return _pinnedItems[i];
+            }
+        }
+
+        return null;
+    }
+
+    private static PhysicalRect GetLivePhysicalBounds(PinnedAnnotationItem item)
+    {
+        PhysicalRect b = item.InitialPhysicalBounds;
+        return new PhysicalRect(
+            b.Left + item.CurrentDeltaPhysicalX,
+            b.Top + item.CurrentDeltaPhysicalY,
+            b.Width,
+            b.Height);
+    }
+
+    /// <summary>
+    /// Rebuilds, hides, or removes pinned mark-linked connectors whenever any linked endpoint mark
+    /// moves, hides (minimizes), or closes/is removed.
+    /// </summary>
+    private bool RefreshLinkedConnectors()
+    {
+        bool anyRemoved = false;
+
+        for (int i = _pinnedItems.Count - 1; i >= 0; i--)
+        {
+            PinnedAnnotationItem item = _pinnedItems[i];
+            if (!item.HasLinkedConnectorEndpoints || item.ConnectorSpec is not { } baseSpec)
+            {
+                continue;
+            }
+
+            LiveConnectorEndpoint? fromEp = null;
+            if (item.FromMarkItemId is not null)
+            {
+                PinnedAnnotationItem? found = FindPinnedByItemId(item.FromMarkItemId);
+                fromEp = found is not null
+                    ? new LiveConnectorEndpoint(true, found.IsHiddenByAnchor, GetLivePhysicalBounds(found))
+                    : new LiveConnectorEndpoint(false, true, PhysicalRect.Empty);
+            }
+
+            LiveConnectorEndpoint? toEp = null;
+            if (item.ToMarkItemId is not null)
+            {
+                PinnedAnnotationItem? found = FindPinnedByItemId(item.ToMarkItemId);
+                toEp = found is not null
+                    ? new LiveConnectorEndpoint(true, found.IsHiddenByAnchor, GetLivePhysicalBounds(found))
+                    : new LiveConnectorEndpoint(false, true, PhysicalRect.Empty);
+            }
+
+            PhysicalRect staticFrom = baseSpec.ConnectorFromBounds ?? item.LastConnectorFromBounds;
+            PhysicalRect staticTo = baseSpec.ConnectorToBounds ?? item.LastConnectorToBounds;
+            LiveConnectorState state = AnnotationGeometry.ResolveLiveConnectorState(
+                fromEp,
+                toEp,
+                staticFrom,
+                staticTo,
+                _isApprovalCardActive);
+
+            if (state.Visibility == LiveConnectorVisibility.Removed)
+            {
+                PersistentAnnotationCanvas.Children.Remove(item.Visual);
+                _pinnedItems.RemoveAt(i);
+                anyRemoved = true;
+                continue;
+            }
+
+            if (state.FromBounds != item.LastConnectorFromBounds || state.ToBounds != item.LastConnectorToBounds)
+            {
+                AnnotationSpec updatedSpec = baseSpec with
+                {
+                    ConnectorFromBounds = state.FromBounds,
+                    ConnectorToBounds = state.ToBounds,
+                    FromPhysicalX = state.FromBounds.Left + state.FromBounds.Width / 2,
+                    FromPhysicalY = state.FromBounds.Top + state.FromBounds.Height / 2,
+                    PhysicalX = state.ToBounds.Left + state.ToBounds.Width / 2,
+                    PhysicalY = state.ToBounds.Top + state.ToBounds.Height / 2
+                };
+
+                Color strokeColor = GetAccentColor(updatedSpec.Accent);
+                Canvas rebuilt = BuildConnectorVisual(updatedSpec, strokeColor);
+                if (updatedSpec.StepNumber is >= 1 and <= AnnotationBatchPlanner.MaxStepNumber)
+                {
+                    AttachCornerStepBadge(rebuilt, updatedSpec, strokeColor);
+                }
+
+                rebuilt.RenderTransform = item.Transform;
+                int childIndex = PersistentAnnotationCanvas.Children.IndexOf(item.Visual);
+                if (childIndex >= 0)
+                {
+                    PersistentAnnotationCanvas.Children.RemoveAt(childIndex);
+                    PersistentAnnotationCanvas.Children.Insert(childIndex, rebuilt);
+                }
+                else
+                {
+                    PersistentAnnotationCanvas.Children.Add(rebuilt);
+                }
+
+                item.Visual = rebuilt;
+                item.LastConnectorFromBounds = state.FromBounds;
+                item.LastConnectorToBounds = state.ToBounds;
+            }
+
+            item.Visual.Visibility = state.Visibility == LiveConnectorVisibility.Visible
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+        }
+
+        return anyRemoved;
+    }
+
+    internal (PhysicalRect From, PhysicalRect To, bool Visible)? GetPinnedConnectorStateForVerification(string id)
+    {
+        PinnedAnnotationItem? item = FindPinnedByItemId(id);
+        if (item is null)
+        {
+            return null;
+        }
+
+        return (item.LastConnectorFromBounds, item.LastConnectorToBounds, item.Visual.Visibility == Visibility.Visible);
+    }
+
+    internal void SimulateAnchoredWindowChangeForVerification(IntPtr hwnd, int deltaX, int deltaY, bool hidden) =>
+        OnAnchoredWindowPositionChanged(hwnd, deltaX, deltaY, hidden);
+
+    internal void SimulateAnchoredWindowClosedForVerification(IntPtr hwnd) =>
+        OnAnchoredWindowClosed(hwnd);
 
     private void RebuildSpotlightDimLayer()
     {
@@ -1060,6 +1307,16 @@ public partial class OverlayWindow : Window, IOverlayPresenter
 
     private void NotifyPinCountChanged()
     {
+        int maxStep = 0;
+        foreach (PinnedAnnotationItem item in _pinnedItems)
+        {
+            if (!item.IsSystemOwned && item.StepNumber is int s && s > maxStep)
+            {
+                maxStep = s;
+            }
+        }
+
+        _highestPinnedStepNumber = maxStep;
         PersistentAnnotationCountChanged?.Invoke(_pinnedItems.Count);
     }
 

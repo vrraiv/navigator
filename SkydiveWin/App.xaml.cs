@@ -954,21 +954,36 @@ public partial class App : Application
             return (false, $"parse failed: {plan.ErrorMessage}");
         }
 
-        static AnnotationSpec ToSpec(PlannedAnnotation m) => new(
+        static AnnotationSpec ToSpec(PlannedAnnotation m, IntPtr anchorHwnd = default) => new(
             m.Id, m.Style, m.PhysicalX, m.PhysicalY, m.PhysicalWidth, m.PhysicalHeight,
             m.FromPhysicalX, m.FromPhysicalY, m.Label, m.Body, m.Accent, m.Persist,
-            m.DurationMs, IntPtr.Zero,
+            m.DurationMs, anchorHwnd,
             IsLightBackground: false, IsSystemOwned: false,
             ClientId: m.ClientId, StepNumber: m.StepNumber, PhysicalPoints: m.PhysicalPoints,
             Closed: m.Closed, ArrowEnd: m.ArrowEnd, Dashed: m.Dashed, Curved: m.Curved,
+            FromMarkClientId: m.FromMarkClientId, ToMarkClientId: m.ToMarkClientId,
             ConnectorFromBounds: m.ConnectorFromBounds, ConnectorToBounds: m.ConnectorToBounds,
             SpotlightCutouts: m.SpotlightCutouts);
 
-        overlay.ShowAnnotations(plan.Marks.Select(ToSpec).ToList(), clearExisting: true);
+        overlay.ShowAnnotations(plan.Marks.Select(m => ToSpec(m)).ToList(), clearExisting: true);
         await Task.Delay(90);
 
         int countBatch = overlay.ModelPinnedAnnotationCount;
         int cutoutsActive = overlay.ActiveSpotlightCutoutCount;
+        int stepAfterBatch = overlay.HighestPinnedStepNumber;
+
+        // Verify auto-step continuation from HighestPinnedStepNumber on a follow-up single call.
+        var nextStepObj = JsonNode.Parse("""
+        { "style": "step", "x": 660, "y": 140, "persist": true, "anchor_to_window": false, "label": "Confirm" }
+        """)!.AsObject();
+        AnnotationPlanResult nextStepPlan = AnnotationBatchPlanner.ParseSingleAnnotation(
+            nextStepObj, sm, countBatch, highestPinnedStepNumber: stepAfterBatch);
+        bool stepContinueOk = nextStepPlan.Success && nextStepPlan.Marks[0].StepNumber == 3;
+        if (stepContinueOk)
+        {
+            overlay.ShowAnnotation(ToSpec(nextStepPlan.Marks[0]));
+            await Task.Delay(30);
+        }
 
         // Verify live ClientId lookup on OverlayWindow allows a follow-up connector to link to an already-pinned mark.
         var pinnedBounds = overlay.GetPinnedMarkBoundsByClientId();
@@ -985,7 +1000,7 @@ public partial class App : Application
         }
         """)!.AsObject();
         AnnotationPlanResult connPlan = AnnotationBatchPlanner.ParseSingleAnnotation(
-            followUpConn, sm, countBatch, existingPinnedMarkBounds: pinnedBounds);
+            followUpConn, sm, overlay.ModelPinnedAnnotationCount, existingPinnedMarkBounds: pinnedBounds);
         bool followUpConnOk = connPlan.Success && connPlan.Marks.Count == 1;
         if (followUpConnOk)
         {
@@ -1002,7 +1017,69 @@ public partial class App : Application
 
         overlay.SetApprovalCardActive(false);
         await Task.Delay(35);
-        bool restoredAfterApproval = overlay.VisibleModelPinnedAnnotationCount == 8 && overlay.ActiveSpotlightCutoutCount == 3;
+        bool restoredAfterApproval = overlay.VisibleModelPinnedAnnotationCount == countWithConn && overlay.ActiveSpotlightCutoutCount == 3;
+
+        // Verify cross-window live connector tracking: drag window A updates From endpoint, hide hides connector,
+        // restore shows it, and closing window A auto-removes the linked connector.
+        bool liveConnectorTrackOk = false;
+        var winA = new Window
+        {
+            Width = 120, Height = 80, Left = 100, Top = 100,
+            WindowStyle = WindowStyle.None, ShowInTaskbar = false, ShowActivated = false, Opacity = 0.01
+        };
+        var winB = new Window
+        {
+            Width = 120, Height = 80, Left = 500, Top = 100,
+            WindowStyle = WindowStyle.None, ShowInTaskbar = false, ShowActivated = false, Opacity = 0.01
+        };
+        try
+        {
+            winA.Show();
+            winB.Show();
+            await Task.Delay(30);
+            IntPtr hwndA = new WindowInteropHelper(winA).Handle;
+            IntPtr hwndB = new WindowInteropHelper(winB).Handle;
+
+            var markA = new AnnotationSpec(
+                "live-a", AnnotationStyle.Box, 120, 120, 120, 48, null, null, "A", null,
+                OverlayAccent.Annotation, Persist: true, DurationMs: 0, AnchorWindowHandle: hwndA, ClientId: "live-a");
+            var markB = new AnnotationSpec(
+                "live-b", AnnotationStyle.Box, 520, 120, 120, 48, null, null, "B", null,
+                OverlayAccent.Annotation, Persist: true, DurationMs: 0, AnchorWindowHandle: hwndB, ClientId: "live-b");
+            var linkAB = new AnnotationSpec(
+                "live-conn", AnnotationStyle.Connector, 580, 144, 0, 0, 180, 144, "link", null,
+                OverlayAccent.DoubleClick, Persist: true, DurationMs: 0, AnchorWindowHandle: IntPtr.Zero,
+                ArrowEnd: true, Curved: true, FromMarkClientId: "live-a", ToMarkClientId: "live-b",
+                ConnectorFromBounds: new PhysicalRect(120, 120, 120, 48),
+                ConnectorToBounds: new PhysicalRect(520, 120, 120, 48));
+
+            overlay.ShowAnnotations([linkAB, markA, markB], clearExisting: false);
+            await Task.Delay(30);
+
+            overlay.SimulateAnchoredWindowChangeForVerification(hwndA, deltaX: 90, deltaY: 30, hidden: false);
+            var afterMove = overlay.GetPinnedConnectorStateForVerification("live-conn");
+            bool movedOk = afterMove is { Visible: true } m
+                && m.From == new PhysicalRect(210, 150, 120, 48)
+                && m.To == new PhysicalRect(520, 120, 120, 48);
+
+            overlay.SimulateAnchoredWindowChangeForVerification(hwndA, deltaX: 0, deltaY: 0, hidden: true);
+            var afterHide = overlay.GetPinnedConnectorStateForVerification("live-conn");
+            bool hidOk = afterHide is { Visible: false };
+
+            overlay.SimulateAnchoredWindowChangeForVerification(hwndA, deltaX: 90, deltaY: 30, hidden: false);
+            var afterShow = overlay.GetPinnedConnectorStateForVerification("live-conn");
+            bool restoredOk = afterShow is { Visible: true };
+
+            overlay.SimulateAnchoredWindowClosedForVerification(hwndA);
+            bool removedOk = overlay.GetPinnedConnectorStateForVerification("live-conn") is null;
+
+            liveConnectorTrackOk = movedOk && hidOk && restoredOk && removedOk;
+        }
+        finally
+        {
+            winA.Close();
+            winB.Close();
+        }
 
         overlay.ClearPersistentAnnotations();
         await Task.Delay(40);
@@ -1011,13 +1088,16 @@ public partial class App : Application
 
         bool ok = countBatch == 7
                && cutoutsActive == 3
+               && stepAfterBatch == 2
+               && stepContinueOk
                && followUpConnOk
-               && countWithConn == 8
+               && countWithConn == 9
                && hiddenDuringApproval
                && restoredAfterApproval
+               && liveConnectorTrackOk
                && clearedCount == 0
                && clearedCutouts == 0;
-        return (ok, $"shapes={countWithConn}, cutouts={cutoutsActive}, followUpConnOk={followUpConnOk}, approvalToggleOk={hiddenDuringApproval && restoredAfterApproval}, cleared={clearedCount}/{clearedCutouts}");
+        return (ok, $"shapes={countWithConn}, cutouts={cutoutsActive}, stepContinueOk={stepContinueOk}, followUpConnOk={followUpConnOk}, liveConnTrackOk={liveConnectorTrackOk}, approvalToggleOk={hiddenDuringApproval && restoredAfterApproval}, cleared={clearedCount}/{clearedCutouts}");
     }
 
     private sealed class StubAnthropicHandler : HttpMessageHandler

@@ -227,6 +227,201 @@ public sealed class Phase5ShapesTests
             JsonNode.Parse("""{ "style": "step", "step": 100, "x": 100, "y": 100 }""")!.AsObject(), Map1080p, 0).Success);
     }
 
+    [Fact]
+    public void ParseAnnotations_AutoStepContinuation_ContinuesAcrossCallsAndResetsOnClearExisting()
+    {
+        // Three separate single calls without explicit 'step' advance 1 -> 2 -> 3.
+        int highest = 0;
+        var numbers = new List<int>();
+        for (int i = 0; i < 3; i++)
+        {
+            JsonObject single = JsonNode.Parse($$"""
+            { "style": "step", "x": {{120 + i * 100}}, "y": 140, "persist": true, "label": "Step" }
+            """)!.AsObject();
+            AnnotationPlanResult r = AnnotationBatchPlanner.ParseSingleAnnotation(
+                single, Map1080p, currentPinnedCount: i, highestPinnedStepNumber: highest);
+            Assert.True(r.Success, r.ErrorMessage);
+            int assigned = r.Marks[0].StepNumber!.Value;
+            numbers.Add(assigned);
+            highest = Math.Max(highest, assigned);
+        }
+        Assert.Equal([1, 2, 3], numbers);
+
+        // Non-clearing batch continues from highest pinned step (3 -> 4, 5).
+        JsonObject appendBatch = JsonNode.Parse("""
+        {
+          "clear_existing": false,
+          "marks": [
+            { "style": "step", "x": 420, "y": 140 },
+            { "style": "step", "x": 520, "y": 140 }
+          ]
+        }
+        """)!.AsObject();
+        AnnotationPlanResult appended = AnnotationBatchPlanner.ParseBatchAnnotations(
+            appendBatch, Map1080p, currentPinnedCount: 3, highestPinnedStepNumber: highest);
+        Assert.True(appended.Success, appended.ErrorMessage);
+        Assert.Equal([4, 5], appended.Marks.Select(m => m.StepNumber!.Value).ToArray());
+
+        // Clearing batch restarts auto-step cleanly at 1, 2.
+        appendBatch["clear_existing"] = true;
+        AnnotationPlanResult reset = AnnotationBatchPlanner.ParseBatchAnnotations(
+            appendBatch, Map1080p, currentPinnedCount: 5, highestPinnedStepNumber: 5);
+        Assert.True(reset.Success, reset.ErrorMessage);
+        Assert.Equal([1, 2], reset.Marks.Select(m => m.StepNumber!.Value).ToArray());
+
+        // At step 99 already pinned, an unnumbered step is cleanly refused rather than duplicating 99.
+        AnnotationPlanResult overflow = AnnotationBatchPlanner.ParseSingleAnnotation(
+            JsonNode.Parse("""{ "style": "step", "x": 200, "y": 200, "persist": true }""")!.AsObject(),
+            Map1080p, currentPinnedCount: 1, highestPinnedStepNumber: AnnotationBatchPlanner.MaxStepNumber);
+        Assert.False(overflow.Success);
+        Assert.Contains("99", overflow.ErrorMessage!);
+    }
+
+    [Fact]
+    public void PlannedAnnotation_AnchorProbePoint_TargetsMarkSubjectNotMidpointOrUnionCenter()
+    {
+        // Arrow from far left (tail at x=100) pointing to tip inside right window (x=1000): probes tip, NOT midpoint (550).
+        AnnotationPlanResult arrowRes = AnnotationBatchPlanner.ParseSingleAnnotation(
+            JsonNode.Parse("""{ "style": "arrow", "from_x": 100, "from_y": 100, "x": 1000, "y": 300, "label": "Tip" }""")!.AsObject(),
+            Map1080p, 0);
+        Assert.True(arrowRes.Success);
+        PlannedAnnotation arrow = arrowRes.Marks[0];
+        Assert.Equal(new PhysicalPoint(arrow.PhysicalX, arrow.PhysicalY), arrow.AnchorProbePoint);
+
+        // Polyline/freehand: probes first path point, NOT bounding-box center.
+        AnnotationPlanResult pathRes = AnnotationBatchPlanner.ParseSingleAnnotation(
+            JsonNode.Parse("""{ "style": "freehand", "points": [{ "x": 120, "y": 140 }, { "x": 900, "y": 140 }, { "x": 900, "y": 600 }] }""")!.AsObject(),
+            Map1080p, 0);
+        Assert.True(pathRes.Success);
+        PlannedAnnotation path = pathRes.Marks[0];
+        Assert.Equal(path.PhysicalPoints![0], path.AnchorProbePoint);
+
+        // Connector from left mark to right mark: probes destination mark center, NOT midpoint.
+        AnnotationPlanResult connRes = AnnotationBatchPlanner.ParseBatchAnnotations(
+            JsonNode.Parse("""
+            {
+              "marks": [
+                { "id": "left", "style": "box", "x": 80, "y": 120, "width": 140, "height": 50 },
+                { "id": "right", "style": "box", "x": 980, "y": 400, "width": 160, "height": 60 },
+                { "style": "connector", "from_mark": "left", "to_mark": "right" }
+              ]
+            }
+            """)!.AsObject(),
+            Map1080p, 0);
+        Assert.True(connRes.Success);
+        PlannedAnnotation rightBox = connRes.Marks[1];
+        PlannedAnnotation conn = connRes.Marks[2];
+        var expectedDestCenter = new PhysicalPoint(
+            rightBox.PhysicalBounds.Left + rightBox.PhysicalBounds.Width / 2,
+            rightBox.PhysicalBounds.Top + rightBox.PhysicalBounds.Height / 2);
+        Assert.Equal(expectedDestCenter, conn.AnchorProbePoint);
+        Assert.Equal("left", conn.FromMarkClientId);
+        Assert.Equal("right", conn.ToMarkClientId);
+
+        // Multi-cutout spotlight: probes first cutout center, NOT union bounding-box center.
+        AnnotationPlanResult spotRes = AnnotationBatchPlanner.ParseSingleAnnotation(
+            JsonNode.Parse("""
+            {
+              "style": "spotlight",
+              "cutouts": [
+                { "x": 100, "y": 100, "width": 160, "height": 80 },
+                { "x": 980, "y": 520, "width": 160, "height": 80 }
+              ]
+            }
+            """)!.AsObject(),
+            Map1080p, 0);
+        Assert.True(spotRes.Success);
+        PhysicalRect firstCutout = spotRes.Marks[0].SpotlightCutouts![0];
+        Assert.Equal(
+            new PhysicalPoint(firstCutout.Left + firstCutout.Width / 2, firstCutout.Top + firstCutout.Height / 2),
+            spotRes.Marks[0].AnchorProbePoint);
+    }
+
+    [Fact]
+    public void AnnotationGeometry_ResolveLiveConnectorState_TracksCrossWindowMoveHideRestoreAndRemove()
+    {
+        var origFrom = new PhysicalRect(100, 120, 160, 50);
+        var origTo = new PhysicalRect(620, 220, 160, 50);
+
+        // Window A dragged (+140, +50) while Window B stayed still -> connector updates From only and stays Visible.
+        var movedFrom = new PhysicalRect(240, 170, 160, 50);
+        LiveConnectorState moved = AnnotationGeometry.ResolveLiveConnectorState(
+            fromLinked: new LiveConnectorEndpoint(Exists: true, IsHidden: false, movedFrom),
+            toLinked: new LiveConnectorEndpoint(Exists: true, IsHidden: false, origTo),
+            staticFromBounds: origFrom,
+            staticToBounds: origTo,
+            isApprovalCardActive: false);
+        Assert.Equal(LiveConnectorVisibility.Visible, moved.Visibility);
+        Assert.Equal(movedFrom, moved.FromBounds);
+        Assert.Equal(origTo, moved.ToBounds);
+
+        // Window A minimized/hidden -> connector hides.
+        LiveConnectorState hidden = AnnotationGeometry.ResolveLiveConnectorState(
+            fromLinked: new LiveConnectorEndpoint(Exists: true, IsHidden: true, movedFrom),
+            toLinked: new LiveConnectorEndpoint(Exists: true, IsHidden: false, origTo),
+            staticFromBounds: origFrom,
+            staticToBounds: origTo,
+            isApprovalCardActive: false);
+        Assert.Equal(LiveConnectorVisibility.Hidden, hidden.Visibility);
+
+        // Approval card active -> connector hides even when both marks are visible.
+        LiveConnectorState hiddenByApproval = AnnotationGeometry.ResolveLiveConnectorState(
+            fromLinked: new LiveConnectorEndpoint(Exists: true, IsHidden: false, movedFrom),
+            toLinked: new LiveConnectorEndpoint(Exists: true, IsHidden: false, origTo),
+            staticFromBounds: origFrom,
+            staticToBounds: origTo,
+            isApprovalCardActive: true);
+        Assert.Equal(LiveConnectorVisibility.Hidden, hiddenByApproval.Visibility);
+
+        // Window B closed / mark removed -> connector transitions to Removed (never dangles).
+        LiveConnectorState removed = AnnotationGeometry.ResolveLiveConnectorState(
+            fromLinked: new LiveConnectorEndpoint(Exists: true, IsHidden: false, movedFrom),
+            toLinked: new LiveConnectorEndpoint(Exists: false, IsHidden: true, PhysicalRect.Empty),
+            staticFromBounds: origFrom,
+            staticToBounds: origTo,
+            isApprovalCardActive: false);
+        Assert.Equal(LiveConnectorVisibility.Removed, removed.Visibility);
+    }
+
+    [Fact]
+    public void PlannedAnnotation_IntersectsPhysicalRect_CatchesClosedPolygonEnclosureAndCurveBow()
+    {
+        var activeApproval = new PhysicalRect(1420, 620, 480, 320);
+
+        // Closed polygon completely enclosing the approval card without touching its edges -> refused!
+        JsonObject enclosingLoop = JsonNode.Parse("""
+        {
+          "marks": [{
+            "style": "polyline",
+            "closed": true,
+            "points": [
+              { "x": 960, "y": 400 },
+              { "x": 1408, "y": 400 },
+              { "x": 1408, "y": 792 },
+              { "x": 960, "y": 792 }
+            ]
+          }]
+        }
+        """)!.AsObject();
+        AnnotationPlanResult encRes = AnnotationBatchPlanner.ParseBatchAnnotations(enclosingLoop, Map1080p, 0, activeApproval);
+        Assert.False(encRes.Success);
+        Assert.Contains("approval card", encRes.ErrorMessage!, StringComparison.OrdinalIgnoreCase);
+
+        // Curved connector whose straight chord stays just below an approval rect but bows upward into it -> refused!
+        var midCard = new PhysicalRect(440, 340, 120, 60); // centered at (500, 370)
+        // Horizontal connector from x=300..700 at y=412: straight chord is below y=400, but upward arch bows ~56px up to ~y=384!
+        Assert.True(AnnotationGeometry.ConnectorIntersectsPhysicalRect(
+            new PhysicalRect(280, 408, 20, 10),
+            new PhysicalRect(700, 408, 20, 10),
+            curved: true,
+            target: midCard));
+        Assert.False(AnnotationGeometry.ConnectorIntersectsPhysicalRect(
+            new PhysicalRect(280, 408, 20, 10),
+            new PhysicalRect(700, 408, 20, 10),
+            curved: false,
+            target: midCard));
+    }
+
     // -------------------------------------------------------------------------
     // 3. Connectors between two marks (geometry + parsing + safety)
     // -------------------------------------------------------------------------
@@ -546,9 +741,21 @@ public sealed class Phase5ShapesTests
                   "usage": { "input_tokens": 500, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 50 }
                 }
                 """,
-                _ => """
+                3 => """
                 {
                   "id": "m3", "type": "message", "role": "assistant", "model": "claude-haiku-5-5", "stop_reason": "tool_use",
+                  "content": [{
+                    "type": "tool_use",
+                    "id": "t_step3",
+                    "name": "draw_annotation",
+                    "input": { "style": "step", "x": 820, "y": 240, "persist": true, "label": "Next step" }
+                  }],
+                  "usage": { "input_tokens": 500, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 40 }
+                }
+                """,
+                _ => """
+                {
+                  "id": "m4", "type": "message", "role": "assistant", "model": "claude-haiku-5-5", "stop_reason": "tool_use",
                   "content": [{ "type": "tool_use", "id": "td", "name": "done", "input": { "summary": "Walkthrough drawn." } }],
                   "usage": { "input_tokens": 500, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 20 }
                 }
@@ -568,13 +775,15 @@ public sealed class Phase5ShapesTests
 
         await controller.RunAsync("Walk me through this diagram", dryRun: false, IntPtr.Zero, CancellationToken.None);
 
-        Assert.Equal(3, apiCalls);
-        Assert.Equal(6, overlay.PinnedSpecs.Count);
+        Assert.Equal(4, apiCalls);
+        Assert.Equal(7, overlay.PinnedSpecs.Count);
         Assert.Equal(AnnotationStyle.Step, overlay.PinnedSpecs[0].Style);
         Assert.Equal(1, overlay.PinnedSpecs[0].StepNumber);
         Assert.Equal(AnnotationStyle.Box, overlay.PinnedSpecs[1].Style);
         Assert.Equal(2, overlay.PinnedSpecs[1].StepNumber);
         Assert.Equal(AnnotationStyle.Connector, overlay.PinnedSpecs[2].Style);
+        Assert.Equal("s1", overlay.PinnedSpecs[2].FromMarkClientId);
+        Assert.Equal("s2", overlay.PinnedSpecs[2].ToMarkClientId);
         Assert.NotNull(overlay.PinnedSpecs[2].ConnectorFromBounds);
         Assert.NotNull(overlay.PinnedSpecs[2].ConnectorToBounds);
         Assert.Equal(AnnotationStyle.Freehand, overlay.PinnedSpecs[3].Style);
@@ -583,7 +792,11 @@ public sealed class Phase5ShapesTests
         Assert.Equal(2, overlay.PinnedSpecs[4].SpotlightCutouts!.Count);
         // Follow-up draw_annotation resolved s2 from overlay.GetPinnedMarkBoundsByClientId()!
         Assert.Equal(AnnotationStyle.Connector, overlay.PinnedSpecs[5].Style);
+        Assert.Equal("s2", overlay.PinnedSpecs[5].FromMarkClientId);
         Assert.NotNull(overlay.PinnedSpecs[5].ConnectorFromBounds);
+        // Follow-up unnumbered step automatically continued at step 3 (not restarting at 1)!
+        Assert.Equal(AnnotationStyle.Step, overlay.PinnedSpecs[6].Style);
+        Assert.Equal(3, overlay.PinnedSpecs[6].StepNumber);
     }
 
     private sealed class Phase5RecordingOverlay : IOverlayPresenter
@@ -591,6 +804,11 @@ public sealed class Phase5ShapesTests
         public List<AnnotationSpec> PinnedSpecs { get; } = new();
         public int PersistentAnnotationCount => PinnedSpecs.Count;
         public int ModelPinnedAnnotationCount => PinnedSpecs.Count(s => !s.IsSystemOwned);
+        public int HighestPinnedStepNumber => PinnedSpecs
+            .Where(s => !s.IsSystemOwned && s.StepNumber.HasValue)
+            .Select(s => s.StepNumber!.Value)
+            .DefaultIfEmpty(0)
+            .Max();
         public event Action<int>? PersistentAnnotationCountChanged { add { } remove { } }
 
         public IReadOnlyDictionary<string, PhysicalRect> GetPinnedMarkBoundsByClientId()

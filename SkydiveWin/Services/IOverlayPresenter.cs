@@ -12,6 +12,7 @@ public interface IOverlayPresenter
 
     int PersistentAnnotationCount { get; }
     int ModelPinnedAnnotationCount => PersistentAnnotationCount;
+    int HighestPinnedStepNumber => 0;
     PhysicalRect? ActiveApprovalPhysicalRect => null;
     IReadOnlyDictionary<string, PhysicalRect> GetPinnedMarkBoundsByClientId() => EmptyPinnedMarkBounds;
     event Action<int>? PersistentAnnotationCountChanged;

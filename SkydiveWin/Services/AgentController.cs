@@ -2372,7 +2372,8 @@ public sealed class AgentController : IAgentController
                         scaleMap,
                         _overlay.ModelPinnedAnnotationCount,
                         _overlay.ActiveApprovalPhysicalRect,
-                        _overlay.GetPinnedMarkBoundsByClientId());
+                        _overlay.GetPinnedMarkBoundsByClientId(),
+                        _overlay.HighestPinnedStepNumber);
                     if (!plan.Success || plan.Marks.Count == 0)
                     {
                         Log($"draw_annotation refused: {plan.ErrorMessage}");
@@ -2414,7 +2415,8 @@ public sealed class AgentController : IAgentController
                         scaleMap,
                         _overlay.ModelPinnedAnnotationCount,
                         _overlay.ActiveApprovalPhysicalRect,
-                        _overlay.GetPinnedMarkBoundsByClientId());
+                        _overlay.GetPinnedMarkBoundsByClientId(),
+                        _overlay.HighestPinnedStepNumber);
                     if (!plan.Success || plan.Marks.Count == 0)
                     {
                         Log($"draw_annotations refused: {plan.ErrorMessage}");
@@ -4525,12 +4527,11 @@ public sealed class AgentController : IAgentController
         IntPtr decisionRootHwnd)
     {
         PhysicalRect bounds = mark.PhysicalBounds;
+        PhysicalPoint probe = mark.AnchorProbePoint;
         IntPtr anchorHwnd = IntPtr.Zero;
         if (mark.Persist && mark.AnchorToWindow)
         {
-            int centerPx = bounds.Left + Math.Max(0, bounds.Width) / 2;
-            int centerPy = bounds.Top + Math.Max(0, bounds.Height) / 2;
-            anchorHwnd = ResolveAnnotationAnchorWindow(centerPx, centerPy, regionAnchorHwnd, decisionRootHwnd);
+            anchorHwnd = ResolveAnnotationAnchorWindow(probe.X, probe.Y, regionAnchorHwnd, decisionRootHwnd);
         }
 
         int localSampleX = Math.Clamp(bounds.Left - scaleMap.OriginX, 0, Math.Max(0, scaleMap.PhysicalWidth - 1));
@@ -4568,6 +4569,8 @@ public sealed class AgentController : IAgentController
             ArrowEnd: mark.ArrowEnd,
             Dashed: mark.Dashed,
             Curved: mark.Curved,
+            FromMarkClientId: mark.FromMarkClientId,
+            ToMarkClientId: mark.ToMarkClientId,
             ConnectorFromBounds: mark.ConnectorFromBounds,
             ConnectorToBounds: mark.ConnectorToBounds,
             SpotlightCutouts: mark.SpotlightCutouts);
