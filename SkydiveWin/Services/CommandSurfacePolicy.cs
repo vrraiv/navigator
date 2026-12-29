@@ -17,10 +17,15 @@ public sealed record WindowProbeInfo(
     string Title,
     bool IsElevated,
     bool HasRunDialogControl,
-    bool ProbeFailed = false)
+    bool ProbeFailed = false,
+    bool IsSelfProcess = false)
 {
-    /// <summary>No window at all, or one of Navigator's own.</summary>
+    /// <summary>No window at all.</summary>
     public static readonly WindowProbeInfo None = new(IntPtr.Zero, string.Empty, string.Empty, string.Empty, false, false);
+
+    /// <summary>One of Navigator's own windows (for example the Settings window or main bar). Input here is always refused.</summary>
+    public static WindowProbeInfo Self(IntPtr rootHwnd, string title = "") =>
+        new(rootHwnd, "Navigator", string.Empty, title, false, false, ProbeFailed: false, IsSelfProcess: true);
 
     /// <summary>A window exists, but Windows would not say what it is. Treated as needing approval.</summary>
     public static WindowProbeInfo Unidentified(IntPtr rootHwnd) =>

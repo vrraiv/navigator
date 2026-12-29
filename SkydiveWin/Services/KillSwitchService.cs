@@ -19,7 +19,9 @@ public sealed class KillSwitchService : IDisposable
 
     private readonly NativeMethods.LowLevelKeyboardProc _hookCallback;
     private readonly object _sync = new();
-    private readonly uint _pushToTalkVk;
+    private int _pushToTalkVk;
+    private int _clearAnnotationsModifiers;
+    private int _clearAnnotationsVk;
     private IntPtr _hookId = IntPtr.Zero;
     private CancellationTokenSource? _activeCts;
     private long _lastEscapeTickMs;
@@ -36,6 +38,9 @@ public sealed class KillSwitchService : IDisposable
     public event Action? ClearAnnotationsKeyPressed;
 
     public bool IsHookInstalled => _hookId != IntPtr.Zero;
+    public uint PushToTalkVirtualKey => (uint)Volatile.Read(ref _pushToTalkVk);
+    public uint ClearAnnotationsModifiers => (uint)Volatile.Read(ref _clearAnnotationsModifiers);
+    public uint ClearAnnotationsVirtualKey => (uint)Volatile.Read(ref _clearAnnotationsVk);
 
     private bool HasActiveCancellationSource
     {
@@ -68,11 +73,32 @@ public sealed class KillSwitchService : IDisposable
         Interlocked.Exchange(ref _lastEscapeTickMs, 0);
     }
 
-    public KillSwitchService(string? pushToTalkHotkey = null)
+    public void SetPushToTalkHotkey(string? pushToTalkHotkey)
+    {
+        Interlocked.Exchange(ref _pushToTalkHeld, 0);
+        Volatile.Write(ref _pushToTalkVk, (int)ResolveVirtualKey(pushToTalkHotkey));
+    }
+
+    public bool SetClearAnnotationsHotkey(string? clearAnnotationsHotkey)
+    {
+        if (TrayIconService.TryParseHotKey(clearAnnotationsHotkey, out uint mods, out uint vk))
+        {
+            Volatile.Write(ref _clearAnnotationsModifiers, (int)mods);
+            Volatile.Write(ref _clearAnnotationsVk, (int)vk);
+            return true;
+        }
+
+        Volatile.Write(ref _clearAnnotationsModifiers, (int)(NativeMethods.MOD_CONTROL | NativeMethods.MOD_SHIFT));
+        Volatile.Write(ref _clearAnnotationsVk, NativeMethods.VK_C);
+        return false;
+    }
+
+    public KillSwitchService(string? pushToTalkHotkey = null, string? clearAnnotationsHotkey = null)
     {
         // Keep a rooted delegate reference so GC never collects the unmanaged hook callback.
         _hookCallback = HookCallback;
-        _pushToTalkVk = ResolveVirtualKey(pushToTalkHotkey);
+        _pushToTalkVk = (int)ResolveVirtualKey(pushToTalkHotkey);
+        SetClearAnnotationsHotkey(clearAnnotationsHotkey);
     }
 
     public void Install()
@@ -168,36 +194,54 @@ public sealed class KillSwitchService : IDisposable
                     }
                     else if (isKeyDown
                              && Volatile.Read(ref _pinnedAnnotationsActive) == 1
-                             && info.vkCode == NativeMethods.VK_C)
+                             && info.vkCode == (uint)Volatile.Read(ref _clearAnnotationsVk))
                     {
+                        uint requiredMods = (uint)Volatile.Read(ref _clearAnnotationsModifiers);
                         bool ctrlDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_CONTROL) & 0x8000) != 0;
+                        bool altDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_MENU) & 0x8000) != 0;
                         bool shiftDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_SHIFT) & 0x8000) != 0;
-                        if (ctrlDown && shiftDown)
+                        bool winDown = ((NativeMethods.GetAsyncKeyState(0x5B) & 0x8000) != 0)
+                                    || ((NativeMethods.GetAsyncKeyState(0x5C) & 0x8000) != 0);
+
+                        bool needCtrl = (requiredMods & NativeMethods.MOD_CONTROL) != 0;
+                        bool needAlt = (requiredMods & NativeMethods.MOD_ALT) != 0;
+                        bool needShift = (requiredMods & NativeMethods.MOD_SHIFT) != 0;
+                        bool needWin = (requiredMods & NativeMethods.MOD_WIN) != 0;
+
+                        if (requiredMods != 0
+                            && ctrlDown == needCtrl
+                            && altDown == needAlt
+                            && shiftDown == needShift
+                            && winDown == needWin)
                         {
                             var skipPredicate = Volatile.Read(ref _skipClearAnnotationsPredicate);
                             IntPtr fgHwnd = skipPredicate is not null ? NativeMethods.GetForegroundWindow() : IntPtr.Zero;
                             if (skipPredicate is null || !skipPredicate(fgHwnd))
                             {
                                 DispatchPushToTalkEvent(ClearAnnotationsKeyPressed);
-                                // Swallow Ctrl+Shift+C only while pinned annotations exist and an interactive widget isn't focused.
+                                // Swallow the clear-overlays chord only while pinned annotations exist and an interactive widget isn't focused.
                                 return new IntPtr(1);
                             }
                         }
                     }
-                    else if (_pushToTalkVk != 0 && info.vkCode == _pushToTalkVk)
+                    else
                     {
-                        if (isKeyDown)
+                        uint pttVk = (uint)Volatile.Read(ref _pushToTalkVk);
+                        if (pttVk != 0 && info.vkCode == pttVk)
                         {
-                            if (Interlocked.CompareExchange(ref _pushToTalkHeld, 1, 0) == 0)
+                            if (isKeyDown)
                             {
-                                DispatchPushToTalkEvent(PushToTalkPressed);
+                                if (Interlocked.CompareExchange(ref _pushToTalkHeld, 1, 0) == 0)
+                                {
+                                    DispatchPushToTalkEvent(PushToTalkPressed);
+                                }
                             }
-                        }
-                        else if (isKeyUp)
-                        {
-                            if (Interlocked.Exchange(ref _pushToTalkHeld, 0) == 1)
+                            else if (isKeyUp)
                             {
-                                DispatchPushToTalkEvent(PushToTalkReleased);
+                                if (Interlocked.Exchange(ref _pushToTalkHeld, 0) == 1)
+                                {
+                                    DispatchPushToTalkEvent(PushToTalkReleased);
+                                }
                             }
                         }
                     }
@@ -269,15 +313,21 @@ public sealed class KillSwitchService : IDisposable
         }, (handler, approved));
     }
 
-    private static uint ResolveVirtualKey(string? hotkeyName)
+    public static bool TryResolveVirtualKey(string? hotkeyName, out uint vk)
     {
+        vk = 0;
         if (string.IsNullOrWhiteSpace(hotkeyName))
         {
-            return NativeMethods.VK_RMENU;
+            return false;
         }
 
-        string normalized = hotkeyName
-            .Trim()
+        string trimmed = hotkeyName.Trim();
+        if (trimmed.Contains('+', StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        string normalized = trimmed
             .Replace(" ", string.Empty, StringComparison.Ordinal)
             .Replace("_", string.Empty, StringComparison.Ordinal)
             .Replace("-", string.Empty, StringComparison.Ordinal)
@@ -289,60 +339,86 @@ public sealed class KillSwitchService : IDisposable
             case "RALT":
             case "RMENU":
             case "ALTGR":
-                return NativeMethods.VK_RMENU;
+                vk = NativeMethods.VK_RMENU;
+                return true;
             case "LEFTALT":
             case "LALT":
             case "LMENU":
-                return NativeMethods.VK_LMENU;
+                vk = NativeMethods.VK_LMENU;
+                return true;
             case "RIGHTCTRL":
             case "RIGHTCONTROL":
             case "RCTRL":
             case "RCONTROL":
-                return NativeMethods.VK_RCONTROL;
+                vk = NativeMethods.VK_RCONTROL;
+                return true;
             case "LEFTCTRL":
             case "LEFTCONTROL":
             case "LCTRL":
             case "LCONTROL":
-                return NativeMethods.VK_LCONTROL;
+                vk = NativeMethods.VK_LCONTROL;
+                return true;
             case "RIGHTSHIFT":
             case "RSHIFT":
-                return NativeMethods.VK_RSHIFT;
+                vk = NativeMethods.VK_RSHIFT;
+                return true;
             case "LEFTSHIFT":
             case "LSHIFT":
-                return NativeMethods.VK_LSHIFT;
+                vk = NativeMethods.VK_LSHIFT;
+                return true;
             case "CAPSLOCK":
             case "CAPITAL":
-                return 0x14;
+                vk = 0x14;
+                return true;
             case "SCROLLLOCK":
             case "SCROLL":
-                return 0x91;
+                vk = 0x91;
+                return true;
             case "PAUSE":
-                return 0x13;
+                vk = 0x13;
+                return true;
             case "INSERT":
             case "INS":
-                return 0x2D;
+                vk = 0x2D;
+                return true;
             case "SPACE":
             case "SPACEBAR":
-                return 0x20;
+                vk = 0x20;
+                return true;
             case "BACKTICK":
             case "GRAVE":
             case "TILDE":
             case "OEM3":
             case "OEMTILDE":
-                return 0xC0;
+                vk = 0xC0;
+                return true;
         }
 
-        if (Enum.TryParse<Key>(hotkeyName.Trim(), ignoreCase: true, out var wpfKey))
+        if (trimmed.Length == 1 && char.IsDigit(trimmed[0]))
         {
-            int vk = KeyInterop.VirtualKeyFromKey(wpfKey);
-            if (vk > 0)
+            Key digitKey = Key.D0 + (trimmed[0] - '0');
+            vk = (uint)KeyInterop.VirtualKeyFromKey(digitKey);
+            return vk > 0;
+        }
+
+        if (!int.TryParse(trimmed, out _)
+            && Enum.TryParse<Key>(trimmed, ignoreCase: true, out var wpfKey)
+            && Enum.IsDefined(wpfKey)
+            && wpfKey != Key.None)
+        {
+            int parsed = KeyInterop.VirtualKeyFromKey(wpfKey);
+            if (parsed > 0)
             {
-                return (uint)vk;
+                vk = (uint)parsed;
+                return true;
             }
         }
 
-        return NativeMethods.VK_RMENU;
+        return false;
     }
+
+    private static uint ResolveVirtualKey(string? hotkeyName) =>
+        TryResolveVirtualKey(hotkeyName, out uint vk) ? vk : (uint)NativeMethods.VK_RMENU;
 
     public void Dispose()
     {
