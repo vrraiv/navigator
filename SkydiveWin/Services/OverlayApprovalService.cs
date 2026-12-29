@@ -34,6 +34,8 @@ public sealed class OverlayApprovalService : IApprovalService
             window = new ApprovalWindow(request);
             if (_overlayWindow is not null)
             {
+                // Hide all model-drawn marks before the card even paints its first frame.
+                _overlayWindow.SetApprovalCardActive(true);
                 window.BoundsChanged += OnBoundsChanged;
             }
             window.Show();
@@ -77,7 +79,7 @@ public sealed class OverlayApprovalService : IApprovalService
             if (_overlayWindow is not null)
             {
                 window.BoundsChanged -= OnBoundsChanged;
-                _overlayWindow.SetActiveApprovalRect(null, null);
+                _overlayWindow.SetApprovalCardActive(false);
             }
             _killSwitch.SetApprovalListening(false);
             _killSwitch.ApprovalDecisionKeyPressed -= OnApprovalChord;

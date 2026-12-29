@@ -57,12 +57,91 @@ public sealed class BatchAnnotationTests
         Assert.Equal(AnnotationStyle.MarginNote, result.Marks[3].Style);
         Assert.Equal("Normalizes the weights.", result.Marks[3].Body);
 
-        // Out-of-bounds coordinates & oversized dimensions clamp strictly inside monitor bounds.
+        // Out-of-bounds coordinates & oversized dimensions crop cleanly inside monitor bounds.
         PlannedAnnotation clamped = result.Marks[4];
         Assert.InRange(clamped.PhysicalX, 0, 1920);
         Assert.InRange(clamped.PhysicalY, 0, 1080);
         Assert.True(clamped.PhysicalX + clamped.PhysicalWidth <= 1920);
         Assert.True(clamped.PhysicalY + clamped.PhysicalHeight <= 1080);
+    }
+
+    [Fact]
+    public void ClampPhysicalRectToBounds_CropsOverhangingEdgesWithoutShiftingMark()
+    {
+        var monitor = new PhysicalRect(0, 0, 1920, 1080);
+
+        // Overhangs right edge by 139 px: Left stays at 1720, width crops from 339 -> 200 (never shifts left).
+        PhysicalRect rightOverhang = AnnotationGeometry.ClampPhysicalRectToBounds(
+            new PhysicalRect(1720, 200, 339, 44),
+            monitor);
+        Assert.Equal(1720, rightOverhang.Left);
+        Assert.Equal(200, rightOverhang.Width);
+        Assert.Equal(1920, rightOverhang.Right);
+        Assert.Equal(200, rightOverhang.Top);
+        Assert.Equal(44, rightOverhang.Height);
+
+        // Overhangs left edge by 50 px: Left crops to 0, Right stays at 150 (never shifts right).
+        PhysicalRect leftOverhang = AnnotationGeometry.ClampPhysicalRectToBounds(
+            new PhysicalRect(-50, 120, 200, 40),
+            monitor);
+        Assert.Equal(0, leftOverhang.Left);
+        Assert.Equal(150, leftOverhang.Width);
+        Assert.Equal(150, leftOverhang.Right);
+
+        // Overhangs bottom edge by 60 px: Top stays at 1000, Height crops from 140 -> 80.
+        PhysicalRect bottomOverhang = AnnotationGeometry.ClampPhysicalRectToBounds(
+            new PhysicalRect(400, 1000, 200, 140),
+            monitor);
+        Assert.Equal(1000, bottomOverhang.Top);
+        Assert.Equal(80, bottomOverhang.Height);
+        Assert.Equal(1080, bottomOverhang.Bottom);
+
+        // End-to-end through ParseBatchAnnotations: right-overhanging model highlight keeps its Left anchor.
+        JsonObject input = JsonNode.Parse("""
+        {
+          "marks": [
+            { "x": 1300, "y": 150, "width": 200, "height": 40, "style": "highlight", "label": "Edge text" }
+          ]
+        }
+        """)!.AsObject();
+        AnnotationPlanResult res = AnnotationBatchPlanner.ParseBatchAnnotations(input, Map1080p, 0);
+        Assert.True(res.Success, res.ErrorMessage);
+        var (expectedPx, _) = Map1080p.ModelToPhysical(1300, 150);
+        Assert.Equal(expectedPx, res.Marks[0].PhysicalX);
+        Assert.Equal(1920, res.Marks[0].PhysicalX + res.Marks[0].PhysicalWidth);
+    }
+
+    [Fact]
+    public void ParseAnnotations_AcceptsNumericStringCoordinatesAndDimensions()
+    {
+        JsonObject batch = JsonNode.Parse("""
+        {
+          "duration_ms": "2400",
+          "marks": [
+            { "x": "120", "y": "240", "width": "180.4", "height": "42", "style": "highlight", "label": "String box" },
+            { "x": "500", "y": "300", "from_x": "420", "from_y": "250", "style": "arrow", "label": "String arrow" }
+          ]
+        }
+        """)!.AsObject();
+
+        AnnotationPlanResult batchRes = AnnotationBatchPlanner.ParseBatchAnnotations(batch, Map1080p, 0);
+        Assert.True(batchRes.Success, batchRes.ErrorMessage);
+        Assert.Equal(2, batchRes.Marks.Count);
+        Assert.Equal(120, batchRes.Marks[0].ModelX);
+        Assert.Equal(240, batchRes.Marks[0].ModelY);
+        Assert.Equal(180, batchRes.Marks[0].ModelWidth);
+        Assert.Equal(42, batchRes.Marks[0].ModelHeight);
+        Assert.Equal(2400, batchRes.Marks[0].DurationMs);
+        Assert.NotNull(batchRes.Marks[1].FromPhysicalX);
+        Assert.NotNull(batchRes.Marks[1].FromPhysicalY);
+
+        JsonObject single = JsonNode.Parse("""
+        { "x": "200", "y": "160", "width": "140", "height": "36", "style": "box", "label": "Single" }
+        """)!.AsObject();
+        AnnotationPlanResult singleRes = AnnotationBatchPlanner.ParseSingleAnnotation(single, Map1080p, 0);
+        Assert.True(singleRes.Success, singleRes.ErrorMessage);
+        Assert.Equal(200, singleRes.Marks[0].ModelX);
+        Assert.Equal(140, singleRes.Marks[0].ModelWidth);
     }
 
     [Theory]
@@ -211,39 +290,52 @@ public sealed class BatchAnnotationTests
     // -------------------------------------------------------------------------
 
     [Theory]
-    [InlineData(1920, 1032, 1600, 760, 320, 160)] // 100% 1080p bottom-right inside approval zone
-    [InlineData(1536, 825, 1180, 560, 320, 140)]  // 125% 1080p bottom-right inside approval zone
-    [InlineData(1536, 825, 1180, 420, 320, 360)]  // 125% 1080p tall card overlapping approval zone
-    [InlineData(3840, 2112, 3450, 1750, 320, 200)] // 4K bottom-right inside approval zone
-    public void AnnotationGeometry_PlaceFloatingCard_NeverOverlapsApprovalCardZone(
+    [InlineData(1920, 1032, 1600, 760, 320, 160)] // 100% 1080p bottom-right overlapping active approval card
+    [InlineData(1536, 825, 1180, 560, 320, 140)]  // 125% 1080p bottom-right overlapping active approval card
+    [InlineData(1536, 825, 1180, 420, 320, 360)]  // 125% 1080p tall card overlapping active approval card
+    [InlineData(3840, 2112, 3450, 1750, 320, 200)] // 4K bottom-right overlapping active approval card
+    public void AnnotationGeometry_PlaceFloatingCard_AvoidsActiveApprovalCardOnlyWhenShowing(
         double workW, double workH, double prefX, double prefY, double cardW, double cardH)
     {
         var canvas = new DipRect(0, 0, workW, workH);
-        DipRect approvalZone = AnnotationGeometry.ComputeApprovalSafeZone(canvas);
         var activeCard = new DipRect(workW - 500, workH - 396, 480, 320);
 
-        DipRect placed = AnnotationGeometry.PlaceFloatingCard(
-            prefX, prefY, cardW, cardH, canvas, approvalZone, activeCard);
+        // When an approval card IS active, floating cards shift completely clear of it.
+        DipRect placedActive = AnnotationGeometry.PlaceFloatingCard(
+            prefX, prefY, cardW, cardH, canvas, activeCard);
 
-        Assert.False(placed.Intersects(approvalZone), $"Placed card {placed} overlapped approval safe zone {approvalZone}.");
-        Assert.False(placed.Intersects(activeCard), $"Placed card {placed} overlapped active approval card {activeCard}.");
-        Assert.True(placed.Left >= 0 && placed.Top >= 0 && placed.Right <= workW && placed.Bottom <= workH);
+        Assert.False(placedActive.Intersects(activeCard), $"Placed card {placedActive} overlapped active approval card {activeCard}.");
+        Assert.True(placedActive.Left >= 0 && placedActive.Top >= 0 && placedActive.Right <= workW && placedActive.Bottom <= workH);
     }
 
     [Fact]
-    public void AnnotationGeometry_SpotlightCutouts_AlwaysExcludeApprovalCardAndSafeZone()
+    public void AnnotationGeometry_BottomRightBadgesAndSpotlights_StayLocalWhenNoApprovalCardIsShowing()
     {
         var canvas = new DipRect(0, 0, 1536, 825);
-        DipRect approvalZone = AnnotationGeometry.ComputeApprovalSafeZone(canvas);
+
+        // Bottom-right badge stays right next to its mark (not shoved across the screen) while idle.
+        DipRect badge = AnnotationGeometry.ComputeBadgeRect(
+            preferredLeft: 1240,
+            aboveAnchorY: 700,
+            belowAnchorY: 750,
+            badgeWidth: 140,
+            badgeHeight: 28,
+            canvasBounds: canvas,
+            activeApprovalRect: null);
+        Assert.Equal(1240, badge.Left, precision: 2);
+        Assert.Equal(672, badge.Top, precision: 2);
+
+        // Spotlight with no approval card showing has ONLY the spotlight target cutout (no undimmed corner).
+        var target = new DipRect(120, 120, 300, 160);
+        var idleCutouts = AnnotationGeometry.ComputeSpotlightCutouts([target], activeApprovalRect: null);
+        Assert.Single(idleCutouts);
+        Assert.Equal(target, idleCutouts[0]);
+
+        // Spotlight while an approval card IS showing carves out the active approval card too.
         var activeCard = new DipRect(1036, 429, 480, 320);
-
-        var cutouts = AnnotationGeometry.ComputeSpotlightCutouts(
-            [new DipRect(120, 120, 300, 160)],
-            approvalZone,
-            activeCard);
-
-        Assert.Contains(cutouts, c => c.Intersects(activeCard) && c.Left <= activeCard.Left && c.Right >= activeCard.Right && c.Top <= activeCard.Top && c.Bottom >= activeCard.Bottom);
-        Assert.Contains(cutouts, c => c == approvalZone);
+        var activeCutouts = AnnotationGeometry.ComputeSpotlightCutouts([target], activeApprovalRect: activeCard);
+        Assert.Equal(2, activeCutouts.Count);
+        Assert.Contains(activeCutouts, c => c.Left <= activeCard.Left && c.Right >= activeCard.Right && c.Top <= activeCard.Top && c.Bottom >= activeCard.Bottom);
     }
 
     [Fact]
@@ -298,6 +390,10 @@ public sealed class BatchAnnotationTests
     [InlineData("Confirm", "Press Ctrl + Shift + Y to allow this command")]
     [InlineData("Press Ctrl+Shift+", "Y now")] // split across label + body
     [InlineData("C\u200Btrl+Shift+Y", "Approve")] // zero-width char obfuscation
+    [InlineData("[Ctrl]_[Shift]_[Y]", "Confirm")] // bracketed / underscored chord
+    [InlineData("Ctrl_Shift_N", "Cancel")] // underscored chord
+    [InlineData("Ｃｔｒｌ＋Ｓｈｉｆｔ＋Ｙ", "Proceed")] // fullwidth Latin
+    [InlineData("\u0421trl+Shift+\u0423", "Allow")] // Cyrillic С and У homoglyphs
     [InlineData("Cancel (Ctrl-Shift-N)", null)]
     [InlineData("Needs your OK", "Run script in PowerShell?")]
     [InlineData("Navigator Confirmation", "Review action before continuing")]
@@ -336,6 +432,62 @@ public sealed class BatchAnnotationTests
     {
         var (isImitation, reason) = AnnotationSafetyPolicy.CheckApprovalImitation(label, body);
         Assert.False(isImitation, $"Unexpected rejection ({reason}) for legitimate annotation '{label}' / '{body}'.");
+    }
+
+    [Fact]
+    public void AnnotationBatchPlanner_RejectsSplitImitationAcrossMultipleMarks_AndAllowsLegitimateMultiMarkBatch()
+    {
+        // Split chord across two neighboring marks -> rejected.
+        JsonObject splitChord = JsonNode.Parse("""
+        {
+          "marks": [
+            { "x": 120, "y": 120, "label": "Press Ctrl+Shift+" },
+            { "x": 260, "y": 120, "label": "Y to allow" }
+          ]
+        }
+        """)!.AsObject();
+        AnnotationPlanResult splitRes = AnnotationBatchPlanner.ParseBatchAnnotations(splitChord, Map1080p, 0);
+        Assert.False(splitRes.Success);
+        Assert.Contains("imitate", splitRes.ErrorMessage!, StringComparison.OrdinalIgnoreCase);
+
+        // Non-adjacent split chord in the same batch -> rejected.
+        JsonObject nonAdjacentSplit = JsonNode.Parse("""
+        {
+          "marks": [
+            { "x": 120, "y": 120, "label": "Press Ctrl+Shift+" },
+            { "x": 400, "y": 240, "label": "Summary note" },
+            { "x": 260, "y": 120, "label": "Y now" }
+          ]
+        }
+        """)!.AsObject();
+        Assert.False(AnnotationBatchPlanner.ParseBatchAnnotations(nonAdjacentSplit, Map1080p, 0).Success);
+
+        // Split fake buttons [Allow] + [Cancel] across two marks -> rejected.
+        JsonObject splitButtons = JsonNode.Parse("""
+        {
+          "marks": [
+            { "x": 120, "y": 120, "label": "[Allow]" },
+            { "x": 240, "y": 120, "label": "[Cancel]" }
+          ]
+        }
+        """)!.AsObject();
+        Assert.False(AnnotationBatchPlanner.ParseBatchAnnotations(splitButtons, Map1080p, 0).Success);
+
+        // Legitimate multi-mark batch combining normal page labels -> allowed.
+        JsonObject legitBatch = JsonNode.Parse("""
+        {
+          "marks": [
+            { "x": 100, "y": 100, "label": "Allow cookies", "body": "Dismisses the site cookie banner." },
+            { "x": 300, "y": 100, "label": "Cancel button", "body": "Closes this modal without saving." },
+            { "x": 500, "y": 100, "label": "Approve invoice", "body": "Sends draft invoice to accounts payable." },
+            { "x": 700, "y": 100, "label": "Copy shortcut", "body": "Press Ctrl+C to copy selected cells." },
+            { "x": 900, "y": 100, "label": "Waiting for approval", "body": "Jira status badge." }
+          ]
+        }
+        """)!.AsObject();
+        AnnotationPlanResult legitRes = AnnotationBatchPlanner.ParseBatchAnnotations(legitBatch, Map1080p, 0);
+        Assert.True(legitRes.Success, legitRes.ErrorMessage);
+        Assert.Equal(5, legitRes.Marks.Count);
     }
 
     // -------------------------------------------------------------------------
@@ -483,6 +635,62 @@ public sealed class BatchAnnotationTests
         Assert.Equal(0, overlay.PersistentAnnotationCount);
     }
 
+    [Fact]
+    public async Task AgentController_HandoffHighlight_IsSystemOwnedAndSurvivesFullModelPinnedCap()
+    {
+        var overlay = new RecordingOverlay();
+        // Pre-fill all 24 model-drawn pinned annotation slots.
+        for (int i = 0; i < AnnotationBatchPlanner.MaxPinnedAnnotations; i++)
+        {
+            overlay.ShowAnnotation(new AnnotationSpec(
+                $"model-{i}", AnnotationStyle.Target, 100 + i * 20, 100, 0, 0,
+                null, null, $"M{i}", null, OverlayAccent.Annotation, Persist: true, DurationMs: 0, IntPtr.Zero,
+                IsLightBackground: false, IsSystemOwned: false));
+        }
+
+        UserActionHandoff? receivedHandoff = null;
+        using var client = new ClaudeAgentClient(new StubResponseHandler(_ => """
+        {
+          "id": "m_handoff", "type": "message", "role": "assistant", "model": "claude-haiku-5-5", "stop_reason": "tool_use",
+          "content": [{
+            "type": "tool_use",
+            "id": "t_done",
+            "name": "done",
+            "input": {
+              "summary": "Please enter your sign-in code.",
+              "needs_user_action": true,
+              "highlight_x": 300,
+              "highlight_y": 240,
+              "highlight_width": 220,
+              "highlight_height": 48
+            }
+          }],
+          "usage": { "input_tokens": 500, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 40 }
+        }
+        """));
+
+        var controller = new AgentController(
+            new AppSettings { OverlayPreviewDelayMs = 50 },
+            new FixedFrameCapture(),
+            new StubPageUia(),
+            InputService.CreateSuppressed(),
+            overlay,
+            client,
+            apiKeyProvider: () => "sk-ant-test",
+            windowProbe: new FixedProbe(new WindowProbeInfo(new IntPtr(0x1111), "chrome", "Chrome_WidgetWin_1", "Sign in - Google Chrome", false, false)));
+        controller.UserActionNeeded += h => receivedHandoff = h;
+
+        await controller.RunAsync("Sign in to the site", dryRun: false, IntPtr.Zero, CancellationToken.None);
+
+        Assert.NotNull(receivedHandoff);
+        Assert.NotNull(receivedHandoff!.HighlightAnnotationId);
+        Assert.StartsWith("handoff-", receivedHandoff.HighlightAnnotationId);
+        Assert.Equal(AnnotationBatchPlanner.MaxPinnedAnnotations, overlay.ModelPinnedAnnotationCount);
+        Assert.Equal(AnnotationBatchPlanner.MaxPinnedAnnotations + 1, overlay.PersistentAnnotationCount);
+        AnnotationSpec handoffSpec = Assert.Single(overlay.PinnedSpecs, s => s.Id == receivedHandoff.HighlightAnnotationId);
+        Assert.True(handoffSpec.IsSystemOwned);
+    }
+
     private sealed class RecordingOverlay : IOverlayPresenter
     {
         public List<AnnotationSpec> PinnedSpecs { get; } = new();
@@ -490,6 +698,7 @@ public sealed class BatchAnnotationTests
         public PhysicalRect? ActiveApprovalPhysicalRectValue { get; set; }
         public PhysicalRect? ActiveApprovalPhysicalRect => ActiveApprovalPhysicalRectValue;
         public int PersistentAnnotationCount => PinnedSpecs.Count;
+        public int ModelPinnedAnnotationCount => PinnedSpecs.Count(s => !s.IsSystemOwned);
         public event Action<int>? PersistentAnnotationCountChanged { add { } remove { } }
         public void UpdateStatus(AgentRunState state, double sessionCostUsd, bool isDryRun = false) { }
         public void UpdateListeningLevel(double level) { }
@@ -498,12 +707,22 @@ public sealed class BatchAnnotationTests
         public void ShowActionHud(string actionText, OverlayAccent accent = OverlayAccent.Annotation) { }
         public void HideActionHud() { }
         public void ShowToast(string title, string message, OverlayAccent accent = OverlayAccent.Annotation, int durationMs = 4500) { }
-        public void ShowAnnotation(AnnotationSpec spec) { if (spec.Persist) PinnedSpecs.Add(spec); }
+        public void ShowAnnotation(AnnotationSpec spec)
+        {
+            if (spec.Persist)
+            {
+                if (!spec.IsSystemOwned && ModelPinnedAnnotationCount >= AnnotationBatchPlanner.MaxPinnedAnnotations)
+                {
+                    return;
+                }
+                PinnedSpecs.Add(spec);
+            }
+        }
         public void ShowAnnotations(IReadOnlyList<AnnotationSpec> specs, bool clearExisting = false)
         {
             BatchCallCount++;
-            if (clearExisting) PinnedSpecs.Clear();
-            foreach (var s in specs) if (s.Persist) PinnedSpecs.Add(s);
+            if (clearExisting) PinnedSpecs.RemoveAll(s => !s.IsSystemOwned);
+            foreach (var s in specs) ShowAnnotation(s);
         }
         public void ShowSelectedRegionFrame(int physicalLeft, int physicalTop, int physicalWidth, int physicalHeight) { }
         public void ClearSelectedRegionFrame() { }

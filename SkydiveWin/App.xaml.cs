@@ -792,16 +792,21 @@ public partial class App : Application
         overlay.ShowAnnotations(specs5, clearExisting: true);
         await Task.Delay(90);
         int count5 = overlay.PersistentAnnotationCount;
+        int visibleBefore = overlay.VisibleModelPinnedAnnotationCount;
 
-        // Verify approval-card exclusion clip toggles on/off cleanly while marks are pinned.
+        // Verify structural rule: while an approval card is active, all model-drawn marks hide AND canvas clip activates.
         var workArea = SystemParameters.WorkArea;
         var simApprovalDip = new Rect(Math.Max(16, workArea.Right - 500), Math.Max(16, workArea.Bottom - 400), 480, 320);
+        overlay.SetApprovalCardActive(true);
         overlay.SetActiveApprovalRect(simApprovalDip, new PhysicalRect(1400, 620, 480, 320));
         await Task.Delay(40);
-        bool clipOn = overlay.HasActiveApprovalClip;
-        overlay.SetActiveApprovalRect(null, null);
+        bool clipOn = overlay.HasActiveApprovalClip && overlay.IsApprovalCardActive;
+        int visibleDuringApproval = overlay.VisibleModelPinnedAnnotationCount;
+
+        overlay.SetApprovalCardActive(false);
         await Task.Delay(30);
-        bool clipOff = !overlay.HasActiveApprovalClip;
+        bool clipOff = !overlay.HasActiveApprovalClip && !overlay.IsApprovalCardActive;
+        int visibleAfter = overlay.VisibleModelPinnedAnnotationCount;
 
         // Verify clearExisting=true replaces the 5 marks atomically with 2 marks.
         var replaceInput = JsonNode.Parse("""
@@ -826,12 +831,29 @@ public partial class App : Application
         await Task.Delay(60);
         int count2 = overlay.PersistentAnnotationCount;
 
+        // Verify a system-owned handoff highlight is never dropped even when 24 model marks are already pinned.
+        var fillSpecs = Enumerable.Range(0, AnnotationBatchPlanner.MaxPinnedAnnotations - count2)
+            .Select(i => new AnnotationSpec(
+                $"fill-{i}", AnnotationStyle.Target, 120 + (i % 6) * 80, 120 + (i / 6) * 80, 0, 0,
+                null, null, $"M{i}", null, OverlayAccent.Annotation, Persist: true, DurationMs: 0, IntPtr.Zero))
+            .ToList();
+        overlay.ShowAnnotations(fillSpecs, clearExisting: false);
+        overlay.ShowAnnotation(new AnnotationSpec(
+            "handoff-verify", AnnotationStyle.Box, 200, 200, 180, 44, null, null,
+            "Your turn", null, OverlayAccent.Annotation, Persist: true, DurationMs: 0, IntPtr.Zero,
+            IsLightBackground: false, IsSystemOwned: true));
+        await Task.Delay(40);
+        bool handoffKeptAtCap = overlay.ModelPinnedAnnotationCount == AnnotationBatchPlanner.MaxPinnedAnnotations
+            && overlay.PersistentAnnotationCount == AnnotationBatchPlanner.MaxPinnedAnnotations + 1;
+        overlay.RemovePersistentAnnotation("handoff-verify");
+
         overlay.ClearPersistentAnnotations();
         await Task.Delay(40);
         int countCleared = overlay.PersistentAnnotationCount;
 
-        bool ok = count5 == 5 && count2 == 2 && countCleared == 0 && clipOn && clipOff;
-        return (ok, $"batch5={count5}, replaced={count2}, cleared={countCleared}, approvalClipOk={clipOn && clipOff}");
+        bool approvalHideOk = visibleBefore == 5 && visibleDuringApproval == 0 && visibleAfter == 5;
+        bool ok = count5 == 5 && count2 == 2 && countCleared == 0 && clipOn && clipOff && approvalHideOk && handoffKeptAtCap;
+        return (ok, $"batch5={count5}, replaced={count2}, cleared={countCleared}, approvalClipOk={clipOn && clipOff}, approvalHideOk={approvalHideOk}, handoffAtCapOk={handoffKeptAtCap}");
     }
 
     private sealed class StubAnthropicHandler : HttpMessageHandler

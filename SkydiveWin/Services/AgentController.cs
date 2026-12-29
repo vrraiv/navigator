@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Text.Json.Nodes;
 using SkydiveWin.Interop;
 using SkydiveWin.Models;
@@ -2369,7 +2370,7 @@ public sealed class AgentController : IAgentController
                     AnnotationPlanResult plan = AnnotationBatchPlanner.ParseSingleAnnotation(
                         input,
                         scaleMap,
-                        _overlay.PersistentAnnotationCount,
+                        _overlay.ModelPinnedAnnotationCount,
                         _overlay.ActiveApprovalPhysicalRect);
                     if (!plan.Success || plan.Marks.Count == 0)
                     {
@@ -2408,7 +2409,7 @@ public sealed class AgentController : IAgentController
                     AnnotationPlanResult plan = AnnotationBatchPlanner.ParseBatchAnnotations(
                         input,
                         scaleMap,
-                        _overlay.PersistentAnnotationCount,
+                        _overlay.ModelPinnedAnnotationCount,
                         _overlay.ActiveApprovalPhysicalRect);
                     if (!plan.Success || plan.Marks.Count == 0)
                     {
@@ -2432,7 +2433,7 @@ public sealed class AgentController : IAgentController
                         }
                     }
 
-                    int priorPinned = plan.ClearExisting ? 0 : _overlay.PersistentAnnotationCount;
+                    int priorPinned = plan.ClearExisting ? 0 : _overlay.ModelPinnedAnnotationCount;
                     int totalPinnedAfter = Math.Min(AnnotationBatchPlanner.MaxPinnedAnnotations, priorPinned + pinnedInBatch);
 
                     EmitState(AgentRunState.Annotating, dryRun);
@@ -4051,7 +4052,8 @@ public sealed class AgentController : IAgentController
             Persist: true,
             DurationMs: 0,
             AnchorWindowHandle: anchorHwnd,
-            IsLightBackground: bgSample.IsLight));
+            IsLightBackground: bgSample.IsLight,
+            IsSystemOwned: true));
         return annotationId;
     }
 
@@ -4608,7 +4610,7 @@ public sealed class AgentController : IAgentController
         GetOptionalInt(obj, key)
         ?? throw new ArgumentException($"Missing required integer parameter '{key}'.");
 
-    private static int? GetOptionalInt(JsonObject obj, string key)
+    internal static int? GetOptionalInt(JsonObject obj, string key)
     {
         if (!obj.TryGetPropertyValue(key, out JsonNode? node) || node is null)
         {
@@ -4622,26 +4624,28 @@ public sealed class AgentController : IAgentController
                 return i;
             }
 
-            if (val.TryGetValue<double>(out double d))
+            if (val.TryGetValue<double>(out double d) && double.IsFinite(d))
             {
-                return (int)Math.Round(d);
+                return (int)Math.Round(Math.Clamp(d, -1_000_000.0, 1_000_000.0));
             }
 
-            if (val.TryGetValue<string>(out string? s) && double.TryParse(s, out double parsed))
+            if (val.TryGetValue<string>(out string? s)
+                && double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out double parsed)
+                && double.IsFinite(parsed))
             {
-                return (int)Math.Round(parsed);
+                return (int)Math.Round(Math.Clamp(parsed, -1_000_000.0, 1_000_000.0));
             }
         }
 
         return null;
     }
 
-    private static string? GetOptionalString(JsonObject obj, string key) =>
+    internal static string? GetOptionalString(JsonObject obj, string key) =>
         obj.TryGetPropertyValue(key, out JsonNode? node) && node is JsonValue val && val.TryGetValue<string>(out string? s)
             ? s
             : null;
 
-    private static bool? GetOptionalBool(JsonObject obj, string key) =>
+    internal static bool? GetOptionalBool(JsonObject obj, string key) =>
         obj.TryGetPropertyValue(key, out JsonNode? node) && node is JsonValue val && val.TryGetValue<bool>(out bool b)
             ? b
             : null;

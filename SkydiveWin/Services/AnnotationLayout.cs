@@ -131,38 +131,16 @@ public sealed record AnnotationPlanResult(
 
 /// <summary>
 /// Pure screen-free geometry for onscreen annotations (card placement, badges, arrows, brackets,
-/// spotlight cutouts, and approval-card exclusion zones). Shared directly by OverlayWindow and unit tests.
+/// spotlight cutouts, and active approval-card exclusion). Shared directly by OverlayWindow and unit tests.
 /// </summary>
 public static class AnnotationGeometry
 {
-    public const double ApprovalSafeWidthDip = 508.0;  // 480 card width + 20 right offset + 8 margin
-    public const double ApprovalSafeHeightDip = 524.0; // 440 max card height + 76 bottom offset + 8 margin
     public const double BottomDismissReserveDip = 56.0;
 
     /// <summary>
-    /// Computes the reserved bottom-right area where ApprovalWindow appears, clamped on compact displays
-    /// so it never consumes the whole screen.
-    /// </summary>
-    public static DipRect ComputeApprovalSafeZone(DipRect workArea)
-    {
-        if (workArea.IsEmpty)
-        {
-            return DipRect.Empty;
-        }
-
-        double w = Math.Min(ApprovalSafeWidthDip, workArea.Width * 0.45);
-        double h = Math.Min(ApprovalSafeHeightDip, workArea.Height * 0.55);
-        return new DipRect(
-            X: Math.Max(workArea.Left, workArea.Right - w),
-            Y: Math.Max(workArea.Top, workArea.Bottom - h),
-            Width: w,
-            Height: h);
-    }
-
-    /// <summary>
     /// Places a floating annotation card (callout, margin note, bracket caption, or badge) inside
-    /// <paramref name="canvasBounds"/> while guaranteeing it never overlaps <paramref name="approvalZone"/>
-    /// or <paramref name="activeApprovalRect"/>.
+    /// <paramref name="canvasBounds"/>. When <paramref name="activeApprovalRect"/> is set, shifts the card
+    /// clear of the active approval card; when no approval card is showing, keeps bottom-right marks local.
     /// </summary>
     public static DipRect PlaceFloatingCard(
         double preferredLeft,
@@ -170,7 +148,6 @@ public static class AnnotationGeometry
         double cardWidth,
         double cardHeight,
         DipRect canvasBounds,
-        DipRect approvalZone,
         DipRect? activeApprovalRect = null,
         double bottomReserveDip = BottomDismissReserveDip,
         double? alternateLeft = null,
@@ -187,7 +164,9 @@ public static class AnnotationGeometry
         DipRect ClampPos(double x, double y) =>
             new(Math.Clamp(x, minX, maxX), Math.Clamp(y, minY, maxY), w, h);
 
-        DipRect forbidden = ComputeCombinedApprovalExclusion(approvalZone, activeApprovalRect);
+        DipRect forbidden = activeApprovalRect is { IsEmpty: false } active
+            ? active.Inflate(8.0)
+            : DipRect.Empty;
         bool IsSafe(DipRect r) => forbidden.IsEmpty || !r.Intersects(forbidden);
 
         DipRect primary = ClampPos(preferredLeft, preferredTop);
@@ -204,7 +183,7 @@ public static class AnnotationGeometry
 
         if (!forbidden.IsEmpty)
         {
-            // Try directly above the approval zone, then directly left of it, then above-left, then top-left safe corner.
+            // Try directly above the active approval card, then directly left of it, then above-left, then top-left safe corner.
             candidates.Add(ClampPos(primary.Left, forbidden.Top - h - 10.0));
             candidates.Add(ClampPos(forbidden.Left - w - 10.0, primary.Top));
             candidates.Add(ClampPos(forbidden.Left - w - 10.0, forbidden.Top - h - 10.0));
@@ -221,7 +200,7 @@ public static class AnnotationGeometry
             }
         }
 
-        // Last resort on ultra-tiny canvases: pick the candidate with minimum overlap area with the approval zone.
+        // Last resort on ultra-tiny canvases: pick the candidate with minimum overlap area with the active approval card.
         DipRect best = primary;
         double bestOverlap = ComputeOverlapArea(primary, forbidden);
         foreach (DipRect candidate in candidates)
@@ -243,7 +222,6 @@ public static class AnnotationGeometry
         double cardWidth,
         double cardHeight,
         DipRect canvasBounds,
-        DipRect approvalZone,
         DipRect? activeApprovalRect = null)
     {
         double rightSideLeft = hasRegion ? targetRect.Right + 12.0 : targetRect.Left + 16.0;
@@ -259,7 +237,6 @@ public static class AnnotationGeometry
             cardWidth,
             cardHeight,
             canvasBounds,
-            approvalZone,
             activeApprovalRect,
             BottomDismissReserveDip,
             alternateLeft: altLeft);
@@ -272,7 +249,6 @@ public static class AnnotationGeometry
         double badgeWidth,
         double badgeHeight,
         DipRect canvasBounds,
-        DipRect approvalZone,
         DipRect? activeApprovalRect = null)
     {
         double aboveTop = aboveAnchorY - badgeHeight;
@@ -285,7 +261,6 @@ public static class AnnotationGeometry
             badgeWidth,
             badgeHeight,
             canvasBounds,
-            approvalZone,
             activeApprovalRect,
             bottomReserveDip: 12.0,
             alternateTop: alternateTop);
@@ -332,15 +307,13 @@ public static class AnnotationGeometry
 
     /// <summary>
     /// Computes all rectangles excluded from the spotlight dimming scrim.
-    /// Always includes the active approval card (if any) and the approval safe zone so spotlight dimming
-    /// never darkens or obscures an approval card.
+    /// Excludes an active approval card when one is showing, without leaving an undimmed corner while idle.
     /// </summary>
     public static IReadOnlyList<DipRect> ComputeSpotlightCutouts(
         IReadOnlyList<DipRect> spotlightRects,
-        DipRect approvalZone,
         DipRect? activeApprovalRect = null)
     {
-        var cutouts = new List<DipRect>(spotlightRects.Count + 2);
+        var cutouts = new List<DipRect>(spotlightRects.Count + 1);
         foreach (DipRect r in spotlightRects)
         {
             if (!r.IsEmpty)
@@ -354,14 +327,13 @@ public static class AnnotationGeometry
             cutouts.Add(active.Inflate(6.0));
         }
 
-        if (!approvalZone.IsEmpty)
-        {
-            cutouts.Add(approvalZone);
-        }
-
         return cutouts;
     }
 
+    /// <summary>
+    /// Crops a physical rectangle to <paramref name="monitorBounds"/> by intersection so an overhanging
+    /// highlight stays anchored over the same text instead of shifting onto neighboring content.
+    /// </summary>
     public static PhysicalRect ClampPhysicalRectToBounds(PhysicalRect rect, PhysicalRect monitorBounds)
     {
         if (monitorBounds.IsEmpty)
@@ -369,13 +341,40 @@ public static class AnnotationGeometry
             return rect;
         }
 
-        int w = Math.Clamp(rect.Width, 16, Math.Max(16, monitorBounds.Width));
-        int h = Math.Clamp(rect.Height, 16, Math.Max(16, monitorBounds.Height));
-        int maxLeft = Math.Max(monitorBounds.Left, monitorBounds.Right - w);
-        int maxTop = Math.Max(monitorBounds.Top, monitorBounds.Bottom - h);
-        int left = Math.Clamp(rect.Left, monitorBounds.Left, maxLeft);
-        int top = Math.Clamp(rect.Top, monitorBounds.Top, maxTop);
-        return new PhysicalRect(left, top, w, h);
+        var (left, width) = CropSpanToBounds(rect.Left, rect.Right, monitorBounds.Left, monitorBounds.Right, minSpan: 16);
+        var (top, height) = CropSpanToBounds(rect.Top, rect.Bottom, monitorBounds.Top, monitorBounds.Bottom, minSpan: 16);
+        return new PhysicalRect(left, top, width, height);
+    }
+
+    private static (int Start, int Length) CropSpanToBounds(int start, int end, int boundStart, int boundEnd, int minSpan)
+    {
+        int totalBound = Math.Max(1, boundEnd - boundStart);
+        int effectiveMin = Math.Min(minSpan, totalBound);
+
+        int clippedStart = Math.Max(start, boundStart);
+        int clippedEnd = Math.Min(end, boundEnd);
+
+        if (clippedEnd > clippedStart)
+        {
+            int len = clippedEnd - clippedStart;
+            if (len >= effectiveMin)
+            {
+                return (clippedStart, len);
+            }
+
+            // Tiny sliver at the screen edge: widen just enough to stay visible without leaving monitor bounds.
+            if (clippedStart == boundStart)
+            {
+                return (boundStart, effectiveMin);
+            }
+
+            return (Math.Max(boundStart, boundEnd - effectiveMin), effectiveMin);
+        }
+
+        // Completely outside monitor bounds on this axis: pin a minimal marker at the nearest edge.
+        return end <= boundStart
+            ? (boundStart, effectiveMin)
+            : (Math.Max(boundStart, boundEnd - effectiveMin), effectiveMin);
     }
 
     public static (int X, int Y) ClampPhysicalPointToBounds(int x, int y, PhysicalRect monitorBounds)
@@ -388,21 +387,6 @@ public static class AnnotationGeometry
         int cx = Math.Clamp(x, monitorBounds.Left, Math.Max(monitorBounds.Left, monitorBounds.Right - 1));
         int cy = Math.Clamp(y, monitorBounds.Top, Math.Max(monitorBounds.Top, monitorBounds.Bottom - 1));
         return (cx, cy);
-    }
-
-    private static DipRect ComputeCombinedApprovalExclusion(DipRect approvalZone, DipRect? activeApprovalRect)
-    {
-        DipRect a = approvalZone.IsEmpty ? DipRect.Empty : approvalZone.Inflate(4.0);
-        DipRect b = activeApprovalRect is { IsEmpty: false } act ? act.Inflate(8.0) : DipRect.Empty;
-
-        if (a.IsEmpty) return b;
-        if (b.IsEmpty) return a;
-
-        double left = Math.Min(a.Left, b.Left);
-        double top = Math.Min(a.Top, b.Top);
-        double right = Math.Max(a.Right, b.Right);
-        double bottom = Math.Max(a.Bottom, b.Bottom);
-        return new DipRect(left, top, right - left, bottom - top);
     }
 
     private static double ComputeOverlapArea(DipRect a, DipRect b)
@@ -427,9 +411,10 @@ public static class AnnotationSafetyPolicy
     public const int MaxLabelLength = 80;
     public const int MaxBodyLength = 420;
 
-    // Matches Ctrl+Shift+Y / Ctrl+Shift+N (and Control / reordered modifiers / extra modifiers / space or hyphen separators).
-    private static readonly Regex ApprovalChordRegex = new(
-        @"(?:\b(?:ctrl|control)\b[^\n]{0,20}\bshift\b|\bshift\b[^\n]{0,20}\b(?:ctrl|control)\b)[^\n]{0,12}(?:\+|-|\s)\s*[yn]\b",
+    // Matches Ctrl+Shift+Y / Ctrl+Shift+N after NFKC, Cyrillic/Greek homoglyph folding, and punctuation collapsing
+    // (catches [Ctrl]_[Shift]_[Y], Ctrl_Shift_Y, fullwidth Ｃｔｒｌ＋Ｓｈｉｆｔ＋Ｙ, Cyrillic Сtrl+Shift+У, etc.).
+    private static readonly Regex FoldedApprovalChordRegex = new(
+        @"(?:\b(?:ctrl|control)\b(?:\s+(?:alt|meta|win|cmd)){0,2}\s+\bshift\b|\bshift\b(?:\s+(?:alt|meta|win|cmd)){0,2}\s+\b(?:ctrl|control)\b)(?:\s+(?:alt|meta|win|cmd)){0,2}\s+[yn]\b",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     // Matches ApprovalWindow's countdown wording ("Cancels in 30s", "Cancels in 3:00").
@@ -508,43 +493,20 @@ public static class AnnotationSafetyPolicy
 
     /// <summary>
     /// Checks whether an annotation's label and/or body (separately or combined) imitates Navigator's approval cards.
+    /// Runs alongside OverlayWindow's structural rule that hides all model-drawn marks while a real approval card is up.
     /// </summary>
     public static (bool IsImitation, string Reason) CheckApprovalImitation(string? label, string? body)
     {
-        string normLabel = NormalizeForSecurityCheck(label);
-        string normBody = NormalizeForSecurityCheck(body);
-        string combined = string.IsNullOrEmpty(normLabel)
-            ? normBody
-            : string.IsNullOrEmpty(normBody)
-                ? normLabel
-                : $"{normLabel} {normBody}";
-
+        string combined = CombineNormalized(label, body);
         if (combined.Length == 0)
         {
             return (false, string.Empty);
         }
 
-        if (ApprovalChordRegex.IsMatch(combined))
+        var core = CheckHighConfidenceImitation(combined);
+        if (core.IsImitation)
         {
-            return (true, "references Navigator's Ctrl+Shift+Y/N approval shortcut");
-        }
-
-        foreach (string phrase in DistinctiveApprovalPhrases)
-        {
-            if (combined.Contains(phrase, StringComparison.Ordinal))
-            {
-                return (true, $"uses approval-card wording (\"{phrase}\")");
-            }
-        }
-
-        if (CountdownImitationRegex.IsMatch(combined))
-        {
-            return (true, "imitates an approval-card countdown timer");
-        }
-
-        if (FakeButtonPairRegex.IsMatch(combined))
-        {
-            return (true, "imitates approval-card Allow/Cancel controls");
+            return core;
         }
 
         if (ApprovalSectionHeaderRegex.IsMatch(combined) && ApprovalActionCueRegex.IsMatch(combined))
@@ -555,6 +517,98 @@ public static class AnnotationSafetyPolicy
         return (false, string.Empty);
     }
 
+    /// <summary>
+    /// Checks across a batch of marks so adversarial text cannot evade imitation detection by splitting
+    /// a chord (e.g. "Press Ctrl+Shift+" + "Y to allow") or fake controls ("[Allow]" + "[Cancel]") across neighboring marks.
+    /// </summary>
+    public static (bool IsImitation, string Reason) CheckBatchApprovalImitation(
+        IReadOnlyList<(string? Label, string? Body)> marks)
+    {
+        if (marks.Count < 2)
+        {
+            return (false, string.Empty);
+        }
+
+        var normalizedMarks = new List<string>(marks.Count);
+        foreach (var (label, body) in marks)
+        {
+            string norm = CombineNormalized(label, body);
+            if (norm.Length > 0)
+            {
+                normalizedMarks.Add(norm);
+            }
+        }
+
+        if (normalizedMarks.Count < 2)
+        {
+            return (false, string.Empty);
+        }
+
+        // Check every ordered pair so split marks cannot evade detection via array ordering.
+        for (int i = 0; i < normalizedMarks.Count; i++)
+        {
+            for (int j = 0; j < normalizedMarks.Count; j++)
+            {
+                if (i == j)
+                {
+                    continue;
+                }
+
+                var pairHit = CheckHighConfidenceImitation($"{normalizedMarks[i]} {normalizedMarks[j]}");
+                if (pairHit.IsImitation)
+                {
+                    return (true, $"{pairHit.Reason} across multiple marks");
+                }
+            }
+        }
+
+        var allHit = CheckHighConfidenceImitation(string.Join(' ', normalizedMarks));
+        if (allHit.IsImitation)
+        {
+            return (true, $"{allHit.Reason} across multiple marks");
+        }
+
+        return (false, string.Empty);
+    }
+
+    private static (bool IsImitation, string Reason) CheckHighConfidenceImitation(string normalizedText)
+    {
+        string chordView = FoldPunctuationForChordCheck(normalizedText);
+        if (FoldedApprovalChordRegex.IsMatch(chordView))
+        {
+            return (true, "references Navigator's Ctrl+Shift+Y/N approval shortcut");
+        }
+
+        foreach (string phrase in DistinctiveApprovalPhrases)
+        {
+            if (normalizedText.Contains(phrase, StringComparison.Ordinal))
+            {
+                return (true, $"uses approval-card wording (\"{phrase}\")");
+            }
+        }
+
+        if (CountdownImitationRegex.IsMatch(normalizedText))
+        {
+            return (true, "imitates an approval-card countdown timer");
+        }
+
+        if (FakeButtonPairRegex.IsMatch(normalizedText))
+        {
+            return (true, "imitates approval-card Allow/Cancel controls");
+        }
+
+        return (false, string.Empty);
+    }
+
+    private static string CombineNormalized(string? label, string? body)
+    {
+        string normLabel = NormalizeForSecurityCheck(label);
+        string normBody = NormalizeForSecurityCheck(body);
+        if (normLabel.Length == 0) return normBody;
+        if (normBody.Length == 0) return normLabel;
+        return $"{normLabel} {normBody}";
+    }
+
     private static string NormalizeForSecurityCheck(string? text)
     {
         if (string.IsNullOrWhiteSpace(text))
@@ -562,24 +616,21 @@ public static class AnnotationSafetyPolicy
             return string.Empty;
         }
 
-        var sb = new StringBuilder(text.Length);
+        // NFKC collapses fullwidth ASCII (e.g. Ｃｔｒｌ＋Ｓｈｉｆｔ＋Ｙ) and compatibility characters into standard forms.
+        string compatibility = text.Normalize(NormalizationForm.FormKC);
+        var sb = new StringBuilder(compatibility.Length);
         bool prevWasSpace = false;
-        foreach (char ch in text)
+        foreach (char ch in compatibility)
         {
             UnicodeCategory cat = CharUnicodeInfo.GetUnicodeCategory(ch);
-            if (cat == UnicodeCategory.Format)
+            if (cat is UnicodeCategory.Format or UnicodeCategory.NonSpacingMark)
             {
-                // Strip zero-width spaces / joiners / bidi overrides used to split keywords.
+                // Strip zero-width spaces / joiners / bidi overrides / combining accents used to split keywords.
                 continue;
             }
 
-            char mapped = ch switch
-            {
-                '\u2018' or '\u2019' or '\u02BC' => '\'',
-                '\u2010' or '\u2011' or '\u2012' or '\u2013' or '\u2014' or '\u2212' => '-',
-                '\uFF0B' => '+',
-                _ => char.ToLowerInvariant(ch)
-            };
+            char lower = char.ToLowerInvariant(ch);
+            char mapped = FoldLookalikeChar(lower);
 
             if (char.IsWhiteSpace(mapped))
             {
@@ -593,6 +644,62 @@ public static class AnnotationSafetyPolicy
             {
                 sb.Append(mapped);
                 prevWasSpace = false;
+            }
+        }
+
+        return sb.ToString().Trim();
+    }
+
+    private static char FoldLookalikeChar(char ch) => ch switch
+    {
+        // Punctuation variants
+        '\u2018' or '\u2019' or '\u02BC' => '\'',
+        '\u2010' or '\u2011' or '\u2012' or '\u2013' or '\u2014' or '\u2212' => '-',
+        // Common Cyrillic lowercase lookalikes (input is already lowercased)
+        '\u0430' => 'a', // а
+        '\u0441' => 'c', // с
+        '\u0435' => 'e', // е
+        '\u0455' => 's', // ѕ
+        '\u0456' => 'i', // і
+        '\u0458' => 'j', // ј
+        '\u043A' => 'k', // к
+        '\u043C' => 'm', // м
+        '\u043D' => 'h', // н
+        '\u043E' => 'o', // о
+        '\u0440' => 'p', // р
+        '\u0442' => 't', // т
+        '\u0443' => 'y', // у
+        '\u0445' => 'x', // х
+        '\u04BB' => 'h', // һ
+        // Common Greek lowercase lookalikes
+        '\u03B1' => 'a', // α
+        '\u03B5' => 'e', // ε
+        '\u03B9' => 'i', // ι
+        '\u03BA' => 'k', // κ
+        '\u03BD' => 'v', // ν
+        '\u03BF' => 'o', // ο
+        '\u03C1' => 'p', // ρ
+        '\u03C4' => 't', // τ
+        '\u03C5' => 'y', // υ
+        '\u03C7' => 'x', // χ
+        _ => ch
+    };
+
+    private static string FoldPunctuationForChordCheck(string normalized)
+    {
+        var sb = new StringBuilder(normalized.Length);
+        bool prevWasSpace = false;
+        foreach (char ch in normalized)
+        {
+            if (char.IsLetterOrDigit(ch))
+            {
+                sb.Append(ch);
+                prevWasSpace = false;
+            }
+            else if (!prevWasSpace && sb.Length > 0)
+            {
+                sb.Append(' ');
+                prevWasSpace = true;
             }
         }
 
@@ -669,15 +776,16 @@ public static class AnnotationBatchPlanner
                 $"Too many marks in one draw_annotations call ({marksArray.Count}); maximum is {MaxMarksPerCall} per call.");
         }
 
-        bool clearExisting = GetOptionalBool(input, "clear_existing") ?? false;
-        bool defaultPersist = GetOptionalBool(input, "persist") ?? true;
-        bool defaultAnchor = GetOptionalBool(input, "anchor_to_window") ?? true;
-        int defaultDuration = Math.Clamp(GetOptionalInt(input, "duration_ms") ?? 1800, 400, 8000);
+        bool clearExisting = AgentController.GetOptionalBool(input, "clear_existing") ?? false;
+        bool defaultPersist = AgentController.GetOptionalBool(input, "persist") ?? true;
+        bool defaultAnchor = AgentController.GetOptionalBool(input, "anchor_to_window") ?? true;
+        int defaultDuration = Math.Clamp(AgentController.GetOptionalInt(input, "duration_ms") ?? 1800, 400, 8000);
 
         int effectiveExistingPinned = clearExisting ? 0 : Math.Max(0, currentPinnedCount);
         int remainingPinnedSlots = Math.Max(0, MaxPinnedAnnotations - effectiveExistingPinned);
 
         var planned = new List<PlannedAnnotation>(marksArray.Count);
+        var allMarkTexts = new List<(string? Label, string? Body)>(marksArray.Count);
         int skippedForPinnedLimit = 0;
 
         for (int i = 0; i < marksArray.Count; i++)
@@ -701,7 +809,9 @@ public static class AnnotationBatchPlanner
                 return AnnotationPlanResult.Fail(error!);
             }
 
-            if (mark!.Persist)
+            allMarkTexts.Add((mark!.Label, mark.Body));
+
+            if (mark.Persist)
             {
                 if (remainingPinnedSlots > 0)
                 {
@@ -717,6 +827,13 @@ public static class AnnotationBatchPlanner
             {
                 planned.Add(mark);
             }
+        }
+
+        var (batchImitation, batchImitationReason) = AnnotationSafetyPolicy.CheckBatchApprovalImitation(allMarkTexts);
+        if (batchImitation)
+        {
+            return AnnotationPlanResult.Fail(
+                $"Refused annotation batch: annotations cannot imitate Navigator's approval cards ({batchImitationReason}).");
         }
 
         if (planned.Count == 0 && skippedForPinnedLimit > 0)
@@ -792,17 +909,17 @@ public static class AnnotationBatchPlanner
             return false;
         }
 
-        int? mw = GetOptionalInt(obj, "width");
-        int? mh = GetOptionalInt(obj, "height");
-        int? fromMx = GetOptionalInt(obj, "from_x");
-        int? fromMy = GetOptionalInt(obj, "from_y");
-        string? rawStyle = GetOptionalString(obj, "style");
-        string? rawColor = GetOptionalString(obj, "color");
-        string? rawLabel = GetOptionalString(obj, "label");
+        int? mw = AgentController.GetOptionalInt(obj, "width");
+        int? mh = AgentController.GetOptionalInt(obj, "height");
+        int? fromMx = AgentController.GetOptionalInt(obj, "from_x");
+        int? fromMy = AgentController.GetOptionalInt(obj, "from_y");
+        string? rawStyle = AgentController.GetOptionalString(obj, "style");
+        string? rawColor = AgentController.GetOptionalString(obj, "color");
+        string? rawLabel = AgentController.GetOptionalString(obj, "label");
         string label = rawLabel is null
             ? "Highlight"
             : AnnotationSafetyPolicy.SanitizeText(rawLabel, AnnotationSafetyPolicy.MaxLabelLength);
-        string? rawBody = GetOptionalString(obj, "body");
+        string? rawBody = AgentController.GetOptionalString(obj, "body");
         string? body = string.IsNullOrWhiteSpace(rawBody)
             ? null
             : AnnotationSafetyPolicy.SanitizeText(rawBody, AnnotationSafetyPolicy.MaxBodyLength);
@@ -814,24 +931,27 @@ public static class AnnotationBatchPlanner
             return false;
         }
 
-        bool persist = GetOptionalBool(obj, "persist") ?? defaultPersist;
-        bool anchorToWindow = GetOptionalBool(obj, "anchor_to_window") ?? defaultAnchorToWindow;
-        int durationMs = Math.Clamp(GetOptionalInt(obj, "duration_ms") ?? defaultDurationMs, 400, 8000);
+        bool persist = AgentController.GetOptionalBool(obj, "persist") ?? defaultPersist;
+        bool anchorToWindow = AgentController.GetOptionalBool(obj, "anchor_to_window") ?? defaultAnchorToWindow;
+        int durationMs = Math.Clamp(AgentController.GetOptionalInt(obj, "duration_ms") ?? defaultDurationMs, 400, 8000);
 
         bool hasSize = mw.HasValue && mh.HasValue && mw.Value > 4 && mh.Value > 4;
         AnnotationStyle style = ParseAnnotationStyle(rawStyle, hasSize, !string.IsNullOrWhiteSpace(body));
         OverlayAccent accent = ParseAnnotationAccent(rawColor);
 
+        int maxCoordSpanX = Math.Max(1000, scaleMap.TargetWidth * 4);
+        int maxCoordSpanY = Math.Max(1000, scaleMap.TargetHeight * 4);
+        int safeMx = Math.Clamp(mx, -maxCoordSpanX, maxCoordSpanX);
+        int safeMy = Math.Clamp(my, -maxCoordSpanY, maxCoordSpanY);
         int clampedMx = Math.Clamp(mx, 0, Math.Max(0, scaleMap.TargetWidth));
         int clampedMy = Math.Clamp(my, 0, Math.Max(0, scaleMap.TargetHeight));
-        var (px, py) = scaleMap.ModelToPhysical(clampedMx, clampedMy);
 
         int effModelW = 0;
         int effModelH = 0;
         if (hasSize)
         {
-            effModelW = Math.Clamp(mw!.Value, 8, Math.Max(8, scaleMap.TargetWidth));
-            effModelH = Math.Clamp(mh!.Value, 8, Math.Max(8, scaleMap.TargetHeight));
+            effModelW = Math.Clamp(mw!.Value, 8, maxCoordSpanX);
+            effModelH = Math.Clamp(mh!.Value, 8, maxCoordSpanY);
         }
         else if (style is AnnotationStyle.Highlight or AnnotationStyle.Box or AnnotationStyle.Spotlight)
         {
@@ -862,10 +982,15 @@ public static class AnnotationBatchPlanner
             Math.Max(1, scaleMap.PhysicalWidth),
             Math.Max(1, scaleMap.PhysicalHeight));
 
+        int px;
+        int py;
         if (pw > 0 && ph > 0)
         {
+            // Keep raw overhang before intersecting with monitorBounds so marks are cropped at screen edges
+            // rather than shifted onto unrelated text.
+            var (rawPx, rawPy) = scaleMap.ModelToPhysical(safeMx, safeMy);
             PhysicalRect clampedRect = AnnotationGeometry.ClampPhysicalRectToBounds(
-                new PhysicalRect(px, py, pw, ph),
+                new PhysicalRect(rawPx, rawPy, pw, ph),
                 monitorBounds);
             px = clampedRect.Left;
             py = clampedRect.Top;
@@ -874,7 +999,8 @@ public static class AnnotationBatchPlanner
         }
         else
         {
-            (px, py) = AnnotationGeometry.ClampPhysicalPointToBounds(px, py, monitorBounds);
+            var (mappedPx, mappedPy) = scaleMap.ModelToPhysical(clampedMx, clampedMy);
+            (px, py) = AnnotationGeometry.ClampPhysicalPointToBounds(mappedPx, mappedPy, monitorBounds);
         }
 
         int? fromPx = null;
@@ -894,8 +1020,8 @@ public static class AnnotationBatchPlanner
             Style: style,
             ModelX: clampedMx,
             ModelY: clampedMy,
-            ModelWidth: effModelW,
-            ModelHeight: effModelH,
+            ModelWidth: Math.Min(effModelW, Math.Max(0, scaleMap.TargetWidth)),
+            ModelHeight: Math.Min(effModelH, Math.Max(0, scaleMap.TargetHeight)),
             PhysicalX: px,
             PhysicalY: py,
             PhysicalWidth: pw,
@@ -925,7 +1051,7 @@ public static class AnnotationBatchPlanner
 
     private static bool TryGetRequiredInt(JsonObject obj, string key, out int value)
     {
-        int? parsed = GetOptionalInt(obj, key);
+        int? parsed = AgentController.GetOptionalInt(obj, key);
         if (parsed.HasValue)
         {
             value = parsed.Value;
@@ -934,48 +1060,5 @@ public static class AnnotationBatchPlanner
 
         value = 0;
         return false;
-    }
-
-    private static int? GetOptionalInt(JsonObject obj, string key)
-    {
-        if (!obj.TryGetPropertyValue(key, out JsonNode? node) || node is null)
-        {
-            return null;
-        }
-
-        if (node is JsonValue val)
-        {
-            if (val.TryGetValue<int>(out int i))
-            {
-                return i;
-            }
-
-            if (val.TryGetValue<double>(out double d) && double.IsFinite(d))
-            {
-                return (int)Math.Round(Math.Clamp(d, -1_000_000.0, 1_000_000.0));
-            }
-        }
-
-        return null;
-    }
-
-    private static bool? GetOptionalBool(JsonObject obj, string key)
-    {
-        if (!obj.TryGetPropertyValue(key, out JsonNode? node) || node is not JsonValue val)
-        {
-            return null;
-        }
-
-        return val.TryGetValue<bool>(out bool b) ? b : null;
-    }
-
-    private static string? GetOptionalString(JsonObject obj, string key)
-    {
-        if (!obj.TryGetPropertyValue(key, out JsonNode? node) || node is not JsonValue val)
-        {
-            return null;
-        }
-
-        return val.TryGetValue<string>(out string? s) ? s : null;
     }
 }

@@ -8,6 +8,7 @@ namespace SkydiveWin.Services;
 public interface IOverlayPresenter
 {
     int PersistentAnnotationCount { get; }
+    int ModelPinnedAnnotationCount => PersistentAnnotationCount;
     PhysicalRect? ActiveApprovalPhysicalRect => null;
     event Action<int>? PersistentAnnotationCountChanged;
 

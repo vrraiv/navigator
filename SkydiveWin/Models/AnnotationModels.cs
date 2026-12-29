@@ -35,7 +35,8 @@ public sealed record AnnotationSpec(
     bool Persist,
     int DurationMs,
     IntPtr AnchorWindowHandle,
-    bool IsLightBackground = false);
+    bool IsLightBackground = false,
+    bool IsSystemOwned = false);
 
 /// <summary>
 /// Represents a user-selected screen region captured fresh on turn 1 for focused visual queries.

@@ -23,6 +23,7 @@ public partial class OverlayWindow : Window, IOverlayPresenter
         public required UIElement Visual { get; init; }
         public required TranslateTransform Transform { get; init; }
         public required IntPtr AnchorHwnd { get; init; }
+        public bool IsSystemOwned { get; init; }
         public int BaselineDeltaPhysicalX { get; init; }
         public int BaselineDeltaPhysicalY { get; init; }
         public Rect SpotlightDipRect { get; init; }
@@ -39,7 +40,9 @@ public partial class OverlayWindow : Window, IOverlayPresenter
     private readonly WindowAnchorTracker _anchorTracker;
     private readonly bool _ownsAnchorTracker;
     private readonly List<PinnedAnnotationItem> _pinnedItems = new();
+    private readonly HashSet<UIElement> _transientModelVisuals = new();
     private UIElement? _selectedRegionVisual;
+    private bool _isApprovalCardActive;
     private DipRect? _activeApprovalCanvasDipRect;
     private PhysicalRect? _activeApprovalPhysicalRect;
 
@@ -67,7 +70,10 @@ public partial class OverlayWindow : Window, IOverlayPresenter
 
     public IntPtr Handle => _hwnd;
     public int PersistentAnnotationCount => _pinnedItems.Count;
+    public int ModelPinnedAnnotationCount => _pinnedItems.Count(i => !i.IsSystemOwned);
+    public int VisibleModelPinnedAnnotationCount => _pinnedItems.Count(i => !i.IsSystemOwned && i.Visual.Visibility == Visibility.Visible);
     public PhysicalRect? ActiveApprovalPhysicalRect => _activeApprovalPhysicalRect;
+    public bool IsApprovalCardActive => _isApprovalCardActive;
     public bool HasActiveApprovalClip => _activeApprovalCanvasDipRect is { IsEmpty: false };
 
     /// <summary>
@@ -127,8 +133,32 @@ public partial class OverlayWindow : Window, IOverlayPresenter
     }
 
     /// <summary>
-    /// Excludes an active ApprovalWindow's rectangle from both annotation canvases and spotlight dimming
-    /// so no transient or pinned mark can ever cover or darken an approval card.
+    /// Structural safety rule: while a real approval card is showing, hide all model-drawn marks
+    /// (persistent, transient, and spotlight dimming) so no model text can sit next to or imitate the card.
+    /// </summary>
+    public void SetApprovalCardActive(bool active)
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.InvokeAsync(() => SetApprovalCardActive(active));
+            return;
+        }
+
+        _isApprovalCardActive = active;
+        if (!active)
+        {
+            _activeApprovalCanvasDipRect = null;
+            _activeApprovalPhysicalRect = null;
+        }
+
+        ApplyApprovalVisibilityToModelAnnotations();
+        UpdateApprovalClipGeometry();
+        RebuildSpotlightDimLayer();
+    }
+
+    /// <summary>
+    /// Excludes an active ApprovalWindow's rectangle from both annotation canvases and hides model-drawn marks
+    /// so no transient or pinned mark can ever cover, darken, or sit beside an approval card.
     /// </summary>
     public void SetActiveApprovalRect(Rect? approvalScreenDipRect, PhysicalRect? approvalPhysicalRect)
     {
@@ -158,14 +188,36 @@ public partial class OverlayWindow : Window, IOverlayPresenter
             {
                 _activeApprovalCanvasDipRect = new DipRect(localX, localY, sr.Width, sr.Height);
             }
+
+            _isApprovalCardActive = true;
         }
         else
         {
             _activeApprovalCanvasDipRect = null;
+            if (approvalPhysicalRect is null || approvalPhysicalRect.Value.IsEmpty)
+            {
+                _isApprovalCardActive = false;
+            }
         }
 
+        ApplyApprovalVisibilityToModelAnnotations();
         UpdateApprovalClipGeometry();
         RebuildSpotlightDimLayer();
+    }
+
+    private void ApplyApprovalVisibilityToModelAnnotations()
+    {
+        foreach (PinnedAnnotationItem item in _pinnedItems)
+        {
+            bool visible = !item.IsHiddenByAnchor && (!_isApprovalCardActive || item.IsSystemOwned);
+            item.Visual.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        Visibility transientVisibility = _isApprovalCardActive ? Visibility.Collapsed : Visibility.Visible;
+        foreach (UIElement visual in _transientModelVisuals)
+        {
+            visual.Visibility = transientVisibility;
+        }
     }
 
     private void UpdateApprovalClipGeometry()
@@ -193,15 +245,6 @@ public partial class OverlayWindow : Window, IOverlayPresenter
         double w = ActualWidth > 0 ? ActualWidth : SystemParameters.PrimaryScreenWidth;
         double h = ActualHeight > 0 ? ActualHeight : SystemParameters.PrimaryScreenHeight;
         return new DipRect(0, 0, Math.Max(1.0, w), Math.Max(1.0, h));
-    }
-
-    private DipRect GetApprovalSafeZoneDip()
-    {
-        var wa = SystemParameters.WorkArea;
-        DipRect workCanvas = wa.Width > 100 && wa.Height > 100
-            ? new DipRect(Math.Max(0, wa.Left - Left), Math.Max(0, wa.Top - Top), wa.Width, wa.Height)
-            : GetCanvasDipBounds();
-        return AnnotationGeometry.ComputeApprovalSafeZone(workCanvas);
     }
 
     private void OnClosed(object? sender, EventArgs e)
@@ -353,6 +396,7 @@ public partial class OverlayWindow : Window, IOverlayPresenter
         }
 
         AnnotationCanvas.Children.Clear();
+        _transientModelVisuals.Clear();
         ActionHudBorder.Visibility = Visibility.Collapsed;
     }
 
@@ -552,18 +596,28 @@ public partial class OverlayWindow : Window, IOverlayPresenter
 
         if (clearExisting && _pinnedItems.Count > 0)
         {
-            foreach (var item in _pinnedItems)
+            for (int i = _pinnedItems.Count - 1; i >= 0; i--)
             {
+                PinnedAnnotationItem item = _pinnedItems[i];
+                if (item.IsSystemOwned)
+                {
+                    continue;
+                }
+
                 PersistentAnnotationCanvas.Children.Remove(item.Visual);
                 if (item.Style == AnnotationStyle.Spotlight)
                 {
                     anySpotlightChanged = true;
                 }
+
+                _pinnedItems.RemoveAt(i);
+                anyPinnedChanged = true;
             }
 
-            _pinnedItems.Clear();
-            _anchorTracker.UntrackOwner(AnchorOwnerKey);
-            anyPinnedChanged = true;
+            if (_pinnedItems.Count == 0)
+            {
+                _anchorTracker.UntrackOwner(AnchorOwnerKey);
+            }
         }
 
         foreach (AnnotationSpec spec in specs)
@@ -589,7 +643,7 @@ public partial class OverlayWindow : Window, IOverlayPresenter
         spotlightAdded = false;
         pinnedAdded = false;
 
-        if (spec.Persist && _pinnedItems.Count >= AnnotationBatchPlanner.MaxPinnedAnnotations)
+        if (spec.Persist && !spec.IsSystemOwned && ModelPinnedAnnotationCount >= AnnotationBatchPlanner.MaxPinnedAnnotations)
         {
             return;
         }
@@ -633,6 +687,10 @@ public partial class OverlayWindow : Window, IOverlayPresenter
         {
             var transform = new TranslateTransform(0, 0);
             visual.RenderTransform = transform;
+            if (!spec.IsSystemOwned && _isApprovalCardActive)
+            {
+                visual.Visibility = Visibility.Collapsed;
+            }
 
             IntPtr anchorRoot = IntPtr.Zero;
             int baseDx = 0;
@@ -654,6 +712,7 @@ public partial class OverlayWindow : Window, IOverlayPresenter
                 Visual = visual,
                 Transform = transform,
                 AnchorHwnd = anchorRoot,
+                IsSystemOwned = spec.IsSystemOwned,
                 BaselineDeltaPhysicalX = baseDx,
                 BaselineDeltaPhysicalY = baseDy,
                 SpotlightDipRect = spotlightDipRect
@@ -664,6 +723,15 @@ public partial class OverlayWindow : Window, IOverlayPresenter
         }
         else
         {
+            if (!spec.IsSystemOwned)
+            {
+                _transientModelVisuals.Add(visual);
+                if (_isApprovalCardActive)
+                {
+                    visual.Visibility = Visibility.Collapsed;
+                }
+            }
+
             AnnotationCanvas.Children.Add(visual);
             ScheduleFadeAndRemove(visual, Math.Clamp(spec.DurationMs, 400, 10000));
         }
@@ -741,7 +809,8 @@ public partial class OverlayWindow : Window, IOverlayPresenter
             Accent: accent,
             Persist: false,
             DurationMs: durationMs,
-            AnchorWindowHandle: IntPtr.Zero));
+            AnchorWindowHandle: IntPtr.Zero,
+            IsSystemOwned: true));
     }
 
     public void ShowBoundingBox(
@@ -767,7 +836,8 @@ public partial class OverlayWindow : Window, IOverlayPresenter
             Accent: accent,
             Persist: false,
             DurationMs: durationMs,
-            AnchorWindowHandle: IntPtr.Zero));
+            AnchorWindowHandle: IntPtr.Zero,
+            IsSystemOwned: true));
     }
 
     private void OnAnchoredWindowPositionChanged(IntPtr hwnd, int deltaPhysicalX, int deltaPhysicalY, bool hidden)
@@ -791,7 +861,9 @@ public partial class OverlayWindow : Window, IOverlayPresenter
             }
 
             item.IsHiddenByAnchor = hidden;
-            item.Visual.Visibility = hidden ? Visibility.Collapsed : Visibility.Visible;
+            item.Visual.Visibility = (!hidden && (!_isApprovalCardActive || item.IsSystemOwned))
+                ? Visibility.Visible
+                : Visibility.Collapsed;
             if (!hidden)
             {
                 var (itemPxDx, itemPxDy) = WindowAnchorTracker.ComputeItemTranslation(
@@ -857,6 +929,13 @@ public partial class OverlayWindow : Window, IOverlayPresenter
 
     private void RebuildSpotlightDimLayer()
     {
+        if (_isApprovalCardActive)
+        {
+            SpotlightDimPath.Data = null;
+            SpotlightDimPath.Visibility = Visibility.Collapsed;
+            return;
+        }
+
         var activeSpotlights = _pinnedItems
             .Where(i => i.Style == AnnotationStyle.Spotlight && !i.IsHiddenByAnchor && !i.SpotlightDipRect.IsEmpty)
             .ToList();
@@ -879,7 +958,6 @@ public partial class OverlayWindow : Window, IOverlayPresenter
         DipRect canvas = GetCanvasDipBounds();
         var cutouts = AnnotationGeometry.ComputeSpotlightCutouts(
             spotlightDipRects,
-            GetApprovalSafeZoneDip(),
             _activeApprovalCanvasDipRect);
 
         Geometry dimGeometry = new RectangleGeometry(new Rect(0, 0, canvas.Width, canvas.Height));
@@ -1162,7 +1240,6 @@ public partial class OverlayWindow : Window, IOverlayPresenter
             card.DesiredSize.Width,
             card.DesiredSize.Height,
             GetCanvasDipBounds(),
-            GetApprovalSafeZoneDip(),
             _activeApprovalCanvasDipRect);
 
         Canvas.SetLeft(card, cardRect.Left);
@@ -1235,7 +1312,6 @@ public partial class OverlayWindow : Window, IOverlayPresenter
             note.DesiredSize.Width,
             note.DesiredSize.Height,
             GetCanvasDipBounds(),
-            GetApprovalSafeZoneDip(),
             _activeApprovalCanvasDipRect);
         double noteW = noteRect.Width;
         double noteH = noteRect.Height;
@@ -1415,7 +1491,6 @@ public partial class OverlayWindow : Window, IOverlayPresenter
                 capW,
                 capH,
                 canvas,
-                GetApprovalSafeZoneDip(),
                 _activeApprovalCanvasDipRect,
                 alternateLeft: alternateCapLeft);
             Canvas.SetLeft(caption, capRect.Left);
@@ -1487,7 +1562,6 @@ public partial class OverlayWindow : Window, IOverlayPresenter
             badge.DesiredSize.Width,
             badge.DesiredSize.Height,
             GetCanvasDipBounds(),
-            GetApprovalSafeZoneDip(),
             _activeApprovalCanvasDipRect);
 
         Canvas.SetLeft(badge, badgeRect.Left);
@@ -1550,7 +1624,11 @@ public partial class OverlayWindow : Window, IOverlayPresenter
             BeginTime = TimeSpan.FromMilliseconds(holdMs),
             Duration = TimeSpan.FromMilliseconds(220)
         };
-        fadeAnim.Completed += (_, _) => AnnotationCanvas.Children.Remove(element);
+        fadeAnim.Completed += (_, _) =>
+        {
+            AnnotationCanvas.Children.Remove(element);
+            _transientModelVisuals.Remove(element);
+        };
         element.BeginAnimation(OpacityProperty, fadeAnim);
     }
 

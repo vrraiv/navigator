@@ -19,7 +19,9 @@ public partial class ApprovalWindow : Window
     private int _remainingSeconds;
     private bool _fullCommandReviewed = true;
     private bool _isExpanded;
+    private bool _isClosed;
     private IntPtr _hwnd;
+    private (Rect Dip, PhysicalRect? Phys)? _lastNotifiedBounds;
 
     public ApprovalWindow(ApprovalRequest request)
     {
@@ -70,6 +72,8 @@ public partial class ApprovalWindow : Window
         _countdownTimer.Tick += OnCountdownTick;
 
         Loaded += OnLoaded;
+        SizeChanged += OnWindowBoundsChanged;
+        LocationChanged += OnWindowBoundsChanged;
         Closed += OnClosed;
     }
 
@@ -156,6 +160,23 @@ public partial class ApprovalWindow : Window
         PositionAboveOverlayPill();
     }
 
+    private void OnWindowBoundsChanged(object? sender, EventArgs e)
+    {
+        if (IsLoaded && !_isClosed)
+        {
+            NotifyBoundsChanged();
+        }
+    }
+
+    protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
+    {
+        base.OnDpiChanged(oldDpi, newDpi);
+        if (IsLoaded && !_isClosed)
+        {
+            PositionAboveOverlayPill();
+        }
+    }
+
     private void PositionAboveOverlayPill()
     {
         var workArea = SystemParameters.WorkArea;
@@ -166,7 +187,7 @@ public partial class ApprovalWindow : Window
 
     private void NotifyBoundsChanged()
     {
-        if (ActualWidth <= 0 || ActualHeight <= 0)
+        if (_isClosed || !IsLoaded || ActualWidth <= 0 || ActualHeight <= 0)
         {
             return;
         }
@@ -178,6 +199,12 @@ public partial class ApprovalWindow : Window
             physRect = new PhysicalRect(wr.Left, wr.Top, wr.Width, wr.Height);
         }
 
+        if (_lastNotifiedBounds is { } prev && prev.Dip == dipRect && prev.Phys == physRect)
+        {
+            return;
+        }
+
+        _lastNotifiedBounds = (dipRect, physRect);
         BoundsChanged?.Invoke(dipRect, physRect);
     }
 
@@ -258,6 +285,9 @@ public partial class ApprovalWindow : Window
 
     private void OnClosed(object? sender, EventArgs e)
     {
+        _isClosed = true;
+        SizeChanged -= OnWindowBoundsChanged;
+        LocationChanged -= OnWindowBoundsChanged;
         _countdownTimer.Stop();
         BoundsChanged?.Invoke(null, null);
         _tcs.TrySetResult(new ApprovalDecision(false, "Approval card closed"));
