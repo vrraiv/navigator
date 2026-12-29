@@ -110,7 +110,7 @@ public partial class App : Application
             mainWindow.AppendActivity(_settingsStore.LastLoadWarning);
         }
         _artifactManager.AttachBridgeTargets(mainWindow.Overlay, screenCapture.GetCurrentScaleMap);
-        var approvalService = new OverlayApprovalService(mainWindow.KillSwitch);
+        var approvalService = new OverlayApprovalService(mainWindow.KillSwitch, mainWindow.Overlay);
         var agentController = new AgentController(
             settings,
             screenCapture,
@@ -318,7 +318,7 @@ public partial class App : Application
             var toolsArr = ClaudeAgentClient.BuildCachedToolsArray(sm.TargetWidth, sm.TargetHeight);
             var sysArr = ClaudeAgentClient.BuildCachedSystemBlocks(sm.TargetWidth, sm.TargetHeight);
             promptCacheVerified = sysArr[0]?["cache_control"]?["type"]?.GetValue<string>() == "ephemeral"
-                               && toolsArr.Count == 22
+                               && toolsArr.Count == 23
                                && toolsArr[^1]?["cache_control"]?["type"]?.GetValue<string>() == "ephemeral";
             contextMgmtVerified = ClaudeAgentClient.BuildContextManagementConfig()["edits"]?[0]?["type"]?.GetValue<string>() == "clear_tool_uses_20250919";
             thinkingPreservedInHistory = true;
@@ -334,7 +334,7 @@ public partial class App : Application
                 bool hasSysCache = json["system"]?[0]?["cache_control"]?["type"]?.GetValue<string>() == "ephemeral";
                 var toolsArr = json["tools"]?.AsArray();
                 bool hasToolCache = toolsArr is not null
-                                 && toolsArr.Count == 22
+                                 && toolsArr.Count == 23
                                  && toolsArr[^1]?["cache_control"]?["type"]?.GetValue<string>() == "ephemeral";
                 promptCacheVerified = hasSysCache && hasToolCache;
                 contextMgmtVerified = json["context_management"]?["edits"]?[0]?["type"]?.GetValue<string>() == "clear_tool_uses_20250919";
@@ -440,6 +440,9 @@ public partial class App : Application
         // 8. Live SettingsWindow layout & capture-exclusion self-check at current DPI scaling
         var (settingsWindowOk, settingsWindowDetail) = await VerifySettingsWindowLayoutAsync(settings);
 
+        // 9. Live Batch Annotations & Approval-Card Clip Self-Check
+        var (batchAnnotationsOk, batchAnnotationsDetail) = await VerifyBatchAnnotationsAsync(mainWindow.Overlay, sm);
+
         bool allPassed = clickThroughStyleOk
                       && hitPassThroughOk
                       && hookOk
@@ -455,7 +458,8 @@ public partial class App : Application
                       && dryRunLoopOk
                       && liveDynamicFormOk
                       && liveArtifactOk != false
-                      && settingsWindowOk;
+                      && settingsWindowOk
+                      && batchAnnotationsOk;
 
         var report = string.Join(Environment.NewLine, new[]
         {
@@ -474,7 +478,8 @@ public partial class App : Application
             $"DryRunLoopPromptCacheAndContextMgmtOk={dryRunLoopOk} (turns={capturedRequests}, disableParallel={disableParallelVerified}, contextMgmt={contextMgmtVerified}, thinkingPreserved={thinkingPreservedInHistory})",
             $"DynamicShiftedFormAndFocusGateOk={liveDynamicFormOk} ({dynamicFormDetail})",
             $"LiveWebView2ArtifactSmokeOk={liveArtifactOk?.ToString() ?? "Skipped"} ({artifactDetail})",
-            $"SettingsWindowLayoutOk={settingsWindowOk} ({settingsWindowDetail})"
+            $"SettingsWindowLayoutOk={settingsWindowOk} ({settingsWindowDetail})",
+            $"BatchAnnotationsOk={batchAnnotationsOk} ({batchAnnotationsDetail})"
         });
 
         string? outFile = args
@@ -751,6 +756,82 @@ public partial class App : Application
         {
             win.Close();
         }
+    }
+
+    private static async Task<(bool Passed, string Detail)> VerifyBatchAnnotationsAsync(
+        OverlayWindow overlay,
+        ScreenScaleMap sm)
+    {
+        overlay.ClearPersistentAnnotations();
+        var batchInput = JsonNode.Parse("""
+        {
+          "clear_existing": true,
+          "persist": true,
+          "anchor_to_window": false,
+          "marks": [
+            { "x": 140, "y": 120, "width": 220, "height": 42, "style": "highlight", "color": "amber", "label": "Key metric" },
+            { "x": 140, "y": 190, "width": 260, "height": 22, "style": "underline", "color": "cyan", "label": "Headline" },
+            { "x": 460, "y": 240, "from_x": 380, "from_y": 180, "style": "arrow", "color": "emerald", "label": "Points here" },
+            { "x": 920, "y": 180, "from_x": 620, "from_y": 200, "style": "margin_note", "color": "violet", "label": "Margin note", "body": "Explains the adjacent paragraph cleanly." },
+            { "x": 520, "y": 320, "width": 240, "height": 90, "style": "callout", "color": "cyan", "label": "Summary", "body": "Batch annotation self-check card." }
+          ]
+        }
+        """)!.AsObject();
+
+        AnnotationPlanResult plan5 = AnnotationBatchPlanner.ParseBatchAnnotations(batchInput, sm, currentPinnedCount: 0);
+        if (!plan5.Success || plan5.Marks.Count != 5)
+        {
+            return (false, $"batch5 parse failed: {plan5.ErrorMessage}");
+        }
+
+        var specs5 = plan5.Marks.Select(m => new AnnotationSpec(
+            m.Id, m.Style, m.PhysicalX, m.PhysicalY, m.PhysicalWidth, m.PhysicalHeight,
+            m.FromPhysicalX, m.FromPhysicalY, m.Label, m.Body, m.Accent, m.Persist,
+            m.DurationMs, IntPtr.Zero)).ToList();
+
+        overlay.ShowAnnotations(specs5, clearExisting: true);
+        await Task.Delay(90);
+        int count5 = overlay.PersistentAnnotationCount;
+
+        // Verify approval-card exclusion clip toggles on/off cleanly while marks are pinned.
+        var workArea = SystemParameters.WorkArea;
+        var simApprovalDip = new Rect(Math.Max(16, workArea.Right - 500), Math.Max(16, workArea.Bottom - 400), 480, 320);
+        overlay.SetActiveApprovalRect(simApprovalDip, new PhysicalRect(1400, 620, 480, 320));
+        await Task.Delay(40);
+        bool clipOn = overlay.HasActiveApprovalClip;
+        overlay.SetActiveApprovalRect(null, null);
+        await Task.Delay(30);
+        bool clipOff = !overlay.HasActiveApprovalClip;
+
+        // Verify clearExisting=true replaces the 5 marks atomically with 2 marks.
+        var replaceInput = JsonNode.Parse("""
+        {
+          "clear_existing": true,
+          "persist": true,
+          "anchor_to_window": false,
+          "marks": [
+            { "x": 180, "y": 140, "width": 200, "height": 60, "style": "box", "color": "cyan", "label": "Replaced 1" },
+            { "x": 420, "y": 140, "width": 200, "height": 60, "style": "bracket", "color": "amber", "label": "Replaced 2", "body": "Bracket caption" }
+          ]
+        }
+        """)!.AsObject();
+
+        AnnotationPlanResult plan2 = AnnotationBatchPlanner.ParseBatchAnnotations(replaceInput, sm, currentPinnedCount: count5);
+        var specs2 = plan2.Marks.Select(m => new AnnotationSpec(
+            m.Id, m.Style, m.PhysicalX, m.PhysicalY, m.PhysicalWidth, m.PhysicalHeight,
+            m.FromPhysicalX, m.FromPhysicalY, m.Label, m.Body, m.Accent, m.Persist,
+            m.DurationMs, IntPtr.Zero)).ToList();
+
+        overlay.ShowAnnotations(specs2, clearExisting: true);
+        await Task.Delay(60);
+        int count2 = overlay.PersistentAnnotationCount;
+
+        overlay.ClearPersistentAnnotations();
+        await Task.Delay(40);
+        int countCleared = overlay.PersistentAnnotationCount;
+
+        bool ok = count5 == 5 && count2 == 2 && countCleared == 0 && clipOn && clipOff;
+        return (ok, $"batch5={count5}, replaced={count2}, cleared={countCleared}, approvalClipOk={clipOn && clipOff}");
     }
 
     private sealed class StubAnthropicHandler : HttpMessageHandler

@@ -40,6 +40,8 @@ public partial class OverlayWindow : Window, IOverlayPresenter
     private readonly bool _ownsAnchorTracker;
     private readonly List<PinnedAnnotationItem> _pinnedItems = new();
     private UIElement? _selectedRegionVisual;
+    private DipRect? _activeApprovalCanvasDipRect;
+    private PhysicalRect? _activeApprovalPhysicalRect;
 
     public event Action<int>? PersistentAnnotationCountChanged;
 
@@ -65,6 +67,8 @@ public partial class OverlayWindow : Window, IOverlayPresenter
 
     public IntPtr Handle => _hwnd;
     public int PersistentAnnotationCount => _pinnedItems.Count;
+    public PhysicalRect? ActiveApprovalPhysicalRect => _activeApprovalPhysicalRect;
+    public bool HasActiveApprovalClip => _activeApprovalCanvasDipRect is { IsEmpty: false };
 
     /// <summary>
     /// Verifies that WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW are active on the native HWND.
@@ -117,8 +121,87 @@ public partial class OverlayWindow : Window, IOverlayPresenter
         Dispatcher.InvokeAsync(() =>
         {
             FitToPrimaryMonitorPhysical();
+            UpdateApprovalClipGeometry();
             RebuildSpotlightDimLayer();
         });
+    }
+
+    /// <summary>
+    /// Excludes an active ApprovalWindow's rectangle from both annotation canvases and spotlight dimming
+    /// so no transient or pinned mark can ever cover or darken an approval card.
+    /// </summary>
+    public void SetActiveApprovalRect(Rect? approvalScreenDipRect, PhysicalRect? approvalPhysicalRect)
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.InvokeAsync(() => SetActiveApprovalRect(approvalScreenDipRect, approvalPhysicalRect));
+            return;
+        }
+
+        _activeApprovalPhysicalRect = approvalPhysicalRect;
+        if (approvalScreenDipRect is { IsEmpty: false } sr && sr.Width > 0 && sr.Height > 0)
+        {
+            // ApprovalWindow coordinates are in screen DIPs; map into OverlayWindow canvas DIPs.
+            double localX = sr.Left - Left;
+            double localY = sr.Top - Top;
+            if (approvalPhysicalRect is { IsEmpty: false } pr)
+            {
+                Point tl = PhysicalToCanvasDip(pr.Left, pr.Top);
+                Point br = PhysicalToCanvasDip(pr.Right, pr.Bottom);
+                _activeApprovalCanvasDipRect = new DipRect(
+                    tl.X,
+                    tl.Y,
+                    Math.Max(1.0, br.X - tl.X),
+                    Math.Max(1.0, br.Y - tl.Y));
+            }
+            else
+            {
+                _activeApprovalCanvasDipRect = new DipRect(localX, localY, sr.Width, sr.Height);
+            }
+        }
+        else
+        {
+            _activeApprovalCanvasDipRect = null;
+        }
+
+        UpdateApprovalClipGeometry();
+        RebuildSpotlightDimLayer();
+    }
+
+    private void UpdateApprovalClipGeometry()
+    {
+        if (_activeApprovalCanvasDipRect is not { IsEmpty: false } active)
+        {
+            AnnotationCanvas.Clip = null;
+            PersistentAnnotationCanvas.Clip = null;
+            return;
+        }
+
+        DipRect canvas = GetCanvasDipBounds();
+        DipRect inflated = active.Inflate(6.0);
+        var full = new RectangleGeometry(new Rect(0, 0, canvas.Width, canvas.Height));
+        var hole = new RectangleGeometry(new Rect(inflated.X, inflated.Y, inflated.Width, inflated.Height), 12, 12);
+        var clip = new CombinedGeometry(GeometryCombineMode.Exclude, full, hole);
+        clip.Freeze();
+
+        AnnotationCanvas.Clip = clip;
+        PersistentAnnotationCanvas.Clip = clip;
+    }
+
+    private DipRect GetCanvasDipBounds()
+    {
+        double w = ActualWidth > 0 ? ActualWidth : SystemParameters.PrimaryScreenWidth;
+        double h = ActualHeight > 0 ? ActualHeight : SystemParameters.PrimaryScreenHeight;
+        return new DipRect(0, 0, Math.Max(1.0, w), Math.Max(1.0, h));
+    }
+
+    private DipRect GetApprovalSafeZoneDip()
+    {
+        var wa = SystemParameters.WorkArea;
+        DipRect workCanvas = wa.Width > 100 && wa.Height > 100
+            ? new DipRect(Math.Max(0, wa.Left - Left), Math.Max(0, wa.Top - Top), wa.Width, wa.Height)
+            : GetCanvasDipBounds();
+        return AnnotationGeometry.ComputeApprovalSafeZone(workCanvas);
     }
 
     private void OnClosed(object? sender, EventArgs e)
@@ -439,6 +522,78 @@ public partial class OverlayWindow : Window, IOverlayPresenter
             return;
         }
 
+        AddAnnotationVisualOnUiThread(spec, out bool spotlightAdded, out bool pinnedAdded);
+        if (spotlightAdded)
+        {
+            RebuildSpotlightDimLayer();
+        }
+
+        if (pinnedAdded)
+        {
+            NotifyPinCountChanged();
+        }
+    }
+
+    public void ShowAnnotations(IReadOnlyList<AnnotationSpec> specs, bool clearExisting = false)
+    {
+        if (specs is null)
+        {
+            return;
+        }
+
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.InvokeAsync(() => ShowAnnotations(specs, clearExisting));
+            return;
+        }
+
+        bool anySpotlightChanged = false;
+        bool anyPinnedChanged = false;
+
+        if (clearExisting && _pinnedItems.Count > 0)
+        {
+            foreach (var item in _pinnedItems)
+            {
+                PersistentAnnotationCanvas.Children.Remove(item.Visual);
+                if (item.Style == AnnotationStyle.Spotlight)
+                {
+                    anySpotlightChanged = true;
+                }
+            }
+
+            _pinnedItems.Clear();
+            _anchorTracker.UntrackOwner(AnchorOwnerKey);
+            anyPinnedChanged = true;
+        }
+
+        foreach (AnnotationSpec spec in specs)
+        {
+            AddAnnotationVisualOnUiThread(spec, out bool spotlightAdded, out bool pinnedAdded);
+            anySpotlightChanged |= spotlightAdded;
+            anyPinnedChanged |= pinnedAdded;
+        }
+
+        if (anySpotlightChanged)
+        {
+            RebuildSpotlightDimLayer();
+        }
+
+        if (anyPinnedChanged)
+        {
+            NotifyPinCountChanged();
+        }
+    }
+
+    private void AddAnnotationVisualOnUiThread(AnnotationSpec spec, out bool spotlightAdded, out bool pinnedAdded)
+    {
+        spotlightAdded = false;
+        pinnedAdded = false;
+
+        if (spec.Persist && _pinnedItems.Count >= AnnotationBatchPlanner.MaxPinnedAnnotations)
+        {
+            return;
+        }
+
         Color strokeColor = GetAccentColor(spec.Accent);
         Canvas visual;
         Rect spotlightDipRect = Rect.Empty;
@@ -504,12 +659,8 @@ public partial class OverlayWindow : Window, IOverlayPresenter
                 SpotlightDipRect = spotlightDipRect
             });
 
-            if (spec.Style == AnnotationStyle.Spotlight)
-            {
-                RebuildSpotlightDimLayer();
-            }
-
-            NotifyPinCountChanged();
+            spotlightAdded = spec.Style == AnnotationStyle.Spotlight;
+            pinnedAdded = true;
         }
         else
         {
@@ -717,21 +868,27 @@ public partial class OverlayWindow : Window, IOverlayPresenter
             return;
         }
 
-        double canvasW = ActualWidth > 0 ? ActualWidth : SystemParameters.PrimaryScreenWidth;
-        double canvasH = ActualHeight > 0 ? ActualHeight : SystemParameters.PrimaryScreenHeight;
-
-        Geometry dimGeometry = new RectangleGeometry(new Rect(0, 0, canvasW, canvasH));
-        foreach (var item in activeSpotlights)
-        {
-            var shifted = new Rect(
+        var spotlightDipRects = activeSpotlights
+            .Select(item => new DipRect(
                 item.SpotlightDipRect.X + item.OffsetDipX,
                 item.SpotlightDipRect.Y + item.OffsetDipY,
                 item.SpotlightDipRect.Width,
-                item.SpotlightDipRect.Height);
+                item.SpotlightDipRect.Height))
+            .ToList();
+
+        DipRect canvas = GetCanvasDipBounds();
+        var cutouts = AnnotationGeometry.ComputeSpotlightCutouts(
+            spotlightDipRects,
+            GetApprovalSafeZoneDip(),
+            _activeApprovalCanvasDipRect);
+
+        Geometry dimGeometry = new RectangleGeometry(new Rect(0, 0, canvas.Width, canvas.Height));
+        foreach (DipRect cutout in cutouts)
+        {
             dimGeometry = new CombinedGeometry(
                 GeometryCombineMode.Exclude,
                 dimGeometry,
-                new RectangleGeometry(shifted, 8, 8));
+                new RectangleGeometry(new Rect(cutout.X, cutout.Y, cutout.Width, cutout.Height), 8, 8));
         }
 
         dimGeometry.Freeze();
@@ -870,10 +1027,16 @@ public partial class OverlayWindow : Window, IOverlayPresenter
 
     private Canvas BuildArrowVisual(AnnotationSpec spec, Color strokeColor)
     {
-        Point tip = PhysicalToCanvasDip(spec.PhysicalX, spec.PhysicalY);
-        Point tail = spec.FromPhysicalX.HasValue && spec.FromPhysicalY.HasValue
-            ? PhysicalToCanvasDip(spec.FromPhysicalX.Value, spec.FromPhysicalY.Value)
-            : new Point(Math.Max(24, tip.X - 90), Math.Max(24, tip.Y - 64));
+        Point tipPt = PhysicalToCanvasDip(spec.PhysicalX, spec.PhysicalY);
+        DipPoint? tailOpt = spec.FromPhysicalX.HasValue && spec.FromPhysicalY.HasValue
+            ? new DipPoint(
+                PhysicalToCanvasDip(spec.FromPhysicalX.Value, spec.FromPhysicalY.Value).X,
+                PhysicalToCanvasDip(spec.FromPhysicalX.Value, spec.FromPhysicalY.Value).Y)
+            : null;
+        ArrowLayout layout = AnnotationGeometry.ComputeArrowLayout(
+            new DipPoint(tipPt.X, tipPt.Y),
+            tailOpt,
+            GetCanvasDipBounds());
 
         var strokeBrush = new SolidColorBrush(strokeColor);
         strokeBrush.Freeze();
@@ -882,10 +1045,10 @@ public partial class OverlayWindow : Window, IOverlayPresenter
 
         var shaft = new Line
         {
-            X1 = tail.X,
-            Y1 = tail.Y,
-            X2 = tip.X,
-            Y2 = tip.Y,
+            X1 = layout.Tail.X,
+            Y1 = layout.Tail.Y,
+            X2 = layout.Tip.X,
+            Y2 = layout.Tip.Y,
             Stroke = strokeBrush,
             StrokeThickness = 3.0,
             StrokeStartLineCap = PenLineCap.Round,
@@ -894,26 +1057,21 @@ public partial class OverlayWindow : Window, IOverlayPresenter
         };
         container.Children.Add(shaft);
 
-        double angle = Math.Atan2(tip.Y - tail.Y, tip.X - tail.X);
-        const double headLen = 13.0;
-        const double headSpread = 0.45;
-        var p1 = new Point(
-            tip.X - headLen * Math.Cos(angle - headSpread),
-            tip.Y - headLen * Math.Sin(angle - headSpread));
-        var p2 = new Point(
-            tip.X - headLen * Math.Cos(angle + headSpread),
-            tip.Y - headLen * Math.Sin(angle + headSpread));
-
         var head = new Polygon
         {
-            Points = new PointCollection { tip, p1, p2 },
+            Points = new PointCollection
+            {
+                new Point(layout.Tip.X, layout.Tip.Y),
+                new Point(layout.HeadLeft.X, layout.HeadLeft.Y),
+                new Point(layout.HeadRight.X, layout.HeadRight.Y)
+            },
             Fill = strokeBrush
         };
         container.Children.Add(head);
 
         if (!string.IsNullOrWhiteSpace(spec.Label))
         {
-            PlaceBadgeNearPoint(container, spec.Label!, strokeColor, tail.X, tail.Y - 8, tail.Y + 10, spec.IsLightBackground);
+            PlaceBadgeNearPoint(container, spec.Label!, strokeColor, layout.Tail.X, layout.Tail.Y - 8, layout.Tail.Y + 10, spec.IsLightBackground);
         }
 
         return container;
@@ -998,19 +1156,17 @@ public partial class OverlayWindow : Window, IOverlayPresenter
         };
 
         card.Measure(new Size(320, 400));
-        double cardW = card.DesiredSize.Width;
-        double cardH = card.DesiredSize.Height;
-        double canvasW = ActualWidth > 0 ? ActualWidth : SystemParameters.PrimaryScreenWidth;
-        double canvasH = ActualHeight > 0 ? ActualHeight : SystemParameters.PrimaryScreenHeight;
+        DipRect cardRect = AnnotationGeometry.ComputeCalloutCardRect(
+            new DipRect(topLeft.X, topLeft.Y, width, height),
+            hasRegion,
+            card.DesiredSize.Width,
+            card.DesiredSize.Height,
+            GetCanvasDipBounds(),
+            GetApprovalSafeZoneDip(),
+            _activeApprovalCanvasDipRect);
 
-        double anchorRight = hasRegion ? topLeft.X + width + 12 : topLeft.X + 16;
-        double cardLeft = anchorRight + cardW + 12 <= canvasW
-            ? anchorRight
-            : Math.Max(12, topLeft.X - cardW - 12);
-        double cardTop = Math.Clamp(topLeft.Y, 12, Math.Max(12, canvasH - cardH - 56));
-
-        Canvas.SetLeft(card, cardLeft);
-        Canvas.SetTop(card, cardTop);
+        Canvas.SetLeft(card, cardRect.Left);
+        Canvas.SetTop(card, cardRect.Top);
         container.Children.Add(card);
 
         return container;
@@ -1073,13 +1229,18 @@ public partial class OverlayWindow : Window, IOverlayPresenter
         };
 
         note.Measure(new Size(maxNoteW, 420));
-        double noteW = note.DesiredSize.Width;
-        double noteH = note.DesiredSize.Height;
-        double canvasW = ActualWidth > 0 ? ActualWidth : SystemParameters.PrimaryScreenWidth;
-        double canvasH = ActualHeight > 0 ? ActualHeight : SystemParameters.PrimaryScreenHeight;
-
-        double noteLeft = Math.Clamp(anchor.X, 10, Math.Max(10, canvasW - noteW - 10));
-        double noteTop = Math.Clamp(anchor.Y, 10, Math.Max(10, canvasH - noteH - 56));
+        DipRect noteRect = AnnotationGeometry.PlaceFloatingCard(
+            anchor.X,
+            anchor.Y,
+            note.DesiredSize.Width,
+            note.DesiredSize.Height,
+            GetCanvasDipBounds(),
+            GetApprovalSafeZoneDip(),
+            _activeApprovalCanvasDipRect);
+        double noteW = noteRect.Width;
+        double noteH = noteRect.Height;
+        double noteLeft = noteRect.Left;
+        double noteTop = noteRect.Top;
 
         // Optional delicate curved leader line from target point (from_x, from_y) in the document to the margin note.
         if (spec.FromPhysicalX.HasValue && spec.FromPhysicalY.HasValue)
@@ -1172,21 +1333,18 @@ public partial class OverlayWindow : Window, IOverlayPresenter
         accentBrush.Freeze();
 
         var container = new Canvas { IsHitTestVisible = false };
-        double canvasW = ActualWidth > 0 ? ActualWidth : SystemParameters.PrimaryScreenWidth;
-        bool placeRight = (topLeft.X + width + 180) <= canvasW;
+        DipRect canvas = GetCanvasDipBounds();
+        BracketLayout layout = AnnotationGeometry.ComputeBracketLayout(
+            new DipRect(topLeft.X, topLeft.Y, width, height),
+            canvas);
 
-        double bracketX = placeRight ? topLeft.X + width + 6 : topLeft.X - 6;
-        double tickDir = placeRight ? -8 : 8;
-        double topY = topLeft.Y;
-        double botY = topLeft.Y + Math.Max(20, height);
-
-        var figure = new PathFigure { StartPoint = new Point(bracketX + tickDir, topY) };
+        var figure = new PathFigure { StartPoint = new Point(layout.TickEndX, layout.TopY) };
         figure.Segments.Add(new PolyLineSegment(
             new[]
             {
-                new Point(bracketX, topY),
-                new Point(bracketX, botY),
-                new Point(bracketX + tickDir, botY)
+                new Point(layout.BracketX, layout.TopY),
+                new Point(layout.BracketX, layout.BottomY),
+                new Point(layout.TickEndX, layout.BottomY)
             },
             isStroked: true));
 
@@ -1244,13 +1402,24 @@ public partial class OverlayWindow : Window, IOverlayPresenter
             caption.Measure(new Size(260, 260));
             double capW = caption.DesiredSize.Width;
             double capH = caption.DesiredSize.Height;
+            double preferredCapLeft = layout.PlaceOnRight
+                ? layout.BracketX + 8
+                : layout.BracketX - capW - 8;
+            double alternateCapLeft = layout.PlaceOnRight
+                ? layout.BracketX - capW - 8
+                : layout.BracketX + 8;
 
-            double capLeft = placeRight
-                ? Math.Min(canvasW - capW - 8, bracketX + 8)
-                : Math.Max(8, bracketX - capW - 8);
-            double capTop = Math.Max(8, (topY + botY - capH) / 2.0);
-            Canvas.SetLeft(caption, capLeft);
-            Canvas.SetTop(caption, capTop);
+            DipRect capRect = AnnotationGeometry.PlaceFloatingCard(
+                preferredCapLeft,
+                (layout.TopY + layout.BottomY - capH) / 2.0,
+                capW,
+                capH,
+                canvas,
+                GetApprovalSafeZoneDip(),
+                _activeApprovalCanvasDipRect,
+                alternateLeft: alternateCapLeft);
+            Canvas.SetLeft(caption, capRect.Left);
+            Canvas.SetTop(caption, capRect.Top);
             container.Children.Add(caption);
         }
 
@@ -1311,19 +1480,18 @@ public partial class OverlayWindow : Window, IOverlayPresenter
     {
         var badge = CreateLabelBadge(label, strokeColor, isLightBackground);
         badge.Measure(new Size(400, 100));
-        double badgeW = badge.DesiredSize.Width;
-        double badgeH = badge.DesiredSize.Height;
+        DipRect badgeRect = AnnotationGeometry.ComputeBadgeRect(
+            preferredLeft,
+            aboveAnchorY,
+            belowAnchorY,
+            badge.DesiredSize.Width,
+            badge.DesiredSize.Height,
+            GetCanvasDipBounds(),
+            GetApprovalSafeZoneDip(),
+            _activeApprovalCanvasDipRect);
 
-        double maxW = ActualWidth > 0 ? ActualWidth : SystemParameters.PrimaryScreenWidth;
-        double badgeLeft = Math.Clamp(preferredLeft, 8, Math.Max(8, maxW - badgeW - 8));
-        double badgeTop = aboveAnchorY - badgeH;
-        if (badgeTop < 8)
-        {
-            badgeTop = belowAnchorY;
-        }
-
-        Canvas.SetLeft(badge, badgeLeft);
-        Canvas.SetTop(badge, badgeTop);
+        Canvas.SetLeft(badge, badgeRect.Left);
+        Canvas.SetTop(badge, badgeRect.Top);
         container.Children.Add(badge);
     }
 

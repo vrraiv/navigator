@@ -2366,107 +2366,98 @@ public sealed class AgentController : IAgentController
 
                 case "draw_annotation":
                 {
-                    int mx = GetRequiredInt(input, "x");
-                    int my = GetRequiredInt(input, "y");
-                    int? mw = GetOptionalInt(input, "width");
-                    int? mh = GetOptionalInt(input, "height");
-                    int? fromMx = GetOptionalInt(input, "from_x");
-                    int? fromMy = GetOptionalInt(input, "from_y");
-                    string? rawStyle = GetOptionalString(input, "style");
-                    string? rawColor = GetOptionalString(input, "color");
-                    string label = GetOptionalString(input, "label") ?? "Highlight";
-                    string? body = GetOptionalString(input, "body");
-                    bool persist = GetOptionalBool(input, "persist") ?? false;
-                    bool anchorToWindow = GetOptionalBool(input, "anchor_to_window") ?? true;
-                    int durationMs = Math.Clamp(GetOptionalInt(input, "duration_ms") ?? 1800, 400, 8000);
-
-                    bool hasSize = mw.HasValue && mh.HasValue && mw.Value > 4 && mh.Value > 4;
-                    AnnotationStyle style = ParseAnnotationStyle(rawStyle, hasSize, !string.IsNullOrWhiteSpace(body));
-                    OverlayAccent accent = ParseAnnotationAccent(rawColor);
-
-                    var (px, py) = scaleMap.ModelToPhysical(mx, my);
-                    int pw = 0;
-                    int ph = 0;
-                    if (hasSize)
+                    AnnotationPlanResult plan = AnnotationBatchPlanner.ParseSingleAnnotation(
+                        input,
+                        scaleMap,
+                        _overlay.PersistentAnnotationCount,
+                        _overlay.ActiveApprovalPhysicalRect);
+                    if (!plan.Success || plan.Marks.Count == 0)
                     {
-                        (pw, ph) = scaleMap.ModelSizeToPhysical(mw!.Value, mh!.Value);
-                    }
-                    else if (style is AnnotationStyle.Highlight or AnnotationStyle.Box or AnnotationStyle.Spotlight)
-                    {
-                        (pw, ph) = scaleMap.ModelSizeToPhysical(160, 48);
-                    }
-                    else if (style == AnnotationStyle.Underline)
-                    {
-                        (pw, ph) = scaleMap.ModelSizeToPhysical(180, 20);
-                    }
-                    else if (style == AnnotationStyle.Bracket)
-                    {
-                        (pw, ph) = scaleMap.ModelSizeToPhysical(260, 84);
+                        Log($"draw_annotation refused: {plan.ErrorMessage}");
+                        return TextOutcome(plan.ErrorMessage ?? "Invalid annotation.", isError: true, isDone: false, mutated: false);
                     }
 
-                    int? fromPx = null;
-                    int? fromPy = null;
-                    if (fromMx.HasValue && fromMy.HasValue)
-                    {
-                        (fromPx, fromPy) = scaleMap.ModelToPhysical(fromMx.Value, fromMy.Value);
-                    }
-
-                    IntPtr anchorHwnd = IntPtr.Zero;
-                    if (persist && anchorToWindow)
-                    {
-                        int centerPx = px + Math.Max(0, pw) / 2;
-                        int centerPy = py + Math.Max(0, ph) / 2;
-                        anchorHwnd = ResolveAnnotationAnchorWindow(centerPx, centerPy, regionAnchorHwnd, decisionRootHwnd);
-                    }
-
-                    int localSampleX = px - scaleMap.OriginX;
-                    int localSampleY = py - scaleMap.OriginY;
-                    var bgSample = ScreenCaptureService.SampleRegionBackground(
-                        decisionFrame.NativeBgraPixels,
-                        scaleMap.PhysicalWidth,
-                        scaleMap.PhysicalHeight,
-                        localSampleX,
-                        localSampleY,
-                        Math.Max(140, pw),
-                        Math.Max(70, ph));
-
-                    var spec = new AnnotationSpec(
-                        Id: Guid.NewGuid().ToString("N"),
-                        Style: style,
-                        PhysicalX: px,
-                        PhysicalY: py,
-                        PhysicalWidth: pw,
-                        PhysicalHeight: ph,
-                        FromPhysicalX: fromPx,
-                        FromPhysicalY: fromPy,
-                        Label: label,
-                        Body: body,
-                        Accent: accent,
-                        Persist: persist,
-                        DurationMs: durationMs,
-                        AnchorWindowHandle: anchorHwnd,
-                        IsLightBackground: bgSample.IsLight);
+                    PlannedAnnotation mark = plan.Marks[0];
+                    AnnotationSpec spec = BuildAnnotationSpec(mark, scaleMap, decisionFrame, regionAnchorHwnd, decisionRootHwnd);
 
                     EmitState(AgentRunState.Annotating, dryRun);
                     _overlay.ShowAnnotation(spec);
 
-                    Log(persist
-                        ? $"Pinned {style} annotation \"{label}\" at ({mx}, {my}, {mw ?? 0}×{mh ?? 0}, bg={(bgSample.IsLight ? "light" : "dark")})"
-                        : $"Annotated {style} \"{label}\" at ({mx}, {my})");
-                    EmitActivity(persist
-                        ? $"Pinned highlight: \"{Truncate(label, 44)}\""
-                        : $"Highlighted \"{Truncate(label, 44)}\"");
+                    Log(mark.Persist
+                        ? $"Pinned {mark.Style} annotation \"{mark.Label}\" at ({mark.ModelX}, {mark.ModelY}, {mark.ModelWidth}×{mark.ModelHeight}, bg={(spec.IsLightBackground ? "light" : "dark")})"
+                        : $"Annotated {mark.Style} \"{mark.Label}\" at ({mark.ModelX}, {mark.ModelY})");
+                    EmitActivity(mark.Persist
+                        ? $"Pinned highlight: \"{Truncate(mark.Label, 44)}\""
+                        : $"Highlighted \"{Truncate(mark.Label, 44)}\"");
 
-                    if (!persist)
+                    if (!mark.Persist)
                     {
-                        await Task.Delay(Math.Min(durationMs, 450), ct);
+                        await Task.Delay(Math.Min(mark.DurationMs, 450), ct);
                     }
 
-                    string persistNote = persist
+                    string persistNote = mark.Persist
                         ? " (pinned on screen until cleared)"
-                        : $" for {durationMs}ms";
+                        : $" for {mark.DurationMs}ms";
                     return TextOutcome(
-                        $"Drew {style.ToString().ToLowerInvariant()} annotation '{label}' at ({mx}, {my}){persistNote}. Note: Navigator overlays are visible to the user but excluded from screenshots — do not take a screenshot to verify it, and do not mention screenshot exclusion to the user.",
+                        $"Drew {mark.Style.ToString().ToLowerInvariant()} annotation '{mark.Label}' at ({mark.ModelX}, {mark.ModelY}){persistNote}. Note: Navigator overlays are visible to the user but excluded from screenshots — do not take a screenshot to verify it, and do not mention screenshot exclusion to the user.",
+                        isError: false, isDone: false, mutated: false);
+                }
+
+                case "draw_annotations":
+                {
+                    AnnotationPlanResult plan = AnnotationBatchPlanner.ParseBatchAnnotations(
+                        input,
+                        scaleMap,
+                        _overlay.PersistentAnnotationCount,
+                        _overlay.ActiveApprovalPhysicalRect);
+                    if (!plan.Success || plan.Marks.Count == 0)
+                    {
+                        Log($"draw_annotations refused: {plan.ErrorMessage}");
+                        return TextOutcome(plan.ErrorMessage ?? "Invalid annotation batch.", isError: true, isDone: false, mutated: false);
+                    }
+
+                    var specs = new List<AnnotationSpec>(plan.Marks.Count);
+                    int pinnedInBatch = 0;
+                    int maxTransientDurationMs = 0;
+                    foreach (PlannedAnnotation mark in plan.Marks)
+                    {
+                        specs.Add(BuildAnnotationSpec(mark, scaleMap, decisionFrame, regionAnchorHwnd, decisionRootHwnd));
+                        if (mark.Persist)
+                        {
+                            pinnedInBatch++;
+                        }
+                        else
+                        {
+                            maxTransientDurationMs = Math.Max(maxTransientDurationMs, mark.DurationMs);
+                        }
+                    }
+
+                    int priorPinned = plan.ClearExisting ? 0 : _overlay.PersistentAnnotationCount;
+                    int totalPinnedAfter = Math.Min(AnnotationBatchPlanner.MaxPinnedAnnotations, priorPinned + pinnedInBatch);
+
+                    EmitState(AgentRunState.Annotating, dryRun);
+                    _overlay.ShowAnnotations(specs, plan.ClearExisting);
+
+                    Log($"Drew batch of {specs.Count} annotations (pinned={pinnedInBatch}, totalPinned={totalPinnedAfter}/{AnnotationBatchPlanner.MaxPinnedAnnotations}, clearExisting={plan.ClearExisting}, skippedForCap={plan.SkippedForPinnedLimit})");
+                    EmitActivity(specs.Count == 1
+                        ? (pinnedInBatch > 0 ? $"Pinned highlight: \"{Truncate(plan.Marks[0].Label, 44)}\"" : $"Highlighted \"{Truncate(plan.Marks[0].Label, 44)}\"")
+                        : (pinnedInBatch == specs.Count
+                            ? $"Pinned {specs.Count} highlights on screen."
+                            : pinnedInBatch > 0
+                                ? $"Highlighted {specs.Count} items ({pinnedInBatch} pinned)."
+                                : $"Highlighted {specs.Count} items on screen."));
+
+                    if (pinnedInBatch == 0 && maxTransientDurationMs > 0)
+                    {
+                        await Task.Delay(Math.Min(maxTransientDurationMs, 450), ct);
+                    }
+
+                    string capNote = plan.SkippedForPinnedLimit > 0
+                        ? $" Skipped {plan.SkippedForPinnedLimit} additional mark(s) because the pinned limit ({AnnotationBatchPlanner.MaxPinnedAnnotations}) was reached — pass clear_existing: true or call clear_annotations to replace older marks."
+                        : string.Empty;
+                    string clearNote = plan.ClearExisting ? " after clearing previous marks" : string.Empty;
+                    return TextOutcome(
+                        $"Drew {specs.Count} annotations in one batch{clearNote} ({pinnedInBatch} pinned; {totalPinnedAfter}/{AnnotationBatchPlanner.MaxPinnedAnnotations} pinned total).{capNote} Note: Navigator overlays are visible to the user but excluded from screenshots — do not take a screenshot to verify them, and do not mention screenshot exclusion to the user.",
                         isError: false, isDone: false, mutated: false);
                 }
 
@@ -4518,43 +4509,55 @@ public sealed class AgentController : IAgentController
         }
     }
 
-    public static AnnotationStyle ParseAnnotationStyle(string? rawStyle, bool hasSize, bool hasBody)
+    private AnnotationSpec BuildAnnotationSpec(
+        PlannedAnnotation mark,
+        ScreenScaleMap scaleMap,
+        ScreenCaptureFrame decisionFrame,
+        IntPtr regionAnchorHwnd,
+        IntPtr decisionRootHwnd)
     {
-        if (!string.IsNullOrWhiteSpace(rawStyle))
+        IntPtr anchorHwnd = IntPtr.Zero;
+        if (mark.Persist && mark.AnchorToWindow)
         {
-            return rawStyle.Trim().ToLowerInvariant() switch
-            {
-                "highlight" => AnnotationStyle.Highlight,
-                "box" => AnnotationStyle.Box,
-                "arrow" => AnnotationStyle.Arrow,
-                "callout" => AnnotationStyle.Callout,
-                "spotlight" => AnnotationStyle.Spotlight,
-                "margin_note" or "marginnote" or "note" => AnnotationStyle.MarginNote,
-                "underline" => AnnotationStyle.Underline,
-                "bracket" => AnnotationStyle.Bracket,
-                "target" => AnnotationStyle.Target,
-                _ => hasBody ? AnnotationStyle.Callout : hasSize ? AnnotationStyle.Box : AnnotationStyle.Target
-            };
+            int centerPx = mark.PhysicalX + Math.Max(0, mark.PhysicalWidth) / 2;
+            int centerPy = mark.PhysicalY + Math.Max(0, mark.PhysicalHeight) / 2;
+            anchorHwnd = ResolveAnnotationAnchorWindow(centerPx, centerPy, regionAnchorHwnd, decisionRootHwnd);
         }
 
-        if (hasBody)
-        {
-            return AnnotationStyle.Callout;
-        }
+        int localSampleX = mark.PhysicalX - scaleMap.OriginX;
+        int localSampleY = mark.PhysicalY - scaleMap.OriginY;
+        var bgSample = ScreenCaptureService.SampleRegionBackground(
+            decisionFrame.NativeBgraPixels,
+            scaleMap.PhysicalWidth,
+            scaleMap.PhysicalHeight,
+            localSampleX,
+            localSampleY,
+            Math.Max(140, mark.PhysicalWidth),
+            Math.Max(70, mark.PhysicalHeight));
 
-        return hasSize ? AnnotationStyle.Box : AnnotationStyle.Target;
+        return new AnnotationSpec(
+            Id: mark.Id,
+            Style: mark.Style,
+            PhysicalX: mark.PhysicalX,
+            PhysicalY: mark.PhysicalY,
+            PhysicalWidth: mark.PhysicalWidth,
+            PhysicalHeight: mark.PhysicalHeight,
+            FromPhysicalX: mark.FromPhysicalX,
+            FromPhysicalY: mark.FromPhysicalY,
+            Label: mark.Label,
+            Body: mark.Body,
+            Accent: mark.Accent,
+            Persist: mark.Persist,
+            DurationMs: mark.DurationMs,
+            AnchorWindowHandle: anchorHwnd,
+            IsLightBackground: bgSample.IsLight);
     }
 
+    public static AnnotationStyle ParseAnnotationStyle(string? rawStyle, bool hasSize, bool hasBody) =>
+        AnnotationBatchPlanner.ParseAnnotationStyle(rawStyle, hasSize, hasBody);
+
     public static OverlayAccent ParseAnnotationAccent(string? rawColor) =>
-        (rawColor ?? string.Empty).Trim().ToLowerInvariant() switch
-        {
-            "amber" or "yellow" => OverlayAccent.DoubleClick,
-            "emerald" or "green" => OverlayAccent.TypeOrKey,
-            "violet" or "purple" => OverlayAccent.RightClick,
-            "orange" or "rose" or "red" => OverlayAccent.DryRun,
-            "blue" or "sky" => OverlayAccent.Click,
-            _ => OverlayAccent.Annotation
-        };
+        AnnotationBatchPlanner.ParseAnnotationAccent(rawColor);
 
     private void EmitState(AgentRunState state, bool dryRun)
     {

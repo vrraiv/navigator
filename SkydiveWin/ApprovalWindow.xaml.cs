@@ -74,6 +74,7 @@ public partial class ApprovalWindow : Window
     }
 
     public Task<ApprovalDecision> DecisionTask => _tcs.Task;
+    public event Action<Rect?, PhysicalRect?>? BoundsChanged;
 
     protected override void OnSourceInitialized(EventArgs e)
     {
@@ -160,6 +161,24 @@ public partial class ApprovalWindow : Window
         var workArea = SystemParameters.WorkArea;
         Left = Math.Max(workArea.Left + 16, workArea.Right - ActualWidth - 20);
         Top = Math.Max(workArea.Top + 16, workArea.Bottom - ActualHeight - 76);
+        NotifyBoundsChanged();
+    }
+
+    private void NotifyBoundsChanged()
+    {
+        if (ActualWidth <= 0 || ActualHeight <= 0)
+        {
+            return;
+        }
+
+        var dipRect = new Rect(Left, Top, ActualWidth, ActualHeight);
+        PhysicalRect? physRect = null;
+        if (_hwnd != IntPtr.Zero && NativeMethods.GetWindowRect(_hwnd, out var wr) && wr.Width > 0 && wr.Height > 0)
+        {
+            physRect = new PhysicalRect(wr.Left, wr.Top, wr.Width, wr.Height);
+        }
+
+        BoundsChanged?.Invoke(dipRect, physRect);
     }
 
     private void BringAboveOverlay()
@@ -240,6 +259,7 @@ public partial class ApprovalWindow : Window
     private void OnClosed(object? sender, EventArgs e)
     {
         _countdownTimer.Stop();
+        BoundsChanged?.Invoke(null, null);
         _tcs.TrySetResult(new ApprovalDecision(false, "Approval card closed"));
     }
 }

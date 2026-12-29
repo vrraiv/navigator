@@ -9,10 +9,12 @@ namespace SkydiveWin.Services;
 public sealed class OverlayApprovalService : IApprovalService
 {
     private readonly KillSwitchService _killSwitch;
+    private readonly OverlayWindow? _overlayWindow;
 
-    public OverlayApprovalService(KillSwitchService killSwitch)
+    public OverlayApprovalService(KillSwitchService killSwitch, OverlayWindow? overlayWindow = null)
     {
         _killSwitch = killSwitch;
+        _overlayWindow = overlayWindow;
     }
 
     public async Task<ApprovalDecision> RequestApprovalAsync(
@@ -22,9 +24,18 @@ public sealed class OverlayApprovalService : IApprovalService
         cancellationToken.ThrowIfCancellationRequested();
 
         ApprovalWindow? window = null;
+        void OnBoundsChanged(Rect? dipRect, PhysicalRect? physRect)
+        {
+            _overlayWindow?.SetActiveApprovalRect(dipRect, physRect);
+        }
+
         await Application.Current.Dispatcher.InvokeAsync(() =>
         {
             window = new ApprovalWindow(request);
+            if (_overlayWindow is not null)
+            {
+                window.BoundsChanged += OnBoundsChanged;
+            }
             window.Show();
         });
 
@@ -63,6 +74,11 @@ public sealed class OverlayApprovalService : IApprovalService
         }
         finally
         {
+            if (_overlayWindow is not null)
+            {
+                window.BoundsChanged -= OnBoundsChanged;
+                _overlayWindow.SetActiveApprovalRect(null, null);
+            }
             _killSwitch.SetApprovalListening(false);
             _killSwitch.ApprovalDecisionKeyPressed -= OnApprovalChord;
         }

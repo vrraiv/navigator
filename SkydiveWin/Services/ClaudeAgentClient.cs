@@ -911,7 +911,7 @@ public sealed class ClaudeAgentClient : IDisposable
                - Typing, clicking OK or pressing keys such as `Enter` in a terminal, the Run dialog or a window running as administrator asks the user for approval first, so prefer the PowerShell tools above for commands. Leave `commit` at `"none"` (and do not include trailing line breaks) whenever the user only asks to type, enter, or draft text without running or submitting it. Only pass `commit: "enter"` when the user explicitly asked to run or submit the command (sending it in one call so the user approves the exact text once).
             5. VISUAL ANNOTATIONS, OVERLAY VISIBILITY & SELECTED AREAS:
                - Call `screenshot` if a screenshot was omitted as unchanged and you explicitly need a fresh image.
-               - Use `draw_annotation` when asked to highlight, underline, bracket, point out, spotlight, or place click-through `margin_note` explanations on screen (documents, papers, tables, charts, images, UI controls) without clicking. Set `persist: true` so annotations stay pinned on screen (tracking window movement) until the user clears them. For static text/margin notes over a PDF or article, prefer `style: "margin_note"` with optional `(from_x, from_y)` pointing to the equation or sentence — it renders with paper-adaptive ink styling and zero window chrome! Call `clear_annotations` when asked to remove pinned highlights.
+               - Use `draw_annotations` (preferred whenever placing 2 or more marks — e.g. explaining a page, labeling a chart/form, or highlighting several terms) to draw up to 12 click-through highlights, underlines, brackets, arrows, spotlights, callouts, or paper-adaptive `margin_note` callouts in ONE turn (up to 24 pinned total; pass `clear_existing: true` to replace older marks). Use `draw_annotation` for a single quick mark. Set `persist: true` (the default for `draw_annotations`) so marks stay pinned and track window movement until cleared. For static text/margin notes over a PDF or article, prefer `style: "margin_note"` with optional `(from_x, from_y)` pointing to the equation or sentence — it renders with paper-adaptive ink styling and zero window chrome! Call `clear_annotations` when asked to remove pinned highlights.
                - IMPORTANT — OVERLAY VISIBILITY IN SCREENSHOTS: All Navigator onscreen artifacts (`render_artifact`) and annotations (`draw_annotation`) are intentionally excluded from screen captures so they never obstruct your view of the user's apps. They ARE live and visible on the user's display! NEVER call `screenshot` to check if an artifact or annotation appeared, NEVER re-render just because it is not visible in a screenshot, NEVER tell the user it failed to show when the tool reported success, and do not mention screenshot exclusion in your final summary to the user.
                - When the user selected a specific screen area, you also receive a crisp high-resolution crop of that region with its full-screen coordinate bounds — use it to read fine details and place annotations accurately in full-screen {dims} coordinates.
             {artifactGuidance}6. Call `done` with a concise, plain-English summary (no internal tool names, pixel coordinates, or technical IDs) as soon as the user's instruction is satisfied, or set `needs_user_action: true` (with optional highlight bounds/element) whenever the user must sign in, solve a CAPTCHA/2FA prompt, or enter passwords/payment details before continuing.
@@ -1066,34 +1066,34 @@ public sealed class ClaudeAgentClient : IDisposable
 
             CreateTool(
                 "draw_annotation",
-                $"Draw a click-through, paper-adaptive visual highlight, underline, bracket, box, arrow, spotlight cutout, callout card, or chromeless margin_note on the user's screen in {dims} space without injecting mouse or keyboard input. Set persist=true so annotations stay pinned on screen until dismissed. Note: overlays are intentionally hidden from screenshots (capture-excluded) — trust the tool result; do not take a screenshot to verify visibility.",
+                $"Draw a single click-through, paper-adaptive visual highlight, underline, bracket, box, arrow, spotlight cutout, callout card, or chromeless margin_note on the user's screen in {dims} space without injecting mouse or keyboard input. For 2 or more marks, prefer draw_annotations to place them all in one turn. Set persist=true so annotations stay pinned on screen until dismissed. Note: overlays are intentionally hidden from screenshots (capture-excluded) — trust the tool result; do not take a screenshot to verify visibility.",
+                BuildAnnotationMarkProperties(dims),
+                required: ["x", "y", "label"]),
+
+            CreateTool(
+                "draw_annotations",
+                $"Draw up to {AnnotationBatchPlanner.MaxMarksPerCall} click-through, paper-adaptive visual marks (highlights, underlines, brackets, boxes, arrows, spotlights, callouts, or chromeless margin_notes) in ONE call in {dims} space without injecting mouse or keyboard input. Use this whenever explaining a page or placing 2+ marks so all marks appear together in a single turn (max {AnnotationBatchPlanner.MaxPinnedAnnotations} pinned marks total). Marks default to persist=true unless overridden. Note: overlays are intentionally hidden from screenshots (capture-excluded) — trust the tool result; do not take a screenshot to verify visibility.",
                 new JsonObject
                 {
-                    ["x"] = IntProp($"X coordinate (top-left for box/highlight/underline/bracket/spotlight/callout/margin_note, or tip point for target/arrow) in {dims} space."),
-                    ["y"] = IntProp($"Y coordinate (top-left for box/highlight/underline/bracket/spotlight/callout/margin_note, or tip point for target/arrow) in {dims} space."),
-                    ["width"] = IntProp($"Optional region width in {dims} space (recommended for box, highlight, underline, bracket, spotlight, callout, margin_note)."),
-                    ["height"] = IntProp($"Optional region height in {dims} space (recommended for box, highlight, underline, bracket, spotlight, callout)."),
-                    ["from_x"] = IntProp($"Optional source/target point X coordinate in {dims} space (arrow tail for style='arrow', or document anchor point for curved leader line on style='margin_note')."),
-                    ["from_y"] = IntProp($"Optional source/target point Y coordinate in {dims} space (arrow tail for style='arrow', or document anchor point for curved leader line on style='margin_note')."),
-                    ["style"] = new JsonObject
+                    ["marks"] = new JsonObject
                     {
-                        ["type"] = "string",
-                        ["enum"] = new JsonArray("target", "box", "highlight", "arrow", "callout", "spotlight", "margin_note", "underline", "bracket"),
-                        ["description"] = "Visual style: 'margin_note' (chromeless click-through paper-adaptive margin note with accent bar & optional curved pointer from from_x/from_y), 'underline' (clean highlighter underline), 'bracket' (editorial margin bracket beside a paragraph/equation), 'highlight' (translucent wash), 'box' (outline), 'arrow' (pointer from from_x/from_y to x/y), 'callout' (floating summary card), 'spotlight' (dim outside region), or 'target' (ring)."
+                        ["type"] = "array",
+                        ["minItems"] = 1,
+                        ["maxItems"] = AnnotationBatchPlanner.MaxMarksPerCall,
+                        ["description"] = $"Ordered list of 1 to {AnnotationBatchPlanner.MaxMarksPerCall} marks to draw in one turn.",
+                        ["items"] = new JsonObject
+                        {
+                            ["type"] = "object",
+                            ["properties"] = BuildAnnotationMarkProperties(dims),
+                            ["required"] = new JsonArray("x", "y")
+                        }
                     },
-                    ["color"] = new JsonObject
-                    {
-                        ["type"] = "string",
-                        ["enum"] = new JsonArray("cyan", "amber", "emerald", "violet", "orange"),
-                        ["description"] = "Optional highlight accent color (default 'cyan')."
-                    },
-                    ["label"] = StringProp("Short title or label displayed with the annotation."),
-                    ["body"] = StringProp("Optional plain-English explanation or summary shown inside a 'margin_note', 'callout', or 'bracket'."),
-                    ["persist"] = BoolProp("If true, pins this annotation on screen (tracking window movement) until the user clicks Clear or presses Ctrl+Shift+C."),
-                    ["anchor_to_window"] = BoolProp("When persist=true, anchors the annotation to the active window so it moves/hides with it (default true)."),
-                    ["duration_ms"] = IntProp("Display duration in milliseconds when persist=false (default 1800).")
+                    ["clear_existing"] = BoolProp("If true, clears previously pinned annotations before drawing this batch (default false)."),
+                    ["persist"] = BoolProp("Default persist value for marks in this batch that omit persist (default true)."),
+                    ["anchor_to_window"] = BoolProp("Default anchor_to_window value for pinned marks in this batch (default true)."),
+                    ["duration_ms"] = IntProp("Default display duration in milliseconds for non-pinned marks (default 1800).")
                 },
-                required: ["x", "y", "label"]),
+                required: ["marks"]),
 
             CreateTool(
                 "clear_annotations",
@@ -1296,6 +1296,33 @@ public sealed class ClaudeAgentClient : IDisposable
 
         return tools;
     }
+
+    private static JsonObject BuildAnnotationMarkProperties(string dims) => new()
+    {
+        ["x"] = IntProp($"X coordinate (top-left for box/highlight/underline/bracket/spotlight/callout/margin_note, or tip point for target/arrow) in {dims} space."),
+        ["y"] = IntProp($"Y coordinate (top-left for box/highlight/underline/bracket/spotlight/callout/margin_note, or tip point for target/arrow) in {dims} space."),
+        ["width"] = IntProp($"Optional region width in {dims} space (recommended for box, highlight, underline, bracket, spotlight, callout, margin_note)."),
+        ["height"] = IntProp($"Optional region height in {dims} space (recommended for box, highlight, underline, bracket, spotlight, callout)."),
+        ["from_x"] = IntProp($"Optional source/target point X coordinate in {dims} space (arrow tail for style='arrow', or document anchor point for curved leader line on style='margin_note')."),
+        ["from_y"] = IntProp($"Optional source/target point Y coordinate in {dims} space (arrow tail for style='arrow', or document anchor point for curved leader line on style='margin_note')."),
+        ["style"] = new JsonObject
+        {
+            ["type"] = "string",
+            ["enum"] = new JsonArray("target", "box", "highlight", "arrow", "callout", "spotlight", "margin_note", "underline", "bracket"),
+            ["description"] = "Visual style: 'margin_note' (chromeless click-through paper-adaptive margin note with accent bar & optional curved pointer from from_x/from_y), 'underline' (clean highlighter underline), 'bracket' (editorial margin bracket beside a paragraph/equation), 'highlight' (translucent wash), 'box' (outline), 'arrow' (pointer from from_x/from_y to x/y), 'callout' (floating summary card), 'spotlight' (dim outside region), or 'target' (ring)."
+        },
+        ["color"] = new JsonObject
+        {
+            ["type"] = "string",
+            ["enum"] = new JsonArray("cyan", "amber", "emerald", "violet", "orange"),
+            ["description"] = "Optional highlight accent color (default 'cyan')."
+        },
+        ["label"] = StringProp("Short title or label displayed with the annotation."),
+        ["body"] = StringProp("Optional plain-English explanation or summary shown inside a 'margin_note', 'callout', or 'bracket'."),
+        ["persist"] = BoolProp("If true, pins this annotation on screen (tracking window movement) until the user clears overlays."),
+        ["anchor_to_window"] = BoolProp("When persist=true, anchors the annotation to the active window so it moves/hides with it (default true)."),
+        ["duration_ms"] = IntProp("Display duration in milliseconds when persist=false (default 1800).")
+    };
 
     /// <summary>
     /// Clones conversation history strictly append-only (no rewriting of earlier turns) so Claude 5.x
