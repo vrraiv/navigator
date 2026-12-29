@@ -12,7 +12,11 @@ public enum AnnotationStyle
     Spotlight,
     MarginNote,
     Underline,
-    Bracket
+    Bracket,
+    Polyline,
+    Freehand,
+    Step,
+    Connector
 }
 
 /// <summary>
@@ -36,7 +40,19 @@ public sealed record AnnotationSpec(
     int DurationMs,
     IntPtr AnchorWindowHandle,
     bool IsLightBackground = false,
-    bool IsSystemOwned = false);
+    bool IsSystemOwned = false,
+    string? ClientId = null,
+    int? StepNumber = null,
+    IReadOnlyList<PhysicalPoint>? PhysicalPoints = null,
+    bool Closed = false,
+    bool ArrowEnd = false,
+    bool Dashed = false,
+    bool Curved = true,
+    string? FromMarkClientId = null,
+    string? ToMarkClientId = null,
+    PhysicalRect? ConnectorFromBounds = null,
+    PhysicalRect? ConnectorToBounds = null,
+    IReadOnlyList<PhysicalRect>? SpotlightCutouts = null);
 
 /// <summary>
 /// Represents a user-selected screen region captured fresh on turn 1 for focused visual queries.

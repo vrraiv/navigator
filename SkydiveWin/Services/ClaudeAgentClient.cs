@@ -911,7 +911,7 @@ public sealed class ClaudeAgentClient : IDisposable
                - Typing, clicking OK or pressing keys such as `Enter` in a terminal, the Run dialog or a window running as administrator asks the user for approval first, so prefer the PowerShell tools above for commands. Leave `commit` at `"none"` (and do not include trailing line breaks) whenever the user only asks to type, enter, or draft text without running or submitting it. Only pass `commit: "enter"` when the user explicitly asked to run or submit the command (sending it in one call so the user approves the exact text once).
             5. VISUAL ANNOTATIONS, OVERLAY VISIBILITY & SELECTED AREAS:
                - Call `screenshot` if a screenshot was omitted as unchanged and you explicitly need a fresh image.
-               - Use `draw_annotations` (preferred whenever placing 2 or more marks — e.g. explaining a page, labeling a chart/form, or highlighting several terms) to draw up to 12 click-through highlights, underlines, brackets, arrows, spotlights, callouts, or paper-adaptive `margin_note` callouts in ONE turn (up to 24 pinned total; pass `clear_existing: true` to replace older marks). Use `draw_annotation` for a single quick mark. Set `persist: true` (the default for `draw_annotations`) so marks stay pinned and track window movement until cleared. For static text/margin notes over a PDF or article, prefer `style: "margin_note"` with optional `(from_x, from_y)` pointing to the equation or sentence — it renders with paper-adaptive ink styling and zero window chrome! Call `clear_annotations` when asked to remove pinned highlights.
+               - Use `draw_annotations` (preferred whenever placing 2 or more marks — e.g. explaining a page, labeling a chart/form, showing numbered steps, linking related parts, or highlighting several terms) to draw up to 12 click-through highlights, underlines, brackets, arrows, spotlights (with single or multiple `cutouts`), callouts, paper-adaptive `margin_note` callouts, `polyline`/`freehand` paths (`points`), numbered `step` badges (or `step: 1..99` on any mark), and `connector` links (`from_mark`/`to_mark` referencing mark `id`s) in ONE turn (up to 24 pinned total; pass `clear_existing: true` to replace older marks). Use `draw_annotation` for a single quick mark. Set `persist: true` (the default for `draw_annotations`) so marks stay pinned and track window movement until cleared. For static text/margin notes over a PDF or article, prefer `style: "margin_note"` with optional `(from_x, from_y)` pointing to the equation or sentence — it renders with paper-adaptive ink styling and zero window chrome! Call `clear_annotations` when asked to remove pinned highlights.
                - IMPORTANT — OVERLAY VISIBILITY IN SCREENSHOTS: All Navigator onscreen artifacts (`render_artifact`) and annotations (`draw_annotation`) are intentionally excluded from screen captures so they never obstruct your view of the user's apps. They ARE live and visible on the user's display! NEVER call `screenshot` to check if an artifact or annotation appeared, NEVER re-render just because it is not visible in a screenshot, NEVER tell the user it failed to show when the tool reported success, and do not mention screenshot exclusion in your final summary to the user.
                - When the user selected a specific screen area, you also receive a crisp high-resolution crop of that region with its full-screen coordinate bounds — use it to read fine details and place annotations accurately in full-screen {dims} coordinates.
             {artifactGuidance}6. Call `done` with a concise, plain-English summary (no internal tool names, pixel coordinates, or technical IDs) as soon as the user's instruction is satisfied, or set `needs_user_action: true` (with optional highlight bounds/element) whenever the user must sign in, solve a CAPTCHA/2FA prompt, or enter passwords/payment details before continuing.
@@ -1066,13 +1066,13 @@ public sealed class ClaudeAgentClient : IDisposable
 
             CreateTool(
                 "draw_annotation",
-                $"Draw a single click-through, paper-adaptive visual highlight, underline, bracket, box, arrow, spotlight cutout, callout card, or chromeless margin_note on the user's screen in {dims} space without injecting mouse or keyboard input. For 2 or more marks, prefer draw_annotations to place them all in one turn. Set persist=true so annotations stay pinned on screen until dismissed. Note: overlays are intentionally hidden from screenshots (capture-excluded) — trust the tool result; do not take a screenshot to verify visibility.",
+                $"Draw a single click-through, paper-adaptive visual mark (highlight, underline, bracket, box, arrow, spotlight with one or more cutouts, callout card, chromeless margin_note, polyline/freehand path, numbered step badge, or connector) on the user's screen in {dims} space without injecting mouse or keyboard input. For 2 or more marks, prefer draw_annotations to place them all in one turn. Set persist=true so annotations stay pinned on screen until dismissed. Note: overlays are intentionally hidden from screenshots (capture-excluded) — trust the tool result; do not take a screenshot to verify visibility.",
                 BuildAnnotationMarkProperties(dims),
-                required: ["x", "y", "label"]),
+                required: []),
 
             CreateTool(
                 "draw_annotations",
-                $"Draw up to {AnnotationBatchPlanner.MaxMarksPerCall} click-through, paper-adaptive visual marks (highlights, underlines, brackets, boxes, arrows, spotlights, callouts, or chromeless margin_notes) in ONE call in {dims} space without injecting mouse or keyboard input. Use this whenever explaining a page or placing 2+ marks so all marks appear together in a single turn (max {AnnotationBatchPlanner.MaxPinnedAnnotations} pinned marks total). Marks default to persist=true unless overridden. Note: overlays are intentionally hidden from screenshots (capture-excluded) — trust the tool result; do not take a screenshot to verify visibility.",
+                $"Draw up to {AnnotationBatchPlanner.MaxMarksPerCall} click-through, paper-adaptive visual marks (highlights, underlines, brackets, boxes, arrows, single/multi-cutout spotlights, callouts, chromeless margin_notes, polyline/freehand paths, numbered step badges, and mark-to-mark connectors) in ONE call in {dims} space without injecting mouse or keyboard input. Use this whenever explaining a page or placing 2+ marks so all marks appear together in a single turn (max {AnnotationBatchPlanner.MaxPinnedAnnotations} pinned marks total). Marks default to persist=true unless overridden. Note: overlays are intentionally hidden from screenshots (capture-excluded) — trust the tool result; do not take a screenshot to verify visibility.",
                 new JsonObject
                 {
                     ["marks"] = new JsonObject
@@ -1084,8 +1084,7 @@ public sealed class ClaudeAgentClient : IDisposable
                         ["items"] = new JsonObject
                         {
                             ["type"] = "object",
-                            ["properties"] = BuildAnnotationMarkProperties(dims),
-                            ["required"] = new JsonArray("x", "y")
+                            ["properties"] = BuildAnnotationMarkProperties(dims)
                         }
                     },
                     ["clear_existing"] = BoolProp("If true, clears previously pinned annotations before drawing this batch (default false)."),
@@ -1299,17 +1298,61 @@ public sealed class ClaudeAgentClient : IDisposable
 
     private static JsonObject BuildAnnotationMarkProperties(string dims) => new()
     {
-        ["x"] = IntProp($"X coordinate (top-left for box/highlight/underline/bracket/spotlight/callout/margin_note, or tip point for target/arrow) in {dims} space."),
-        ["y"] = IntProp($"Y coordinate (top-left for box/highlight/underline/bracket/spotlight/callout/margin_note, or tip point for target/arrow) in {dims} space."),
+        ["id"] = StringProp("Optional short slug identifier (e.g. 'step1', 'chart', 'total') so a 'connector' mark can reference this mark via from_mark/to_mark."),
+        ["x"] = IntProp($"X coordinate (top-left for box/highlight/underline/bracket/spotlight/callout/margin_note, center for step/target, tip for arrow, or destination for connector without to_mark) in {dims} space."),
+        ["y"] = IntProp($"Y coordinate (top-left for box/highlight/underline/bracket/spotlight/callout/margin_note, center for step/target, tip for arrow, or destination for connector without to_mark) in {dims} space."),
         ["width"] = IntProp($"Optional region width in {dims} space (recommended for box, highlight, underline, bracket, spotlight, callout, margin_note)."),
         ["height"] = IntProp($"Optional region height in {dims} space (recommended for box, highlight, underline, bracket, spotlight, callout)."),
-        ["from_x"] = IntProp($"Optional source/target point X coordinate in {dims} space (arrow tail for style='arrow', or document anchor point for curved leader line on style='margin_note')."),
-        ["from_y"] = IntProp($"Optional source/target point Y coordinate in {dims} space (arrow tail for style='arrow', or document anchor point for curved leader line on style='margin_note')."),
+        ["from_x"] = IntProp($"Optional source point X coordinate in {dims} space (arrow tail for style='arrow', document anchor for style='margin_note', or start point for style='connector' without from_mark)."),
+        ["from_y"] = IntProp($"Optional source point Y coordinate in {dims} space (arrow tail for style='arrow', document anchor for style='margin_note', or start point for style='connector' without from_mark)."),
+        ["from_mark"] = StringProp("For style='connector': id of the source mark (in this batch or already pinned) to connect from."),
+        ["to_mark"] = StringProp("For style='connector': id of the destination mark (in this batch or already pinned) to connect to."),
+        ["step"] = IntProp($"Optional numbered step badge (1..{AnnotationBatchPlanner.MaxStepNumber}). Used as the badge number for style='step', or stamped onto the corner of any box/highlight/callout/spotlight/target mark."),
+        ["points"] = new JsonObject
+        {
+            ["type"] = "array",
+            ["minItems"] = 2,
+            ["maxItems"] = AnnotationBatchPlanner.MaxPointsPerPath,
+            ["description"] = $"For style='polyline' or 'freehand': ordered list of 2 to {AnnotationBatchPlanner.MaxPointsPerPath} points in {dims} space.",
+            ["items"] = new JsonObject
+            {
+                ["type"] = "object",
+                ["properties"] = new JsonObject
+                {
+                    ["x"] = IntProp($"Point X coordinate in {dims} space."),
+                    ["y"] = IntProp($"Point Y coordinate in {dims} space.")
+                },
+                ["required"] = new JsonArray("x", "y")
+            }
+        },
+        ["cutouts"] = new JsonObject
+        {
+            ["type"] = "array",
+            ["minItems"] = 1,
+            ["maxItems"] = AnnotationBatchPlanner.MaxSpotlightCutoutsPerMark,
+            ["description"] = $"For style='spotlight': 1 to {AnnotationBatchPlanner.MaxSpotlightCutoutsPerMark} undimmed cutout rectangles in {dims} space (or place multiple spotlight marks in one draw_annotations call).",
+            ["items"] = new JsonObject
+            {
+                ["type"] = "object",
+                ["properties"] = new JsonObject
+                {
+                    ["x"] = IntProp($"Cutout top-left X in {dims} space."),
+                    ["y"] = IntProp($"Cutout top-left Y in {dims} space."),
+                    ["width"] = IntProp($"Cutout width in {dims} space."),
+                    ["height"] = IntProp($"Cutout height in {dims} space.")
+                },
+                ["required"] = new JsonArray("x", "y", "width", "height")
+            }
+        },
+        ["closed"] = BoolProp("For style='polyline' or 'freehand': if true, closes the path back to the first point (default false)."),
+        ["arrow_end"] = BoolProp("For style='polyline', 'freehand', or 'connector': draw an arrowhead at the end point (defaults to true for connector, false for polyline/freehand)."),
+        ["dashed"] = BoolProp("For style='polyline', 'freehand', or 'connector': draw with a dashed stroke (default false)."),
+        ["curved"] = BoolProp("For style='connector': draw a smooth curve between the two marks when true (default), or a straight segment when false."),
         ["style"] = new JsonObject
         {
             ["type"] = "string",
-            ["enum"] = new JsonArray("target", "box", "highlight", "arrow", "callout", "spotlight", "margin_note", "underline", "bracket"),
-            ["description"] = "Visual style: 'margin_note' (chromeless click-through paper-adaptive margin note with accent bar & optional curved pointer from from_x/from_y), 'underline' (clean highlighter underline), 'bracket' (editorial margin bracket beside a paragraph/equation), 'highlight' (translucent wash), 'box' (outline), 'arrow' (pointer from from_x/from_y to x/y), 'callout' (floating summary card), 'spotlight' (dim outside region), or 'target' (ring)."
+            ["enum"] = new JsonArray("target", "box", "highlight", "arrow", "callout", "spotlight", "margin_note", "underline", "bracket", "polyline", "freehand", "step", "connector"),
+            ["description"] = "Visual style: 'margin_note' (chromeless paper-adaptive margin note), 'underline' (highlighter underline), 'bracket' (editorial bracket), 'highlight' (translucent wash), 'box' (outline), 'arrow' (pointer from from_x/from_y to x/y), 'callout' (floating summary card), 'spotlight' (dim outside one or more cutout regions), 'target' (ring), 'polyline' (straight multi-point path), 'freehand' (smooth curved multi-point path), 'step' (numbered circular step badge 1..99), or 'connector' (edge-to-edge link between from_mark and to_mark)."
         },
         ["color"] = new JsonObject
         {
@@ -1317,8 +1360,8 @@ public sealed class ClaudeAgentClient : IDisposable
             ["enum"] = new JsonArray("cyan", "amber", "emerald", "violet", "orange"),
             ["description"] = "Optional highlight accent color (default 'cyan')."
         },
-        ["label"] = StringProp("Short title or label displayed with the annotation."),
-        ["body"] = StringProp("Optional plain-English explanation or summary shown inside a 'margin_note', 'callout', or 'bracket'."),
+        ["label"] = StringProp("Short title or label displayed with the annotation (optional for polyline, freehand, step, and connector)."),
+        ["body"] = StringProp("Optional plain-English explanation or summary shown inside a 'margin_note', 'callout', 'bracket', or 'step'."),
         ["persist"] = BoolProp("If true, pins this annotation on screen (tracking window movement) until the user clears overlays."),
         ["anchor_to_window"] = BoolProp("When persist=true, anchors the annotation to the active window so it moves/hides with it (default true)."),
         ["duration_ms"] = IntProp("Display duration in milliseconds when persist=false (default 1800).")

@@ -443,6 +443,9 @@ public partial class App : Application
         // 9. Live Batch Annotations & Approval-Card Clip Self-Check
         var (batchAnnotationsOk, batchAnnotationsDetail) = await VerifyBatchAnnotationsAsync(mainWindow.Overlay, sm);
 
+        // 10. Live Phase 5a New Shapes Overlay Check (polyline, freehand, step badges, mark connectors, multi-cutout spotlight)
+        var (phase5ShapesOk, phase5ShapesDetail) = await VerifyPhase5ShapesAsync(mainWindow.Overlay, sm);
+
         bool allPassed = clickThroughStyleOk
                       && hitPassThroughOk
                       && hookOk
@@ -459,7 +462,8 @@ public partial class App : Application
                       && liveDynamicFormOk
                       && liveArtifactOk != false
                       && settingsWindowOk
-                      && batchAnnotationsOk;
+                      && batchAnnotationsOk
+                      && phase5ShapesOk;
 
         var report = string.Join(Environment.NewLine, new[]
         {
@@ -479,7 +483,8 @@ public partial class App : Application
             $"DynamicShiftedFormAndFocusGateOk={liveDynamicFormOk} ({dynamicFormDetail})",
             $"LiveWebView2ArtifactSmokeOk={liveArtifactOk?.ToString() ?? "Skipped"} ({artifactDetail})",
             $"SettingsWindowLayoutOk={settingsWindowOk} ({settingsWindowDetail})",
-            $"BatchAnnotationsOk={batchAnnotationsOk} ({batchAnnotationsDetail})"
+            $"BatchAnnotationsOk={batchAnnotationsOk} ({batchAnnotationsDetail})",
+            $"Phase5ShapesOk={phase5ShapesOk} ({phase5ShapesDetail})"
         });
 
         string? outFile = args
@@ -854,6 +859,245 @@ public partial class App : Application
         bool approvalHideOk = visibleBefore == 5 && visibleDuringApproval == 0 && visibleAfter == 5;
         bool ok = count5 == 5 && count2 == 2 && countCleared == 0 && clipOn && clipOff && approvalHideOk && handoffKeptAtCap;
         return (ok, $"batch5={count5}, replaced={count2}, cleared={countCleared}, approvalClipOk={clipOn && clipOff}, approvalHideOk={approvalHideOk}, handoffAtCapOk={handoffKeptAtCap}");
+    }
+
+    private static async Task<(bool Passed, string Detail)> VerifyPhase5ShapesAsync(
+        OverlayWindow overlay,
+        ScreenScaleMap sm)
+    {
+        overlay.ClearPersistentAnnotations();
+
+        var shapesInput = JsonNode.Parse("""
+        {
+          "clear_existing": true,
+          "persist": true,
+          "anchor_to_window": false,
+          "marks": [
+            {
+              "style": "polyline",
+              "color": "cyan",
+              "arrow_end": true,
+              "dashed": true,
+              "label": "Trend line",
+              "points": [
+                { "x": 120, "y": 540 },
+                { "x": 240, "y": 480 },
+                { "x": 360, "y": 510 },
+                { "x": 480, "y": 410 }
+              ]
+            },
+            {
+              "style": "freehand",
+              "color": "amber",
+              "closed": true,
+              "label": "Cluster",
+              "points": [
+                { "x": 580, "y": 420 },
+                { "x": 700, "y": 400 },
+                { "x": 740, "y": 490 },
+                { "x": 640, "y": 540 },
+                { "x": 560, "y": 480 }
+              ]
+            },
+            {
+              "id": "step-start",
+              "style": "step",
+              "step": 1,
+              "x": 160,
+              "y": 140,
+              "color": "emerald",
+              "label": "Open menu"
+            },
+            {
+              "id": "step-target",
+              "style": "box",
+              "step": 2,
+              "x": 420,
+              "y": 120,
+              "width": 200,
+              "height": 64,
+              "color": "violet",
+              "label": "Pick preset"
+            },
+            {
+              "style": "connector",
+              "from_mark": "step-start",
+              "to_mark": "step-target",
+              "color": "amber",
+              "label": "then"
+            },
+            {
+              "style": "spotlight",
+              "color": "cyan",
+              "label": "Compare pair",
+              "cutouts": [
+                { "x": 120, "y": 240, "width": 220, "height": 90 },
+                { "x": 420, "y": 240, "width": 220, "height": 90 }
+              ]
+            },
+            {
+              "style": "spotlight",
+              "color": "amber",
+              "x": 740,
+              "y": 240,
+              "width": 200,
+              "height": 90,
+              "label": "Third cutout"
+            }
+          ]
+        }
+        """)!.AsObject();
+
+        AnnotationPlanResult plan = AnnotationBatchPlanner.ParseBatchAnnotations(shapesInput, sm, currentPinnedCount: 0);
+        if (!plan.Success || plan.Marks.Count != 7)
+        {
+            return (false, $"parse failed: {plan.ErrorMessage}");
+        }
+
+        static AnnotationSpec ToSpec(PlannedAnnotation m, IntPtr anchorHwnd = default) => new(
+            m.Id, m.Style, m.PhysicalX, m.PhysicalY, m.PhysicalWidth, m.PhysicalHeight,
+            m.FromPhysicalX, m.FromPhysicalY, m.Label, m.Body, m.Accent, m.Persist,
+            m.DurationMs, anchorHwnd,
+            IsLightBackground: false, IsSystemOwned: false,
+            ClientId: m.ClientId, StepNumber: m.StepNumber, PhysicalPoints: m.PhysicalPoints,
+            Closed: m.Closed, ArrowEnd: m.ArrowEnd, Dashed: m.Dashed, Curved: m.Curved,
+            FromMarkClientId: m.FromMarkClientId, ToMarkClientId: m.ToMarkClientId,
+            ConnectorFromBounds: m.ConnectorFromBounds, ConnectorToBounds: m.ConnectorToBounds,
+            SpotlightCutouts: m.SpotlightCutouts);
+
+        overlay.ShowAnnotations(plan.Marks.Select(m => ToSpec(m)).ToList(), clearExisting: true);
+        await Task.Delay(90);
+
+        int countBatch = overlay.ModelPinnedAnnotationCount;
+        int cutoutsActive = overlay.ActiveSpotlightCutoutCount;
+        int stepAfterBatch = overlay.HighestPinnedStepNumber;
+
+        // Verify auto-step continuation from HighestPinnedStepNumber on a follow-up single call.
+        var nextStepObj = JsonNode.Parse("""
+        { "style": "step", "x": 660, "y": 140, "persist": true, "anchor_to_window": false, "label": "Confirm" }
+        """)!.AsObject();
+        AnnotationPlanResult nextStepPlan = AnnotationBatchPlanner.ParseSingleAnnotation(
+            nextStepObj, sm, countBatch, highestPinnedStepNumber: stepAfterBatch);
+        bool stepContinueOk = nextStepPlan.Success && nextStepPlan.Marks[0].StepNumber == 3;
+        if (stepContinueOk)
+        {
+            overlay.ShowAnnotation(ToSpec(nextStepPlan.Marks[0]));
+            await Task.Delay(30);
+        }
+
+        // Verify live ClientId lookup on OverlayWindow allows a follow-up connector to link to an already-pinned mark.
+        var pinnedBounds = overlay.GetPinnedMarkBoundsByClientId();
+        var followUpConn = JsonNode.Parse("""
+        {
+          "style": "connector",
+          "from_mark": "step-target",
+          "x": 840,
+          "y": 150,
+          "color": "cyan",
+          "persist": true,
+          "anchor_to_window": false,
+          "label": "next"
+        }
+        """)!.AsObject();
+        AnnotationPlanResult connPlan = AnnotationBatchPlanner.ParseSingleAnnotation(
+            followUpConn, sm, overlay.ModelPinnedAnnotationCount, existingPinnedMarkBounds: pinnedBounds);
+        bool followUpConnOk = connPlan.Success && connPlan.Marks.Count == 1;
+        if (followUpConnOk)
+        {
+            overlay.ShowAnnotation(ToSpec(connPlan.Marks[0]));
+            await Task.Delay(50);
+        }
+
+        int countWithConn = overlay.ModelPinnedAnnotationCount;
+
+        // Verify approval card hides all Phase 5a shapes & spotlight cutouts and restores them cleanly on close.
+        overlay.SetApprovalCardActive(true);
+        await Task.Delay(35);
+        bool hiddenDuringApproval = overlay.VisibleModelPinnedAnnotationCount == 0 && overlay.ActiveSpotlightCutoutCount == 0;
+
+        overlay.SetApprovalCardActive(false);
+        await Task.Delay(35);
+        bool restoredAfterApproval = overlay.VisibleModelPinnedAnnotationCount == countWithConn && overlay.ActiveSpotlightCutoutCount == 3;
+
+        // Verify cross-window live connector tracking: drag window A updates From endpoint, hide hides connector,
+        // restore shows it, and closing window A auto-removes the linked connector.
+        bool liveConnectorTrackOk = false;
+        var winA = new Window
+        {
+            Width = 120, Height = 80, Left = 100, Top = 100,
+            WindowStyle = WindowStyle.None, ShowInTaskbar = false, ShowActivated = false, Opacity = 0.01
+        };
+        var winB = new Window
+        {
+            Width = 120, Height = 80, Left = 500, Top = 100,
+            WindowStyle = WindowStyle.None, ShowInTaskbar = false, ShowActivated = false, Opacity = 0.01
+        };
+        try
+        {
+            winA.Show();
+            winB.Show();
+            await Task.Delay(30);
+            IntPtr hwndA = new WindowInteropHelper(winA).Handle;
+            IntPtr hwndB = new WindowInteropHelper(winB).Handle;
+
+            var markA = new AnnotationSpec(
+                "live-a", AnnotationStyle.Box, 120, 120, 120, 48, null, null, "A", null,
+                OverlayAccent.Annotation, Persist: true, DurationMs: 0, AnchorWindowHandle: hwndA, ClientId: "live-a");
+            var markB = new AnnotationSpec(
+                "live-b", AnnotationStyle.Box, 520, 120, 120, 48, null, null, "B", null,
+                OverlayAccent.Annotation, Persist: true, DurationMs: 0, AnchorWindowHandle: hwndB, ClientId: "live-b");
+            var linkAB = new AnnotationSpec(
+                "live-conn", AnnotationStyle.Connector, 580, 144, 0, 0, 180, 144, "link", null,
+                OverlayAccent.DoubleClick, Persist: true, DurationMs: 0, AnchorWindowHandle: IntPtr.Zero,
+                ArrowEnd: true, Curved: true, FromMarkClientId: "live-a", ToMarkClientId: "live-b",
+                ConnectorFromBounds: new PhysicalRect(120, 120, 120, 48),
+                ConnectorToBounds: new PhysicalRect(520, 120, 120, 48));
+
+            overlay.ShowAnnotations([linkAB, markA, markB], clearExisting: false);
+            await Task.Delay(30);
+
+            overlay.SimulateAnchoredWindowChangeForVerification(hwndA, deltaX: 90, deltaY: 30, hidden: false);
+            var afterMove = overlay.GetPinnedConnectorStateForVerification("live-conn");
+            bool movedOk = afterMove is { Visible: true } m
+                && m.From == new PhysicalRect(210, 150, 120, 48)
+                && m.To == new PhysicalRect(520, 120, 120, 48);
+
+            overlay.SimulateAnchoredWindowChangeForVerification(hwndA, deltaX: 0, deltaY: 0, hidden: true);
+            var afterHide = overlay.GetPinnedConnectorStateForVerification("live-conn");
+            bool hidOk = afterHide is { Visible: false };
+
+            overlay.SimulateAnchoredWindowChangeForVerification(hwndA, deltaX: 90, deltaY: 30, hidden: false);
+            var afterShow = overlay.GetPinnedConnectorStateForVerification("live-conn");
+            bool restoredOk = afterShow is { Visible: true };
+
+            overlay.SimulateAnchoredWindowClosedForVerification(hwndA);
+            bool removedOk = overlay.GetPinnedConnectorStateForVerification("live-conn") is null;
+
+            liveConnectorTrackOk = movedOk && hidOk && restoredOk && removedOk;
+        }
+        finally
+        {
+            winA.Close();
+            winB.Close();
+        }
+
+        overlay.ClearPersistentAnnotations();
+        await Task.Delay(40);
+        int clearedCount = overlay.PersistentAnnotationCount;
+        int clearedCutouts = overlay.ActiveSpotlightCutoutCount;
+
+        bool ok = countBatch == 7
+               && cutoutsActive == 3
+               && stepAfterBatch == 2
+               && stepContinueOk
+               && followUpConnOk
+               && countWithConn == 9
+               && hiddenDuringApproval
+               && restoredAfterApproval
+               && liveConnectorTrackOk
+               && clearedCount == 0
+               && clearedCutouts == 0;
+        return (ok, $"shapes={countWithConn}, cutouts={cutoutsActive}, stepContinueOk={stepContinueOk}, followUpConnOk={followUpConnOk}, liveConnTrackOk={liveConnectorTrackOk}, approvalToggleOk={hiddenDuringApproval && restoredAfterApproval}, cleared={clearedCount}/{clearedCutouts}");
     }
 
     private sealed class StubAnthropicHandler : HttpMessageHandler

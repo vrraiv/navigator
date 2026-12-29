@@ -7,9 +7,14 @@ namespace SkydiveWin.Services;
 /// </summary>
 public interface IOverlayPresenter
 {
+    private static readonly IReadOnlyDictionary<string, PhysicalRect> EmptyPinnedMarkBounds =
+        new Dictionary<string, PhysicalRect>(StringComparer.OrdinalIgnoreCase);
+
     int PersistentAnnotationCount { get; }
     int ModelPinnedAnnotationCount => PersistentAnnotationCount;
+    int HighestPinnedStepNumber => 0;
     PhysicalRect? ActiveApprovalPhysicalRect => null;
+    IReadOnlyDictionary<string, PhysicalRect> GetPinnedMarkBoundsByClientId() => EmptyPinnedMarkBounds;
     event Action<int>? PersistentAnnotationCountChanged;
 
     void UpdateStatus(AgentRunState state, double sessionCostUsd, bool isDryRun = false);
