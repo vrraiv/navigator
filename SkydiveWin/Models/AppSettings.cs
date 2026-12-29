@@ -169,30 +169,78 @@ public sealed class AppSettings
         CacheWriteCostPerMillionTokens = SanitizeRateOverride(CacheWriteCostPerMillionTokens);
         CacheReadCostPerMillionTokens = SanitizeRateOverride(CacheReadCostPerMillionTokens);
         Effort = NormalizeEffort(Effort);
-        if (string.IsNullOrWhiteSpace(PushToTalkHotkey))
+        if (string.IsNullOrWhiteSpace(PushToTalkHotkey)
+            || !SkydiveWin.Services.KillSwitchService.TryResolveVirtualKey(PushToTalkHotkey, out uint pttVk))
         {
             PushToTalkHotkey = "RightAlt";
+            SkydiveWin.Services.KillSwitchService.TryResolveVirtualKey(PushToTalkHotkey, out pttVk);
+        }
+        else
+        {
+            PushToTalkHotkey = PushToTalkHotkey.Trim();
         }
 
-        if (string.IsNullOrWhiteSpace(ToggleWindowHotkey))
-        {
-            ToggleWindowHotkey = "Ctrl+Alt+Space";
-        }
+        ToggleWindowHotkey = SanitizeChordHotkey(
+            ToggleWindowHotkey,
+            defaultPrimary: "Ctrl+Alt+Space",
+            defaultFallback: "Ctrl+Alt+N",
+            PushToTalkHotkey,
+            pttVk,
+            usedNormalizedChords: null);
 
-        if (string.IsNullOrWhiteSpace(RegionSelectHotkey))
+        var usedChords = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            RegionSelectHotkey = "Ctrl+Alt+S";
-        }
+            SkydiveWin.Services.CommandSurfacePolicy.NormalizeChord(ToggleWindowHotkey)
+        };
 
-        if (string.IsNullOrWhiteSpace(ClearAnnotationsHotkey))
-        {
-            ClearAnnotationsHotkey = "Ctrl+Shift+C";
-        }
+        RegionSelectHotkey = SanitizeChordHotkey(
+            RegionSelectHotkey,
+            defaultPrimary: "Ctrl+Alt+S",
+            defaultFallback: "Ctrl+Alt+R",
+            PushToTalkHotkey,
+            pttVk,
+            usedChords);
+        usedChords.Add(SkydiveWin.Services.CommandSurfacePolicy.NormalizeChord(RegionSelectHotkey));
+
+        ClearAnnotationsHotkey = SanitizeChordHotkey(
+            ClearAnnotationsHotkey,
+            defaultPrimary: "Ctrl+Shift+C",
+            defaultFallback: "Ctrl+Shift+X",
+            PushToTalkHotkey,
+            pttVk,
+            usedChords);
 
         if (string.IsNullOrWhiteSpace(WhisperModel))
         {
             WhisperModel = "auto";
         }
+    }
+
+    private static string SanitizeChordHotkey(
+        string? configured,
+        string defaultPrimary,
+        string defaultFallback,
+        string pushToTalkHotkey,
+        uint pushToTalkVk,
+        HashSet<string>? usedNormalizedChords)
+    {
+        foreach (string? candidate in new[] { configured, defaultPrimary, defaultFallback })
+        {
+            if (SkydiveWin.Services.SettingsFormState.TryValidateChord(
+                    candidate,
+                    "Shortcut",
+                    pushToTalkHotkey,
+                    pushToTalkVk,
+                    out string canonical,
+                    out _)
+                && (usedNormalizedChords is null
+                    || !usedNormalizedChords.Contains(SkydiveWin.Services.CommandSurfacePolicy.NormalizeChord(canonical))))
+            {
+                return canonical;
+            }
+        }
+
+        return defaultPrimary;
     }
 
     public AppSettings Clone() => (AppSettings)MemberwiseClone();

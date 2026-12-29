@@ -559,7 +559,7 @@ public static class SettingsFormState
         return true;
     }
 
-    private static bool TryValidateChord(
+    internal static bool TryValidateChord(
         string? raw,
         string label,
         string pushToTalkHotkey,

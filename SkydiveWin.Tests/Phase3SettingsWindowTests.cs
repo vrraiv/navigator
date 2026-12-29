@@ -414,6 +414,53 @@ public sealed class Phase3SettingsWindowTests
     }
 
     [Fact]
+    public void HandEditedUnsafeOrCollidingHotkeysInUserSettings_AreSanitizedToSafeDefaults()
+    {
+        string dir = CreateTempDir();
+        try
+        {
+            string basePath = Path.Combine(dir, "appsettings.json");
+            string userPath = Path.Combine(dir, "user-settings.json");
+            File.WriteAllText(basePath, """{ "Model": "claude-haiku-5-5" }""");
+
+            // Shift-only toggle, Esc clear chord, and Ctrl+Alt+Shift+Y region chord must all fall back to safe defaults.
+            File.WriteAllText(userPath, """
+            {
+              "PushToTalkHotkey": "F9",
+              "ToggleWindowHotkey": "Shift+C",
+              "RegionSelectHotkey": "Ctrl+Alt+Shift+Y",
+              "ClearAnnotationsHotkey": "Alt+Esc"
+            }
+            """);
+
+            AppSettings loaded = new UserSettingsStore(basePath, userPath).Current;
+            Assert.Equal("F9", loaded.PushToTalkHotkey);
+            Assert.Equal("Ctrl+Alt+Space", loaded.ToggleWindowHotkey);
+            Assert.Equal("Ctrl+Alt+S", loaded.RegionSelectHotkey);
+            Assert.Equal("Ctrl+Shift+C", loaded.ClearAnnotationsHotkey);
+
+            // PTT collision & duplicate chords edited by hand are also sanitized safely.
+            File.WriteAllText(userPath, """
+            {
+              "PushToTalkHotkey": "F9",
+              "ToggleWindowHotkey": "Ctrl+Alt+F9",
+              "RegionSelectHotkey": "Ctrl+Alt+Space",
+              "ClearAnnotationsHotkey": "Alt+Ctrl+Space"
+            }
+            """);
+
+            AppSettings loaded2 = new UserSettingsStore(basePath, userPath).Current;
+            Assert.Equal("Ctrl+Alt+Space", loaded2.ToggleWindowHotkey);
+            Assert.Equal("Ctrl+Alt+S", loaded2.RegionSelectHotkey);
+            Assert.Equal("Ctrl+Shift+C", loaded2.ClearAnnotationsHotkey);
+        }
+        finally
+        {
+            DeleteTempDir(dir);
+        }
+    }
+
+    [Fact]
     public void ModelEscalation_NeverDowngradesFromStrongerStartingModel_AndDefaultsToSonnet56()
     {
         Assert.Equal("claude-sonnet-5-6", new AppSettings().EscalationModel);

@@ -1544,7 +1544,7 @@ public partial class MainWindow : Window
         finally
         {
             SetCaptureExclusion(exclude: false);
-            if (hidSettingsForRun)
+            if (hidSettingsForRun && _pendingUserAction is null)
             {
                 RestoreSettingsWindowAfterRun();
             }
@@ -1605,7 +1605,7 @@ public partial class MainWindow : Window
         finally
         {
             SetCaptureExclusion(exclude: false);
-            if (hidSettingsForRun)
+            if (hidSettingsForRun && _pendingUserAction is null)
             {
                 RestoreSettingsWindowAfterRun();
             }
