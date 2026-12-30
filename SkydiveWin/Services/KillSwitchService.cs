@@ -213,40 +213,43 @@ public sealed class KillSwitchService : IDisposable
                             return new IntPtr(1);
                         }
                     }
-                    else if (isKeyDown
-                             && Volatile.Read(ref _pinnedAnnotationsActive) == 1
-                             && info.vkCode == (uint)Volatile.Read(ref _clearAnnotationsVk))
-                    {
-                        uint requiredMods = (uint)Volatile.Read(ref _clearAnnotationsModifiers);
-                        bool ctrlDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_CONTROL) & 0x8000) != 0;
-                        bool altDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_MENU) & 0x8000) != 0;
-                        bool shiftDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_SHIFT) & 0x8000) != 0;
-                        bool winDown = ((NativeMethods.GetAsyncKeyState(0x5B) & 0x8000) != 0)
-                                    || ((NativeMethods.GetAsyncKeyState(0x5C) & 0x8000) != 0);
-
-                        bool needCtrl = (requiredMods & NativeMethods.MOD_CONTROL) != 0;
-                        bool needAlt = (requiredMods & NativeMethods.MOD_ALT) != 0;
-                        bool needShift = (requiredMods & NativeMethods.MOD_SHIFT) != 0;
-                        bool needWin = (requiredMods & NativeMethods.MOD_WIN) != 0;
-
-                        if (requiredMods != 0
-                            && ctrlDown == needCtrl
-                            && altDown == needAlt
-                            && shiftDown == needShift
-                            && winDown == needWin)
-                        {
-                            var skipPredicate = Volatile.Read(ref _skipClearAnnotationsPredicate);
-                            IntPtr fgHwnd = skipPredicate is not null ? NativeMethods.GetForegroundWindow() : IntPtr.Zero;
-                            if (skipPredicate is null || !skipPredicate(fgHwnd))
-                            {
-                                DispatchPushToTalkEvent(ClearAnnotationsKeyPressed);
-                                // Swallow the clear-overlays chord only while pinned annotations exist and an interactive widget isn't focused.
-                                return new IntPtr(1);
-                            }
-                        }
-                    }
                     else
                     {
+                        if (isKeyDown
+                            && Volatile.Read(ref _pinnedAnnotationsActive) == 1
+                            && info.vkCode == (uint)Volatile.Read(ref _clearAnnotationsVk))
+                        {
+                            uint requiredMods = (uint)Volatile.Read(ref _clearAnnotationsModifiers);
+                            bool ctrlDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_CONTROL) & 0x8000) != 0;
+                            bool altDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_MENU) & 0x8000) != 0;
+                            bool shiftDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_SHIFT) & 0x8000) != 0;
+                            bool winDown = ((NativeMethods.GetAsyncKeyState(0x5B) & 0x8000) != 0)
+                                        || ((NativeMethods.GetAsyncKeyState(0x5C) & 0x8000) != 0);
+
+                            bool needCtrl = (requiredMods & NativeMethods.MOD_CONTROL) != 0;
+                            bool needAlt = (requiredMods & NativeMethods.MOD_ALT) != 0;
+                            bool needShift = (requiredMods & NativeMethods.MOD_SHIFT) != 0;
+                            bool needWin = (requiredMods & NativeMethods.MOD_WIN) != 0;
+
+                            if (requiredMods != 0
+                                && ctrlDown == needCtrl
+                                && altDown == needAlt
+                                && shiftDown == needShift
+                                && winDown == needWin)
+                            {
+                                var skipPredicate = Volatile.Read(ref _skipClearAnnotationsPredicate);
+                                IntPtr fgHwnd = skipPredicate is not null ? NativeMethods.GetForegroundWindow() : IntPtr.Zero;
+                                if (skipPredicate is null || !skipPredicate(fgHwnd))
+                                {
+                                    DispatchPushToTalkEvent(ClearAnnotationsKeyPressed);
+                                    // Swallow the clear-overlays chord only while pinned annotations exist and an interactive widget isn't focused.
+                                    return new IntPtr(1);
+                                }
+                            }
+                        }
+
+                        // Fall through when the clear shortcut's modifiers did not match (e.g. ClearAnnotations = Ctrl+Shift+PageDown
+                        // while the user presses bare PageDown to scroll).
                         uint pttVk = (uint)Volatile.Read(ref _pushToTalkVk);
                         if (isKeyDown)
                         {

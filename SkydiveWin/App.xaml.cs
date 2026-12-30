@@ -857,13 +857,29 @@ public partial class App : Application
             && overlay.PersistentAnnotationCount == AnnotationBatchPlanner.MaxPinnedAnnotations + 1;
         overlay.RemovePersistentAnnotation("handoff-verify");
 
+        // Regression: at the 24-mark cap, clearExisting=true MUST clear the 24 old marks and render all replacement marks.
+        overlay.ShowAnnotations(specs2, clearExisting: true);
+        await Task.Delay(40);
+        bool replaceAtCapOk = overlay.ModelPinnedAnnotationCount == 2
+            && overlay.VisibleModelPinnedAnnotationCount == 2;
+
+        // Regression: a batch pushing past 24 stops cleanly at MaxPinnedAnnotations (24), never overflowing.
+        var overflowSpecs = Enumerable.Range(0, AnnotationBatchPlanner.MaxPinnedAnnotations + 3)
+            .Select(i => new AnnotationSpec(
+                $"over-{i}", AnnotationStyle.Target, 120 + (i % 6) * 80, 120 + (i / 6) * 80, 0, 0,
+                null, null, $"O{i}", null, OverlayAccent.Annotation, Persist: true, DurationMs: 0, IntPtr.Zero))
+            .ToList();
+        overlay.ShowAnnotations(overflowSpecs, clearExisting: false);
+        await Task.Delay(40);
+        bool batchCapEnforcedOk = overlay.ModelPinnedAnnotationCount == AnnotationBatchPlanner.MaxPinnedAnnotations;
+
         overlay.ClearPersistentAnnotations();
         await Task.Delay(40);
         int countCleared = overlay.PersistentAnnotationCount;
 
         bool approvalHideOk = visibleBefore == 5 && visibleDuringApproval == 0 && visibleAfter == 5;
-        bool ok = count5 == 5 && count2 == 2 && countCleared == 0 && clipOn && clipOff && approvalHideOk && handoffKeptAtCap;
-        return (ok, $"batch5={count5}, replaced={count2}, cleared={countCleared}, approvalClipOk={clipOn && clipOff}, approvalHideOk={approvalHideOk}, handoffAtCapOk={handoffKeptAtCap}");
+        bool ok = count5 == 5 && count2 == 2 && countCleared == 0 && clipOn && clipOff && approvalHideOk && handoffKeptAtCap && replaceAtCapOk && batchCapEnforcedOk;
+        return (ok, $"batch5={count5}, replaced={count2}, cleared={countCleared}, approvalClipOk={clipOn && clipOff}, approvalHideOk={approvalHideOk}, handoffAtCapOk={handoffKeptAtCap}, replaceAtCapOk={replaceAtCapOk}, batchCapOk={batchCapEnforcedOk}");
     }
 
     private static async Task<(bool Passed, string Detail)> VerifyPhase5ShapesAsync(

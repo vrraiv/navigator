@@ -141,6 +141,8 @@ Parallel tool use is off, so each `draw_annotation` call costs one turn. Six hig
   - **Known limitations:**
     - Arrow keys, Space, Home, and End are intentionally excluded so normal typing and cursor navigation do not dismiss pinned marks.
     - Following a link or in-page navigation changes page content without a scroll event, leaving marks on screen until cleared or scrolled; fading a mark when the pixels under it change is a candidate follow-up if needed later.
+    - Marks are anchored per top-level window rather than per child pane, so a native scrollbar event from a child pane fades every model-drawn mark in that window.
+    - Custom scrollbars that do not expose a Win32 or UI Automation scrollbar control (such as Chromium's canvas scrollbars) fall back to drag-only detection so ordinary clicks near the window edge (menus, extension buttons, status-bar controls) do not dismiss marks.
 
 ## Later, for the owner to decide after Phase 5
 

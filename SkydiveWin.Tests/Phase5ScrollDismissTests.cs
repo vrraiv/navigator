@@ -171,9 +171,23 @@ public sealed class Phase5ScrollDismissTests
         Assert.False(policy.HasPendingDrag);
         Assert.Equal(IntPtr.Zero, policy.EvaluatePointerUp(new PhysicalPoint(1086, 400), nowMs: 2400));   // release is clean no-op
 
-        // 3. Zero-drag track click (press & release inside vertical scrollbar band) -> triggers fade!
-        Assert.True(policy.RecordPointerDown(WinA, winRect, new PhysicalPoint(1084, 300)));
-        Assert.Equal(WinA, policy.EvaluatePointerUp(new PhysicalPoint(1084, 300), nowMs: 3000));
+        // 3. Unconfirmed bare click inside edge band (e.g. browser menu/extension button or status bar) does NOT fade blindly —
+        // it returns NeedsScrollbarConfirmation so the caller verifies a real scrollbar exists (drag-only fallback otherwise).
+        Assert.True(policy.RecordPointerDown(WinA, winRect, new PhysicalPoint(1084, 300), dpiScale: 1.0, scrollbarConfirmed: false));
+        PointerUpEvaluation unconfirmedClick = policy.EvaluatePointerUpDetailed(new PhysicalPoint(1084, 300), nowMs: 3000);
+        Assert.Equal(PointerUpOutcomeKind.NeedsScrollbarConfirmation, unconfirmedClick.Kind);
+        Assert.Equal(WinA, unconfirmedClick.RootHwnd);
+        Assert.True(unconfirmedClick.IsVerticalTrack);
+
+        // EvaluatePointerUp convenience method never triggers on an unconfirmed bare click.
+        Assert.True(policy.RecordPointerDown(WinA, winRect, new PhysicalPoint(1084, 300), dpiScale: 1.0, scrollbarConfirmed: false));
+        Assert.Equal(IntPtr.Zero, policy.EvaluatePointerUp(new PhysicalPoint(1084, 300), nowMs: 3010));
+
+        // Confirmed scrollbar track click (either via ConfirmScrollbarTrackClick or scrollbarConfirmed: true) triggers cleanly and respects cooldown.
+        Assert.True(policy.ConfirmScrollbarTrackClick(WinA, nowMs: 3020));
+        Assert.False(policy.ConfirmScrollbarTrackClick(WinA, nowMs: 3100)); // inside 350ms cooldown
+        Assert.True(policy.RecordPointerDown(WinA, winRect, new PhysicalPoint(1084, 300), dpiScale: 1.0, scrollbarConfirmed: true));
+        Assert.Equal(WinA, policy.EvaluatePointerUp(new PhysicalPoint(1084, 300), nowMs: 3500));
 
         // 4. Horizontal window-resize drag starting near right border cancels pending drag on move so release does NOT trigger.
         Assert.True(policy.RecordPointerDown(WinA, winRect, new PhysicalPoint(1095, 300)));
@@ -187,11 +201,13 @@ public sealed class Phase5ScrollDismissTests
 
         // 6. Aborted track click (down in vertical band, released out in page content) -> ignored.
         Assert.True(policy.RecordPointerDown(WinA, winRect, new PhysicalPoint(1084, 300)));
-        Assert.Equal(IntPtr.Zero, policy.EvaluatePointerUp(new PhysicalPoint(900, 320), nowMs: 6000));
+        Assert.Equal(PointerUpOutcomeKind.None, policy.EvaluatePointerUpDetailed(new PhysicalPoint(900, 320), nowMs: 6000).Kind);
 
-        // 7. Horizontal scrollbar track click & live drag on WinB inside bottom band.
-        Assert.True(policy.RecordPointerDown(WinB, winRect, new PhysicalPoint(400, 824)));
+        // 7. Horizontal scrollbar track click (confirmed) & live drag (drag-only works even when unconfirmed) on WinB inside bottom band.
+        Assert.True(policy.RecordPointerDown(WinB, winRect, new PhysicalPoint(400, 824), dpiScale: 1.0, scrollbarConfirmed: true));
         Assert.Equal(WinB, policy.EvaluatePointerUp(new PhysicalPoint(401, 824), nowMs: 7000));
+        Assert.True(policy.RecordPointerDown(WinB, winRect, new PhysicalPoint(400, 824), dpiScale: 1.0, scrollbarConfirmed: false));
+        Assert.Equal(WinB, policy.EvaluatePointerMove(new PhysicalPoint(424, 825), nowMs: 7500));
 
         // 8. High DPI (200% on 4K): scrollbar band scales from 36 DIPs to 72 physical px, and drag threshold from 16 to 32 px.
         var bigWinRect = new PhysicalRect(0, 0, 2000, 1400); // Right = 2000
@@ -278,6 +294,12 @@ public sealed class Phase5ScrollDismissTests
         // 8. Low-confidence palm contact is ignored.
         Assert.False(policy.EvaluateTouchpadPacket(devParallel, WinA, 2, 1300, [new(0, 0.40, 0.50, true, true), new(1, 0.50, 0.50, true, false)], 8000));
         Assert.False(policy.EvaluateTouchpadPacket(devParallel, WinA, 2, 1380, [new(0, 0.40, 0.70, true, true), new(1, 0.50, 0.70, true, false)], 8010));
+
+        // 9. Clickpad press-and-drag (thumb holding physical button + second finger dragging) is ignored while buttonDown=true,
+        // and resets prior two-finger baseline so releasing the button does not falsely jump-trigger.
+        Assert.False(policy.EvaluateTouchpadPacket(devParallel, WinA, 2, 1400, [new(0, 0.30, 0.85, true, true), new(1, 0.55, 0.40, true, true)], 9000, buttonDown: true));
+        Assert.False(policy.EvaluateTouchpadPacket(devParallel, WinA, 2, 1480, [new(0, 0.30, 0.85, true, true), new(1, 0.55, 0.65, true, true)], 9020, buttonDown: true));
+        Assert.False(policy.EvaluateTouchpadPacket(devParallel, WinA, 2, 1560, [new(0, 0.30, 0.85, true, true), new(1, 0.55, 0.66, true, true)], 9040, buttonDown: false));
     }
 
     [Fact]

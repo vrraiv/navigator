@@ -926,12 +926,14 @@ public partial class OverlayWindow : Window, IOverlayPresenter
         }
     }
 
+    private int CountLiveModelPinnedItems() => _pinnedItems.Count(i => !i.IsSystemOwned);
+
     private void AddAnnotationVisualOnUiThread(AnnotationSpec spec, out bool spotlightAdded, out bool pinnedAdded)
     {
         spotlightAdded = false;
         pinnedAdded = false;
 
-        if (spec.Persist && !spec.IsSystemOwned && ModelPinnedAnnotationCount >= AnnotationBatchPlanner.MaxPinnedAnnotations)
+        if (spec.Persist && !spec.IsSystemOwned && CountLiveModelPinnedItems() >= AnnotationBatchPlanner.MaxPinnedAnnotations)
         {
             return;
         }

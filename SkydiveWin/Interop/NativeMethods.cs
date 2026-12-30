@@ -88,6 +88,8 @@ internal static class NativeMethods
     public const ushort HID_USAGE_PAGE_GENERIC = 0x01;
     public const ushort HID_USAGE_GENERIC_X = 0x30;
     public const ushort HID_USAGE_GENERIC_Y = 0x31;
+    public const ushort HID_USAGE_PAGE_BUTTON = 0x09;
+    public const ushort HID_USAGE_BUTTON_PRIMARY = 0x01;
     public const ushort HID_USAGE_PAGE_DIGITIZER = 0x0D;
     public const ushort HID_USAGE_DIGITIZER_TOUCH_PAD = 0x05;
     public const ushort HID_USAGE_DIGITIZER_FINGER = 0x22;
@@ -238,6 +240,11 @@ internal static class NativeMethods
     public const int OBJID_VSCROLL = -5;
     public const int OBJID_HSCROLL = -6;
     public const int CHILDID_SELF = 0;
+    public const uint STATE_SYSTEM_UNAVAILABLE = 0x00000001;
+    public const uint STATE_SYSTEM_INVISIBLE = 0x00008000;
+    public const uint STATE_SYSTEM_OFFSCREEN = 0x00010000;
+    public const uint SPI_GETMOUSEWHEELROUTING = 0x201C;
+    public const uint MOUSEWHEEL_ROUTING_FOCUS = 0;
 
     public delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
     public delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
@@ -367,6 +374,19 @@ internal static class NativeMethods
         public uint dwSize;
         public IntPtr hDevice;
         public IntPtr wParam;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SCROLLBARINFO
+    {
+        public int cbSize;
+        public RECT rcScrollBar;
+        public int dxyLineButton;
+        public int xyThumbTop;
+        public int xyThumbBottom;
+        public int reserved;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 6)]
+        public uint[] rgstate;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -760,6 +780,12 @@ internal static class NativeMethods
     [DllImport("user32.dll")]
     public static extern uint GetDpiForWindow(IntPtr hwnd);
 
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool GetScrollBarInfo(IntPtr hwnd, int idObject, ref SCROLLBARINFO psbi);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool SystemParametersInfo(uint uiAction, uint uiParam, out uint pvParam, uint fWinIni);
+
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     public static extern ushort RegisterClassEx(ref WNDCLASSEX lpwcx);
 
@@ -985,6 +1011,62 @@ internal static class NativeMethods
             {
                 CloseHandle(hProc);
             }
+        }
+    }
+
+    public static bool IsScrollInactiveWindowsEnabled()
+    {
+        try
+        {
+            if (SystemParametersInfo(SPI_GETMOUSEWHEELROUTING, 0, out uint routing, 0))
+            {
+                return routing != MOUSEWHEEL_ROUTING_FOCUS;
+            }
+        }
+        catch
+        {
+            // Default Windows 10/11 behavior routes wheel to window under cursor.
+        }
+
+        return true;
+    }
+
+    public static bool HasVisibleNativeScrollbarAtPoint(IntPtr hwnd, POINT pt, bool vertical)
+    {
+        if (hwnd == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        try
+        {
+            var sbi = new SCROLLBARINFO
+            {
+                cbSize = Marshal.SizeOf<SCROLLBARINFO>(),
+                rgstate = new uint[6]
+            };
+            int idObject = vertical ? OBJID_VSCROLL : OBJID_HSCROLL;
+            if (!GetScrollBarInfo(hwnd, idObject, ref sbi))
+            {
+                return false;
+            }
+
+            uint barState = sbi.rgstate[0];
+            if ((barState & (STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_UNAVAILABLE | STATE_SYSTEM_OFFSCREEN)) != 0)
+            {
+                return false;
+            }
+
+            return sbi.rcScrollBar.Width > 0
+                && sbi.rcScrollBar.Height > 0
+                && pt.X >= sbi.rcScrollBar.Left
+                && pt.X <= sbi.rcScrollBar.Right
+                && pt.Y >= sbi.rcScrollBar.Top
+                && pt.Y <= sbi.rcScrollBar.Bottom;
+        }
+        catch
+        {
+            return false;
         }
     }
 
