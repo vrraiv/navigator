@@ -409,6 +409,54 @@ public sealed class ScrollDismissPolicy
     }
 
     /// <summary>
+    /// Decides whether switching OS foreground to <paramref name="newForegroundRootHwnd"/> should fade
+    /// model-drawn marks anchored to <paramref name="anchoredRootHwnd"/>. Keeps marks alive when the
+    /// user focuses Navigator itself (e.g., to ask a follow-up), opens a menu/popup owned by the
+    /// anchored window, or briefly touches the Windows taskbar / Alt+Tab switcher.
+    /// </summary>
+    public static bool ShouldFadeAnchoredWindowOnForegroundChange(
+        IntPtr anchoredRootHwnd,
+        IntPtr newForegroundRootHwnd,
+        IntPtr newForegroundRootOwnerHwnd,
+        bool isNewForegroundSelfProcess,
+        string? newForegroundWindowClass)
+    {
+        if (anchoredRootHwnd == IntPtr.Zero || newForegroundRootHwnd == IntPtr.Zero || isNewForegroundSelfProcess)
+        {
+            return false;
+        }
+
+        if (newForegroundRootHwnd == anchoredRootHwnd || newForegroundRootOwnerHwnd == anchoredRootHwnd)
+        {
+            return false;
+        }
+
+        if (IsTransientShellOrMenuWindowClass(newForegroundWindowClass))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool IsTransientShellOrMenuWindowClass(string? className)
+    {
+        if (string.IsNullOrWhiteSpace(className))
+        {
+            return false;
+        }
+
+        return className.Equals("Shell_TrayWnd", StringComparison.OrdinalIgnoreCase)
+            || className.Equals("Shell_SecondaryTrayWnd", StringComparison.OrdinalIgnoreCase)
+            || className.Equals("NotifyIconOverflowWindow", StringComparison.OrdinalIgnoreCase)
+            || className.Equals("TopLevelWindowForOverflowXamlIsland", StringComparison.OrdinalIgnoreCase)
+            || className.Equals("TaskSwitcherWnd", StringComparison.OrdinalIgnoreCase)
+            || className.Equals("MultitaskingViewFrame", StringComparison.OrdinalIgnoreCase)
+            || className.Equals("XamlExplorerHostIslandWindow", StringComparison.OrdinalIgnoreCase)
+            || className.Equals("#32768", StringComparison.Ordinal);
+    }
+
+    /// <summary>
     /// Evaluates WinEvent EVENT_OBJECT_VALUECHANGE on OBJID_VSCROLL / OBJID_HSCROLL for a tracked window.
     /// </summary>
     public bool EvaluateNativeScrollEvent(IntPtr rootHwnd, int idObject, long nowMs)

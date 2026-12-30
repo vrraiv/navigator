@@ -29,11 +29,13 @@ public sealed class WindowAnchorTracker : IDisposable
     private IntPtr _minimizeHook;
     private IntPtr _lifecycleHook;
     private IntPtr _scrollValueHook;
+    private IntPtr _foregroundHook;
     private bool _disposed;
 
     public event Action<IntPtr, int, int, bool>? WindowPositionChanged;
     public event Action<IntPtr>? WindowClosed;
     public event Action<IntPtr, int>? WindowScrollValueChanged;
+    public event Action<IntPtr>? ForegroundWindowChanged;
 
     public WindowAnchorTracker()
     {
@@ -211,6 +213,18 @@ public sealed class WindowAnchorTracker : IDisposable
                 0,
                 NativeMethods.WINEVENT_OUTOFCONTEXT);
         }
+
+        if (_foregroundHook == IntPtr.Zero)
+        {
+            _foregroundHook = NativeMethods.SetWinEventHook(
+                NativeMethods.EVENT_SYSTEM_FOREGROUND,
+                NativeMethods.EVENT_SYSTEM_FOREGROUND,
+                IntPtr.Zero,
+                _eventCallback,
+                0,
+                0,
+                NativeMethods.WINEVENT_OUTOFCONTEXT);
+        }
     }
 
     private void UninstallHooks()
@@ -238,6 +252,12 @@ public sealed class WindowAnchorTracker : IDisposable
             NativeMethods.UnhookWinEvent(_scrollValueHook);
             _scrollValueHook = IntPtr.Zero;
         }
+
+        if (_foregroundHook != IntPtr.Zero)
+        {
+            NativeMethods.UnhookWinEvent(_foregroundHook);
+            _foregroundHook = IntPtr.Zero;
+        }
     }
 
     private void OnWinEvent(
@@ -251,6 +271,19 @@ public sealed class WindowAnchorTracker : IDisposable
     {
         if (_disposed || hwnd == IntPtr.Zero)
         {
+            return;
+        }
+
+        if (eventType == NativeMethods.EVENT_SYSTEM_FOREGROUND)
+        {
+            if (_tracked.Count > 0)
+            {
+                IntPtr fgRoot = NativeMethods.GetRootWindow(hwnd);
+                if (fgRoot != IntPtr.Zero)
+                {
+                    ForegroundWindowChanged?.Invoke(fgRoot);
+                }
+            }
             return;
         }
 

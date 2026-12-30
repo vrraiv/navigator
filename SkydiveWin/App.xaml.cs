@@ -1209,6 +1209,26 @@ public partial class App : Application
                 && !overlay.IsTouchpadRawInputRegistered
                 && overlay.ScrollHookThreadId == 0;
 
+            // Re-pin on winB to verify foreground window switching: self-focus, owned popup, and taskbar keep marks;
+            // selecting another external window fades winB's mark while keeping handoff-scroll.
+            overlay.ShowAnnotations([bBox], clearExisting: false);
+            await Task.Delay(40);
+            IntPtr fakeSelf = new(0x7001);
+            IntPtr fakePopup = new(0x7002);
+            IntPtr fakeOtherApp = new(0x7003);
+            overlay.HandleForegroundWindowChanged(fakeSelf, fakeSelf, isNewForegroundSelfProcess: true, "HwndWrapper[Navigator;;]");
+            overlay.HandleForegroundWindowChanged(fakePopup, hwndB, isNewForegroundSelfProcess: false, "Chrome_WidgetWin_2");
+            overlay.HandleForegroundWindowChanged(fakePopup, fakePopup, isNewForegroundSelfProcess: false, "Shell_TrayWnd");
+            bool keptOnSelfPopupTaskbar = overlay.ModelPinnedAnnotationCount == 1;
+
+            overlay.HandleForegroundWindowChanged(fakeOtherApp, fakeOtherApp, isNewForegroundSelfProcess: false, "CASCADIA_HOSTING_WINDOW_CLASS");
+            await Task.Delay(40);
+            bool foregroundSwitchFadedOk = keptOnSelfPopupTaskbar
+                && overlay.ModelPinnedAnnotationCount == 0
+                && overlay.PersistentAnnotationCount == 1
+                && !overlay.IsScrollHookInstalled
+                && !overlay.IsTouchpadRawInputRegistered;
+
             await Task.Delay(340);
             overlay.ClearPersistentAnnotations();
             await Task.Delay(30);
@@ -1218,8 +1238,8 @@ public partial class App : Application
                 && overlay.PersistentAnnotationCount == 0;
 
             bool hookLifecycleOk = hookOffWhenIdle && hookOnWhenPinned && hookOffAfterClear;
-            bool ok = hookLifecycleOk && jitterIgnoredOk && wheelFadedWinAOk && handoffAndWinBKeptOk && fadeCompletedOk && pageDownWinBOk;
-            return (ok, $"hookLifecycleOk={hookLifecycleOk} (dedicatedThread={hookOnWhenPinned}, ptpRawInput={rawInputRegisteredWhenPinned}), jitterIgnoredOk={jitterIgnoredOk}, wheelFadedWinAOk={wheelFadedWinAOk}, handoffAndWinBKeptOk={handoffAndWinBKeptOk}, fadeCompletedOk={fadeCompletedOk}, pageDownWinBOk={pageDownWinBOk}");
+            bool ok = hookLifecycleOk && jitterIgnoredOk && wheelFadedWinAOk && handoffAndWinBKeptOk && fadeCompletedOk && pageDownWinBOk && foregroundSwitchFadedOk;
+            return (ok, $"hookLifecycleOk={hookLifecycleOk} (dedicatedThread={hookOnWhenPinned}, ptpRawInput={rawInputRegisteredWhenPinned}), jitterIgnoredOk={jitterIgnoredOk}, wheelFadedWinAOk={wheelFadedWinAOk}, handoffAndWinBKeptOk={handoffAndWinBKeptOk}, fadeCompletedOk={fadeCompletedOk}, pageDownWinBOk={pageDownWinBOk}, foregroundSwitchFadedOk={foregroundSwitchFadedOk}");
         }
         finally
         {

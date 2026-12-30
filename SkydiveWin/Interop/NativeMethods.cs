@@ -48,6 +48,7 @@ internal static class NativeMethods
     // Window walking / cloaking / ancestry / DWM frosted backdrop
     public const uint GW_HWNDNEXT = 2;
     public const uint GA_ROOT = 2;
+    public const uint GA_ROOTOWNER = 3;
     public const int DWMWA_CLOAKED = 14;
     public const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
     public const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
@@ -229,6 +230,7 @@ internal static class NativeMethods
     public const uint KEYEVENTF_UNICODE = 0x0004;
 
     // WinEvent hooks for window-anchored persistent annotations
+    public const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
     public const uint EVENT_SYSTEM_MINIMIZESTART = 0x0016;
     public const uint EVENT_SYSTEM_MINIMIZEEND = 0x0017;
     public const uint EVENT_OBJECT_DESTROY = 0x8001;
@@ -964,6 +966,17 @@ internal static class NativeMethods
 
         IntPtr root = GetAncestor(hwnd, GA_ROOT);
         return root != IntPtr.Zero ? root : hwnd;
+    }
+
+    public static IntPtr GetRootOwnerWindow(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero)
+        {
+            return IntPtr.Zero;
+        }
+
+        IntPtr owner = GetAncestor(hwnd, GA_ROOTOWNER);
+        return owner != IntPtr.Zero ? owner : GetRootWindow(hwnd);
     }
 
     public static bool? IsProcessElevated(uint pid)

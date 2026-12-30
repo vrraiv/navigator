@@ -303,6 +303,45 @@ public sealed class Phase5ScrollDismissTests
     }
 
     [Fact]
+    public void ScrollDismissPolicy_ForegroundWindowSwitchFadesOtherWindowsWhileKeepingSelfOwnedPopupsAndTaskbar()
+    {
+        IntPtr popupOwnedByA = new(0x3333);
+        IntPtr selfNavHwnd = new(0x4444);
+        IntPtr taskbarHwnd = new(0x5555);
+        IntPtr altTabHwnd = new(0x6666);
+
+        // Selecting the anchored window itself keeps its marks.
+        Assert.False(ScrollDismissPolicy.ShouldFadeAnchoredWindowOnForegroundChange(
+            WinA, WinA, WinA, isNewForegroundSelfProcess: false, "Chrome_WidgetWin_1"));
+
+        // Focusing Navigator itself (e.g., to type a follow-up) keeps marks.
+        Assert.False(ScrollDismissPolicy.ShouldFadeAnchoredWindowOnForegroundChange(
+            WinA, selfNavHwnd, selfNavHwnd, isNewForegroundSelfProcess: true, "HwndWrapper[Navigator;;]"));
+
+        // Opening a popup/menu/dialog owned by WinA keeps WinA's marks.
+        Assert.False(ScrollDismissPolicy.ShouldFadeAnchoredWindowOnForegroundChange(
+            WinA, popupOwnedByA, WinA, isNewForegroundSelfProcess: false, "Chrome_WidgetWin_2"));
+
+        // Touching the taskbar, system tray overflow, Win32 popup menu, or Alt+Tab switcher keeps marks.
+        Assert.False(ScrollDismissPolicy.ShouldFadeAnchoredWindowOnForegroundChange(
+            WinA, taskbarHwnd, taskbarHwnd, isNewForegroundSelfProcess: false, "Shell_TrayWnd"));
+        Assert.False(ScrollDismissPolicy.ShouldFadeAnchoredWindowOnForegroundChange(
+            WinA, taskbarHwnd, taskbarHwnd, isNewForegroundSelfProcess: false, "NotifyIconOverflowWindow"));
+        Assert.False(ScrollDismissPolicy.ShouldFadeAnchoredWindowOnForegroundChange(
+            WinA, altTabHwnd, altTabHwnd, isNewForegroundSelfProcess: false, "XamlExplorerHostIslandWindow"));
+        Assert.False(ScrollDismissPolicy.ShouldFadeAnchoredWindowOnForegroundChange(
+            WinA, popupOwnedByA, popupOwnedByA, isNewForegroundSelfProcess: false, "#32768"));
+
+        // Selecting another external window (e.g., Windows Terminal or another app) fades WinA's marks!
+        Assert.True(ScrollDismissPolicy.ShouldFadeAnchoredWindowOnForegroundChange(
+            WinA, WinB, WinB, isNewForegroundSelfProcess: false, "CASCADIA_HOSTING_WINDOW_CLASS"));
+
+        // Selecting the bare Desktop (Progman / WorkerW) fades WinA's marks too.
+        Assert.True(ScrollDismissPolicy.ShouldFadeAnchoredWindowOnForegroundChange(
+            WinA, WinB, WinB, isNewForegroundSelfProcess: false, "Progman"));
+    }
+
+    [Fact]
     public void ModelPromptToolSchemasAndConnectorErrorsMentionScrollFade()
     {
         string sysText = ClaudeAgentClient.BuildCachedSystemBlocks(1408, 792)[0]!["text"]!.GetValue<string>();
@@ -421,7 +460,7 @@ public sealed class Phase5ScrollDismissTests
         // Pure helper branches:
         Assert.Equal(string.Empty, AgentController.BuildPinnedAnnotationStatusLine(0, 0, hadPinnedAnnotationsInThread: false));
         Assert.Contains("5/24 (highest step #3)", AgentController.BuildPinnedAnnotationStatusLine(5, 5, hadPinnedAnnotationsInThread: true, highestStepNumber: 3));
-        Assert.Contains("2/24 (3 earlier mark(s) faded on scroll or were cleared", AgentController.BuildPinnedAnnotationStatusLine(2, 5, hadPinnedAnnotationsInThread: true));
+        Assert.Contains("2/24 (3 earlier mark(s) faded on scroll/window switch or were cleared", AgentController.BuildPinnedAnnotationStatusLine(2, 5, hadPinnedAnnotationsInThread: true));
         Assert.Contains("0 (all previous marks are gone", AgentController.BuildPinnedAnnotationStatusLine(0, 5, hadPinnedAnnotationsInThread: true));
         Assert.Contains("0 (no marks are currently visible", AgentController.BuildPinnedAnnotationStatusLine(0, 0, hadPinnedAnnotationsInThread: true));
 

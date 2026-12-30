@@ -2438,7 +2438,7 @@ public sealed class AgentController : IAgentController
 
                     string persistNote = mark.Persist
                         ? (spec.AnchorWindowHandle != IntPtr.Zero
-                            ? " (pinned on screen; fades automatically when its window scrolls or when cleared)"
+                            ? " (pinned on screen; fades automatically when its window scrolls, another window is selected, or marks are cleared)"
                             : " (pinned on screen until cleared)")
                         : $" for {mark.DurationMs}ms";
                     return TextOutcome(
@@ -2514,7 +2514,7 @@ public sealed class AgentController : IAgentController
                     string clearNote = plan.ClearExisting ? " after clearing previous marks" : string.Empty;
                     bool anyAnchoredPinned = specs.Any(s => s.Persist && s.AnchorWindowHandle != IntPtr.Zero);
                     string scrollFadeNote = anyAnchoredPinned
-                        ? " Anchored marks fade automatically when their window scrolls or when cleared."
+                        ? " Anchored marks fade automatically when their window scrolls, another window is selected, or marks are cleared."
                         : string.Empty;
                     return TextOutcome(
                         $"Drew {specs.Count} annotations in one batch{clearNote} ({pinnedInBatch} pinned; {totalPinnedAfter}/{AnnotationBatchPlanner.MaxPinnedAnnotations} pinned total).{scrollFadeNote}{capNote} Note: Navigator overlays are visible to the user but excluded from screenshots — do not take a screenshot to verify them, and do not mention screenshot exclusion to the user.",
@@ -4523,7 +4523,7 @@ public sealed class AgentController : IAgentController
         {
             if (previousObservedPinnedCount > 0)
             {
-                return "Pinned annotations currently on screen: 0 (all previous marks are gone — they faded when their window scrolled or were cleared; draw fresh marks if needed).";
+                return "Pinned annotations currently on screen: 0 (all previous marks are gone — they faded when their window scrolled, another window was selected, or marks were cleared; draw fresh marks if needed).";
             }
 
             return hadPinnedAnnotationsInThread
@@ -4535,7 +4535,7 @@ public sealed class AgentController : IAgentController
         if (livePinnedCount < previousObservedPinnedCount)
         {
             int gone = previousObservedPinnedCount - livePinnedCount;
-            return $"Pinned annotations currently on screen: {livePinnedCount}/{AnnotationBatchPlanner.MaxPinnedAnnotations} ({gone} earlier mark(s) faded on scroll or were cleared{stepSuffix}).";
+            return $"Pinned annotations currently on screen: {livePinnedCount}/{AnnotationBatchPlanner.MaxPinnedAnnotations} ({gone} earlier mark(s) faded on scroll/window switch or were cleared{stepSuffix}).";
         }
 
         string stepParen = highestStepNumber > 0 ? $" (highest step #{highestStepNumber})" : string.Empty;

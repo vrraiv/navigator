@@ -80,6 +80,7 @@ public partial class OverlayWindow : Window, IOverlayPresenter
         _anchorTracker.WindowPositionChanged += OnAnchoredWindowPositionChanged;
         _anchorTracker.WindowClosed += OnAnchoredWindowClosed;
         _anchorTracker.WindowScrollValueChanged += OnAnchoredWindowScrollValueChanged;
+        _anchorTracker.ForegroundWindowChanged += OnForegroundWindowChanged;
 
         _scrollDismissTracker = new ScrollDismissTracker(
             isTrackedWindow: IsAnchoredModelWindow,
@@ -334,6 +335,7 @@ public partial class OverlayWindow : Window, IOverlayPresenter
         _anchorTracker.WindowPositionChanged -= OnAnchoredWindowPositionChanged;
         _anchorTracker.WindowClosed -= OnAnchoredWindowClosed;
         _anchorTracker.WindowScrollValueChanged -= OnAnchoredWindowScrollValueChanged;
+        _anchorTracker.ForegroundWindowChanged -= OnForegroundWindowChanged;
         _anchorTracker.UntrackOwner(AnchorOwnerKey);
         if (_ownsAnchorTracker)
         {
@@ -530,6 +532,56 @@ public partial class OverlayWindow : Window, IOverlayPresenter
     private void OnAnchoredWindowScrollValueChanged(IntPtr rootHwnd, int idObject)
     {
         _scrollDismissTracker.NotifyNativeScrollEvent(rootHwnd, idObject);
+    }
+
+    private void OnForegroundWindowChanged(IntPtr newForegroundRootHwnd)
+    {
+        if (newForegroundRootHwnd == IntPtr.Zero)
+        {
+            return;
+        }
+
+        NativeMethods.GetWindowThreadProcessId(newForegroundRootHwnd, out uint pid);
+        bool isSelf = pid != 0 && pid == (uint)Environment.ProcessId;
+        IntPtr rootOwner = NativeMethods.GetRootOwnerWindow(newForegroundRootHwnd);
+        string className = NativeMethods.GetWindowClassName(newForegroundRootHwnd);
+
+        HandleForegroundWindowChanged(newForegroundRootHwnd, rootOwner, isSelf, className);
+    }
+
+    internal void HandleForegroundWindowChanged(
+        IntPtr newForegroundRootHwnd,
+        IntPtr newForegroundRootOwnerHwnd,
+        bool isNewForegroundSelfProcess,
+        string? newForegroundWindowClass)
+    {
+        List<IntPtr>? toFade = null;
+        lock (_anchoredModelHwndsSync)
+        {
+            foreach (IntPtr anchoredHwnd in _anchoredModelHwnds)
+            {
+                if (ScrollDismissPolicy.ShouldFadeAnchoredWindowOnForegroundChange(
+                        anchoredHwnd,
+                        newForegroundRootHwnd,
+                        newForegroundRootOwnerHwnd,
+                        isNewForegroundSelfProcess,
+                        newForegroundWindowClass))
+                {
+                    toFade ??= new List<IntPtr>();
+                    toFade.Add(anchoredHwnd);
+                }
+            }
+        }
+
+        if (toFade is null)
+        {
+            return;
+        }
+
+        foreach (IntPtr hwnd in toFade)
+        {
+            FadePinnedAnnotationsForWindow(hwnd);
+        }
     }
 
     private bool IsAnchoredModelWindow(IntPtr rootHwnd)
