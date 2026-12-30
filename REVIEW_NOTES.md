@@ -10,6 +10,7 @@ This file has two parts. The Handoff section summarizes where the project stands
 - **After a review pass:** Append one entry to the Review log. The heading is `### <YYYY-MM-DD HH:MM> · <agent> · <session or conversation id>`, followed by a `Scope:` line and bullets such as ``- [open] `path/file.cs:42` (high): <finding>``. The heading names the agent, Claude Code or Antigravity, and not the model.
 - **When a finding is settled:** Change its status tag where it stands and leave its wording alone. A new entry says what settled it.
 - **When the state of the project changes:** Update the Handoff section in the same pull request.
+- **How a change to this file reaches `main`:** Through a pull request, and in the same one as the work it describes where there is one. Two branches that both append at the end will conflict on merge, and the later one keeps both entries in date order.
 - **What stays out:** This repository is public. The file holds no keys, no personal details and nothing read from a user's screen.
 
 "Neon" in the entries is the owner's name for the Antigravity agent.
@@ -20,7 +21,7 @@ Written on December 30, 2026, against `main` at `a7651fa`.
 
 ### State of the work
 
-All five phases of `docs/IMPLEMENTATION_PLAN.md` are merged: accurate cost with the usage ledger, the settings file with spend limits, the Settings window, several marks in one call, and the new shapes with fade on scroll and window switch. Pull requests 1 to 19 are merged, none is open, and CI passes on `main`. The owner's practical acceptance testing is the next step, and it is expected to produce follow-up work.
+All five phases of `docs/IMPLEMENTATION_PLAN.md` are merged: accurate cost with the usage ledger, the settings file with spend limits, the Settings window, several marks in one call, and the new shapes with fade on scroll and window switch. Pull requests 1 to 19 are merged and CI passes on `main`. This file and the matching README corrections arrived in the pull request after them. The owner's practical acceptance testing is the next step, and it is expected to produce follow-up work.
 
 ### How work is done here
 
@@ -55,20 +56,18 @@ There are 27 items marked [open] in the log. They are grouped here, and each car
 - Whether the model holds back `Enter` in a search box when the request implies submitting (2026-12-27 21:49).
 - Whether the model follows the request-and-content rule, which no test can show (2026-12-27 09:03).
 
-#### Known limits that `README.md` states
+#### Known limits, all stated in `README.md`
 
 - The terminal guard does not cover Start search, the Explorer address bar, clipboard history or an unlisted terminal (2026-12-27 09:03).
 - The consequential-click check uses English labels and misses Run, Install and a key press in place of a click (2026-12-27 09:54).
 - In a browser, a button that appears after the turn began is not caught by the label check (2026-12-27 16:49).
 - An approval card can sit under the Quick Settings panel (2026-12-27 16:49).
-- Opening Start, Search or the notification centre fades all marks (2026-12-30 01:30).
-
-#### Known limits that `README.md` does not state
-
+- Opening Start, Search or the notification centre is expected to fade all marks; this has not been checked live (2026-12-30 01:30).
 - `user-settings.json` and `usage-ledger.jsonl` are matched by bare name, and the single-copy rule is per sign-in session (2026-12-28 16:24).
 - The handoff banner leaves the window title out for eight named browsers only (2026-12-28 14:03).
 - The text check for approval imitation compares pairs of marks within one call (2026-12-28 21:50).
 - The model's reason text and its `done` summary reach the status line and toast without that check (2026-12-28 21:34).
+- Marks on a minimized window are expected to fade when focus moves to another app; this comes from reading the code and has not been checked live.
 
 #### Code follow-ups
 
@@ -469,5 +468,5 @@ Scope: Closed the README gaps listed in the previous entry and moved this file i
 - The eight README items in the previous entry are marked [fixed]. `README.md` now covers: every Navigator window being refused; the "Run this in" and "Type this into" card headings; right-clicks in terminals and editors; clipboard history as an uncovered surface; the Quick Settings panel covering a card; the files held open during a run; the escalation rank rule; the rules for hand-editing `user-settings.json`; the seven keys that need a restart; marks on a minimized window; marks across two windows; Start and Search fading marks; the single-copy rule; `--verify-live`; and the rules for custom shortcuts.
 - The statement about a minimized window's marks comes from reading `OverlayWindow.xaml.cs` and `ScrollDismissTracker.cs`. It has not been checked live.
 - The restart-only keys were confirmed in `App.xaml.cs` and `MainWindow.xaml.cs`: each is passed to a service constructor or read once at start-up.
-- On publication, entry headings were changed to name the agent, Claude Code or Antigravity, in place of a model name. No finding was reworded.
+- On publication, all 48 earlier entry headings were changed to name the agent, Claude Code or Antigravity, in place of a model name. Two of those headings are Antigravity's. One Antigravity `Scope:` line and one agent id that used a model name were changed to match. This goes beyond the rule above, which allows only status tags to change; it was done once, and no finding was reworded. The owner's own format asks for the model in the heading, so whether headings name the agent or the model from here on is the owner's decision.
 - A Handoff section was added above the log. It is the one part of this file that is rewritten in place.
