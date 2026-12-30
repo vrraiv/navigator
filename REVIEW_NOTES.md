@@ -88,6 +88,8 @@ The plan's own list for after Phase 5: a click-through drawing layer that accept
 
 Two further candidates came out of the reviews. First, fading a mark when the pixels under it change would cover every way content can move, including following a link, which the scroll detection does not catch. Second, the cache-write share of cost suggests looking at how often the conversation is trimmed.
 
+Supporting other model providers alongside Anthropic is another candidate, so that the assistant is not tied to one streaming vision and tool-use API. Streaming agent turns and single-turn watcher checks need a shared client interface backed by one tool catalogue, translated into each provider's schema format. The rolling conversation also needs a provider-neutral turn format that keeps opaque per-turn state for reasoning or signature blocks, falling back to a plain-text handoff when switching providers mid-thread. For providers that rely on automatic prefix caching rather than server-side tool-result clearing, older screenshots and UI snapshots would be trimmed in periodic steps so that the prompt prefix stays stable between trims. Settings, the price table and the usage ledger would add per-provider API keys, effort mapping, and accounting for cached and reasoning tokens. Where a model returns normalized grid positions rather than capture pixels, its client adapter would scale coordinates before actions or annotations run.
+
 ## Review log
 
 ### 2026-12-26 10:06 · Gemini Carbon (High) · agy conversation 94796521-78a6-476d-9cde-f34b0bb253b3
