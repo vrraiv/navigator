@@ -58,6 +58,7 @@ public partial class OverlayWindow : Window, IOverlayPresenter
     private readonly ScrollDismissTracker _scrollDismissTracker;
     private UIElement? _selectedRegionVisual;
     private bool _isApprovalCardActive;
+    private volatile int _modelPinnedAnnotationCount;
     private volatile int _highestPinnedStepNumber;
     private DipRect? _activeApprovalCanvasDipRect;
     private PhysicalRect? _activeApprovalPhysicalRect;
@@ -91,7 +92,7 @@ public partial class OverlayWindow : Window, IOverlayPresenter
 
     public IntPtr Handle => _hwnd;
     public int PersistentAnnotationCount => _pinnedItems.Count;
-    public int ModelPinnedAnnotationCount => _pinnedItems.Count(i => !i.IsSystemOwned);
+    public int ModelPinnedAnnotationCount => _modelPinnedAnnotationCount;
     public int VisibleModelPinnedAnnotationCount => _pinnedItems.Count(i => !i.IsSystemOwned && i.Visual.Visibility == Visibility.Visible);
     public int HighestPinnedStepNumber => _highestPinnedStepNumber;
     public int ActiveSpotlightCutoutCount { get; private set; }
@@ -1520,6 +1521,7 @@ public partial class OverlayWindow : Window, IOverlayPresenter
 
     private void NotifyPinCountChanged()
     {
+        int modelCount = 0;
         int maxStep = 0;
         bool hasAnchoredModelMarks = false;
         lock (_anchoredModelHwndsSync)
@@ -1529,6 +1531,7 @@ public partial class OverlayWindow : Window, IOverlayPresenter
             {
                 if (!item.IsSystemOwned)
                 {
+                    modelCount++;
                     if (item.StepNumber is int s && s > maxStep)
                     {
                         maxStep = s;
@@ -1543,6 +1546,7 @@ public partial class OverlayWindow : Window, IOverlayPresenter
             }
         }
 
+        _modelPinnedAnnotationCount = modelCount;
         _highestPinnedStepNumber = maxStep;
         _scrollDismissTracker.SetActive(hasAnchoredModelMarks);
         PersistentAnnotationCountChanged?.Invoke(_pinnedItems.Count);

@@ -393,6 +393,86 @@ public sealed class Phase5ScrollDismissTests
         Assert.Equal((WinA, ScrollDismissPolicy.VkPageDown, false), overlay.ScrollKeyNotifications[0]);
     }
 
+    [Fact]
+    public async Task AgentController_FollowUpTurnReportsZeroPinnedMarksAfterScrollFade()
+    {
+        // Pure helper branches:
+        Assert.Equal(string.Empty, AgentController.BuildPinnedAnnotationStatusLine(0, 0, hadPinnedAnnotationsInThread: false));
+        Assert.Contains("5/24 (highest step #3)", AgentController.BuildPinnedAnnotationStatusLine(5, 5, hadPinnedAnnotationsInThread: true, highestStepNumber: 3));
+        Assert.Contains("2/24 (3 earlier mark(s) faded on scroll or were cleared", AgentController.BuildPinnedAnnotationStatusLine(2, 5, hadPinnedAnnotationsInThread: true));
+        Assert.Contains("0 (all previous marks are gone", AgentController.BuildPinnedAnnotationStatusLine(0, 5, hadPinnedAnnotationsInThread: true));
+        Assert.Contains("0 (no marks are currently visible", AgentController.BuildPinnedAnnotationStatusLine(0, 0, hadPinnedAnnotationsInThread: true));
+
+        // End-to-end follow-up turn in the same thread after user scrolls marks away:
+        var overlay = new ScrollRecordingOverlay();
+        var capturedRequests = new List<string>();
+        int apiCalls = 0;
+
+        using var client = new ClaudeAgentClient(new StubResponseHandler(reqBody =>
+        {
+            apiCalls++;
+            capturedRequests.Add(reqBody);
+            return apiCalls switch
+            {
+                1 => """
+                {
+                  "id": "m1", "type": "message", "role": "assistant", "model": "claude-haiku-5-5", "stop_reason": "tool_use",
+                  "content": [{
+                    "type": "tool_use",
+                    "id": "t_pin",
+                    "name": "draw_annotations",
+                    "input": {
+                      "marks": [
+                        { "id": "p1", "style": "highlight", "x": 140, "y": 140, "width": 200, "height": 40, "label": "Intro" },
+                        { "id": "p2", "style": "highlight", "x": 140, "y": 220, "width": 200, "height": 40, "label": "Body" }
+                      ]
+                    }
+                  }],
+                  "usage": { "input_tokens": 500, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 50 }
+                }
+                """,
+                2 => """
+                {
+                  "id": "m2", "type": "message", "role": "assistant", "model": "claude-haiku-5-5", "stop_reason": "end_turn",
+                  "content": [{ "type": "text", "text": "Highlighted 2 sections." }],
+                  "usage": { "input_tokens": 500, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 20 }
+                }
+                """,
+                _ => """
+                {
+                  "id": "m3", "type": "message", "role": "assistant", "model": "claude-haiku-5-5", "stop_reason": "end_turn",
+                  "content": [{ "type": "text", "text": "Saw 0 marks remain." }],
+                  "usage": { "input_tokens": 500, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 20 }
+                }
+                """
+            };
+        }));
+
+        var controller = new AgentController(
+            new AppSettings { OverlayPreviewDelayMs = 50 },
+            new FixedFrameCapture(),
+            new ScrollStubUia(WinA),
+            InputService.CreateSuppressed(),
+            overlay,
+            client,
+            apiKeyProvider: () => "sk-ant-test",
+            windowProbe: new FixedProbe(new WindowProbeInfo(WinA, "msedge", "Chrome_WidgetWin_1", "History - Edge", false, false)));
+
+        // Run 1: pins 2 highlights.
+        await controller.RunAsync("explain this page with highlights", dryRun: false, WinA, CancellationToken.None);
+        Assert.Equal(2, overlay.ModelPinnedAnnotationCount);
+        Assert.Contains("Pinned annotations currently on screen: 2/24", capturedRequests[1]);
+
+        // Between runs, user scrolls the window -> highlights fade out cleanly (0 pinned remain).
+        overlay.NotifyForegroundScrollKey(WinA, ScrollDismissPolicy.VkPageDown, altDown: false);
+        Assert.Equal(0, overlay.ModelPinnedAnnotationCount);
+
+        // Run 2 (follow-up in the same thread): Navigator MUST inform the model that 0 marks remain!
+        await controller.RunAsync("explain this page with highlights", dryRun: false, WinA, CancellationToken.None);
+        Assert.Equal(3, apiCalls);
+        Assert.Contains("Pinned annotations currently on screen: 0 (all previous marks are gone", capturedRequests[2]);
+    }
+
     private sealed class ScrollRecordingOverlay : IOverlayPresenter
     {
         public List<AnnotationSpec> PinnedSpecs { get; } = new();

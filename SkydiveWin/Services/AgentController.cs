@@ -98,6 +98,8 @@ public sealed class AgentController : IAgentController
         System.Windows.Rect RecordedPhysicalBounds);
 
     private string _threadActiveModel = string.Empty;
+    private bool _threadHadPinnedAnnotations;
+    private int _threadLastObservedPinnedAnnotations;
     private string _threadOriginalGoal = string.Empty;
     private bool _threadAwaitingUserAction;
     private SelectedScreenRegion? _currentRunSelectedRegion;
@@ -213,6 +215,8 @@ public sealed class AgentController : IAgentController
         _threadOriginalGoal = string.Empty;
         _threadAwaitingUserAction = false;
         _threadReadLocalData = false;
+        _threadHadPinnedAnnotations = false;
+        _threadLastObservedPinnedAnnotations = 0;
         _egressApprovedPages.Clear();
         _activeZoom = null;
         _motionAbortTracker = default;
@@ -619,6 +623,19 @@ public sealed class AgentController : IAgentController
                     $"Snap #{uiContext.SnapshotId}: {uiContext.Elements.Count} controls in \"{Truncate(windowDesc, 32)}\"{focusShort}");
 
                 // 2. Prepare optional focus crop (selected area takes priority over Point & Ask cursor crop)
+                int livePinnedNow = _overlay.ModelPinnedAnnotationCount;
+                int liveHighestStepNow = _overlay.HighestPinnedStepNumber;
+                string pinnedAnnotationsStatus = BuildPinnedAnnotationStatusLine(
+                    livePinnedNow,
+                    _threadLastObservedPinnedAnnotations,
+                    _threadHadPinnedAnnotations,
+                    liveHighestStepNow);
+                _threadLastObservedPinnedAnnotations = livePinnedNow;
+                if (livePinnedNow > 0)
+                {
+                    _threadHadPinnedAnnotations = true;
+                }
+
                 var (statePrompt, screenContent) = BuildTurnContextText(
                     turn,
                     totalTurnBudget,
@@ -627,7 +644,8 @@ public sealed class AgentController : IAgentController
                     uiContext,
                     includeImage,
                     lastImageTurn,
-                    isFollowUpFirstTurn: isFollowUpPrompt && isFirstTurnOfPrompt);
+                    isFollowUpFirstTurn: isFollowUpPrompt && isFirstTurnOfPrompt,
+                    pinnedAnnotationsStatus: pinnedAnnotationsStatus);
 
                 // Notes that quote window titles, element names or earlier tool output go under the screen-content
                 // header with the UIA snapshot. statePrompt holds only what Navigator itself states.
@@ -2396,6 +2414,13 @@ public sealed class AgentController : IAgentController
 
                     EmitState(AgentRunState.Annotating, dryRun);
                     _overlay.ShowAnnotation(spec);
+                    if (mark.Persist)
+                    {
+                        _threadHadPinnedAnnotations = true;
+                        _threadLastObservedPinnedAnnotations = Math.Min(
+                            AnnotationBatchPlanner.MaxPinnedAnnotations,
+                            Math.Max(_threadLastObservedPinnedAnnotations + 1, _overlay.ModelPinnedAnnotationCount));
+                    }
 
                     Log(mark.Persist
                         ? $"Pinned {mark.Style} annotation \"{mark.Label}\" at ({mark.ModelX}, {mark.ModelY}, {mark.ModelWidth}×{mark.ModelHeight}, bg={(spec.IsLightBackground ? "light" : "dark")})"
@@ -2457,6 +2482,15 @@ public sealed class AgentController : IAgentController
 
                     EmitState(AgentRunState.Annotating, dryRun);
                     _overlay.ShowAnnotations(specs, plan.ClearExisting);
+                    if (pinnedInBatch > 0)
+                    {
+                        _threadHadPinnedAnnotations = true;
+                        _threadLastObservedPinnedAnnotations = totalPinnedAfter;
+                    }
+                    else if (plan.ClearExisting)
+                    {
+                        _threadLastObservedPinnedAnnotations = 0;
+                    }
 
                     Log($"Drew batch of {specs.Count} annotations (pinned={pinnedInBatch}, totalPinned={totalPinnedAfter}/{AnnotationBatchPlanner.MaxPinnedAnnotations}, clearExisting={plan.ClearExisting}, skippedForCap={plan.SkippedForPinnedLimit})");
                     EmitActivity(specs.Count == 1
@@ -2490,6 +2524,7 @@ public sealed class AgentController : IAgentController
                 case "clear_annotations":
                 {
                     _overlay.ClearPersistentAnnotations();
+                    _threadLastObservedPinnedAnnotations = 0;
                     Log("Cleared all pinned overlay annotations.");
                     EmitActivity("Cleared pinned highlights.");
                     return TextOutcome("Cleared all pinned annotations from the screen.", isError: false, isDone: false, mutated: false);
@@ -4097,25 +4132,19 @@ public sealed class AgentController : IAgentController
         return null;
     }
 
-    private static IntPtr ResolveAnnotationAnchorWindow(
+    private IntPtr ResolveAnnotationAnchorWindow(
         int physicalCenterX,
         int physicalCenterY,
         IntPtr regionAnchorHwnd,
         IntPtr decisionRootHwnd)
     {
-        uint selfPid = (uint)Environment.ProcessId;
-        IntPtr hit = NativeMethods.WindowFromPoint(new NativeMethods.POINT { X = physicalCenterX, Y = physicalCenterY });
-        if (hit != IntPtr.Zero)
+        WindowProbeInfo atPoint = _windowProbe.GetAtPoint(physicalCenterX, physicalCenterY);
+        if (atPoint.RootHwnd != IntPtr.Zero
+            && !atPoint.IsSelfProcess
+            && (!NativeMethods.IsWindow(atPoint.RootHwnd)
+                || (NativeMethods.IsWindowVisible(atPoint.RootHwnd) && !NativeMethods.IsIconic(atPoint.RootHwnd))))
         {
-            IntPtr root = NativeMethods.GetRootWindow(hit);
-            if (root != IntPtr.Zero && NativeMethods.IsWindowVisible(root) && !NativeMethods.IsIconic(root))
-            {
-                NativeMethods.GetWindowThreadProcessId(root, out uint pid);
-                if (pid != 0 && pid != selfPid)
-                {
-                    return root;
-                }
-            }
+            return atPoint.RootHwnd;
         }
 
         if (regionAnchorHwnd != IntPtr.Zero && NativeMethods.IsWindow(regionAnchorHwnd) && !NativeMethods.IsIconic(regionAnchorHwnd))
@@ -4484,6 +4513,35 @@ public sealed class AgentController : IAgentController
             }
         };
 
+    public static string BuildPinnedAnnotationStatusLine(
+        int livePinnedCount,
+        int previousObservedPinnedCount,
+        bool hadPinnedAnnotationsInThread,
+        int highestStepNumber = 0)
+    {
+        if (livePinnedCount <= 0)
+        {
+            if (previousObservedPinnedCount > 0)
+            {
+                return "Pinned annotations currently on screen: 0 (all previous marks are gone — they faded when their window scrolled or were cleared; draw fresh marks if needed).";
+            }
+
+            return hadPinnedAnnotationsInThread
+                ? "Pinned annotations currently on screen: 0 (no marks are currently visible on screen)."
+                : string.Empty;
+        }
+
+        string stepSuffix = highestStepNumber > 0 ? $", highest step #{highestStepNumber}" : string.Empty;
+        if (livePinnedCount < previousObservedPinnedCount)
+        {
+            int gone = previousObservedPinnedCount - livePinnedCount;
+            return $"Pinned annotations currently on screen: {livePinnedCount}/{AnnotationBatchPlanner.MaxPinnedAnnotations} ({gone} earlier mark(s) faded on scroll or were cleared{stepSuffix}).";
+        }
+
+        string stepParen = highestStepNumber > 0 ? $" (highest step #{highestStepNumber})" : string.Empty;
+        return $"Pinned annotations currently on screen: {livePinnedCount}/{AnnotationBatchPlanner.MaxPinnedAnnotations}{stepParen}.";
+    }
+
     private static (string NavigatorStatus, string ScreenContent) BuildTurnContextText(
         int turn,
         int maxTurns,
@@ -4492,7 +4550,8 @@ public sealed class AgentController : IAgentController
         ForegroundUiContext uiContext,
         bool includeImage,
         int lastImageTurn,
-        bool isFollowUpFirstTurn = false)
+        bool isFollowUpFirstTurn = false,
+        string? pinnedAnnotationsStatus = null)
     {
         string modeNote = dryRun
             ? "MODE: Dry Run (Overlay Only) is ENABLED. Your tool calls will draw visual highlights on the user's screen without injecting OS clicks/keys. Preview the target action(s) clearly and call done once you have shown where to act.\n"
@@ -4508,11 +4567,15 @@ public sealed class AgentController : IAgentController
                         ? $"Frame change since previous image: {frame.DiffFromPrevious:P2} (screen appears unchanged)."
                         : $"Frame change since previous image: {frame.DiffFromPrevious:P2}.";
 
+        string pinnedLine = string.IsNullOrWhiteSpace(pinnedAnnotationsStatus)
+            ? string.Empty
+            : $"\n{pinnedAnnotationsStatus}";
+
         string dims = $"{frame.ScaleMap.TargetWidth}x{frame.ScaleMap.TargetHeight}";
         string navigatorStatus = $"""
             Turn: {turn}/{maxTurns}
             {modeNote}Screenshot coordinate space: {dims} (physical monitor {frame.ScaleMap.PhysicalWidth}x{frame.ScaleMap.PhysicalHeight}).
-            {diffNote}
+            {diffNote}{pinnedLine}
             """;
 
         string screenContent = $"""
