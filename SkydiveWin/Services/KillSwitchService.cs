@@ -36,6 +36,7 @@ public sealed class KillSwitchService : IDisposable
     public event Action? PushToTalkReleased;
     public event Action<bool>? ApprovalDecisionKeyPressed;
     public event Action? ClearAnnotationsKeyPressed;
+    public event Action<int, bool>? ScrollKeyPressed;
 
     public bool IsHookInstalled => _hookId != IntPtr.Zero;
     public uint PushToTalkVirtualKey => (uint)Volatile.Read(ref _pushToTalkVk);
@@ -144,9 +145,29 @@ public sealed class KillSwitchService : IDisposable
             {
                 var info = Marshal.PtrToStructure<NativeMethods.KBDLLHOOKSTRUCT>(lParam);
 
-                // Only respond to physical hardware key presses, not our own SendInput keystrokes.
+                // Only respond to physical hardware key presses for kill-switch, approvals, clear-all, and PTT
+                // so agent-injected SendInput keystrokes can never self-approve or stop a run.
+                // Exception: injected PageUp / PageDown (e.g., Navigator's own press_key or touchpad/macro drivers)
+                // still scroll the foreground window and should fade its pinned marks cleanly.
                 bool isInjected = (info.flags & NativeMethods.LLKHF_INJECTED) != 0;
-                if (!isInjected)
+                if (isInjected)
+                {
+                    if (isKeyDown)
+                    {
+                        bool altDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_MENU) & 0x8000) != 0;
+                        if (ShouldEmitScrollKey(
+                                info.vkCode,
+                                isKeyDown: true,
+                                isInjected: true,
+                                pinnedAnnotationsActive: Volatile.Read(ref _pinnedAnnotationsActive) == 1,
+                                altDown: altDown,
+                                pushToTalkVk: (uint)Volatile.Read(ref _pushToTalkVk)))
+                        {
+                            DispatchScrollKeyEvent(ScrollKeyPressed, (int)info.vkCode, altDown: false);
+                        }
+                    }
+                }
+                else
                 {
                     if (isKeyDown && info.vkCode == NativeMethods.VK_ESCAPE)
                     {
@@ -192,41 +213,59 @@ public sealed class KillSwitchService : IDisposable
                             return new IntPtr(1);
                         }
                     }
-                    else if (isKeyDown
-                             && Volatile.Read(ref _pinnedAnnotationsActive) == 1
-                             && info.vkCode == (uint)Volatile.Read(ref _clearAnnotationsVk))
-                    {
-                        uint requiredMods = (uint)Volatile.Read(ref _clearAnnotationsModifiers);
-                        bool ctrlDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_CONTROL) & 0x8000) != 0;
-                        bool altDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_MENU) & 0x8000) != 0;
-                        bool shiftDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_SHIFT) & 0x8000) != 0;
-                        bool winDown = ((NativeMethods.GetAsyncKeyState(0x5B) & 0x8000) != 0)
-                                    || ((NativeMethods.GetAsyncKeyState(0x5C) & 0x8000) != 0);
-
-                        bool needCtrl = (requiredMods & NativeMethods.MOD_CONTROL) != 0;
-                        bool needAlt = (requiredMods & NativeMethods.MOD_ALT) != 0;
-                        bool needShift = (requiredMods & NativeMethods.MOD_SHIFT) != 0;
-                        bool needWin = (requiredMods & NativeMethods.MOD_WIN) != 0;
-
-                        if (requiredMods != 0
-                            && ctrlDown == needCtrl
-                            && altDown == needAlt
-                            && shiftDown == needShift
-                            && winDown == needWin)
-                        {
-                            var skipPredicate = Volatile.Read(ref _skipClearAnnotationsPredicate);
-                            IntPtr fgHwnd = skipPredicate is not null ? NativeMethods.GetForegroundWindow() : IntPtr.Zero;
-                            if (skipPredicate is null || !skipPredicate(fgHwnd))
-                            {
-                                DispatchPushToTalkEvent(ClearAnnotationsKeyPressed);
-                                // Swallow the clear-overlays chord only while pinned annotations exist and an interactive widget isn't focused.
-                                return new IntPtr(1);
-                            }
-                        }
-                    }
                     else
                     {
+                        if (isKeyDown
+                            && Volatile.Read(ref _pinnedAnnotationsActive) == 1
+                            && info.vkCode == (uint)Volatile.Read(ref _clearAnnotationsVk))
+                        {
+                            uint requiredMods = (uint)Volatile.Read(ref _clearAnnotationsModifiers);
+                            bool ctrlDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_CONTROL) & 0x8000) != 0;
+                            bool altDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_MENU) & 0x8000) != 0;
+                            bool shiftDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_SHIFT) & 0x8000) != 0;
+                            bool winDown = ((NativeMethods.GetAsyncKeyState(0x5B) & 0x8000) != 0)
+                                        || ((NativeMethods.GetAsyncKeyState(0x5C) & 0x8000) != 0);
+
+                            bool needCtrl = (requiredMods & NativeMethods.MOD_CONTROL) != 0;
+                            bool needAlt = (requiredMods & NativeMethods.MOD_ALT) != 0;
+                            bool needShift = (requiredMods & NativeMethods.MOD_SHIFT) != 0;
+                            bool needWin = (requiredMods & NativeMethods.MOD_WIN) != 0;
+
+                            if (requiredMods != 0
+                                && ctrlDown == needCtrl
+                                && altDown == needAlt
+                                && shiftDown == needShift
+                                && winDown == needWin)
+                            {
+                                var skipPredicate = Volatile.Read(ref _skipClearAnnotationsPredicate);
+                                IntPtr fgHwnd = skipPredicate is not null ? NativeMethods.GetForegroundWindow() : IntPtr.Zero;
+                                if (skipPredicate is null || !skipPredicate(fgHwnd))
+                                {
+                                    DispatchPushToTalkEvent(ClearAnnotationsKeyPressed);
+                                    // Swallow the clear-overlays chord only while pinned annotations exist and an interactive widget isn't focused.
+                                    return new IntPtr(1);
+                                }
+                            }
+                        }
+
+                        // Fall through when the clear shortcut's modifiers did not match (e.g. ClearAnnotations = Ctrl+Shift+PageDown
+                        // while the user presses bare PageDown to scroll).
                         uint pttVk = (uint)Volatile.Read(ref _pushToTalkVk);
+                        if (isKeyDown)
+                        {
+                            bool altDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_MENU) & 0x8000) != 0;
+                            if (ShouldEmitScrollKey(
+                                    info.vkCode,
+                                    isKeyDown: true,
+                                    isInjected: false,
+                                    pinnedAnnotationsActive: Volatile.Read(ref _pinnedAnnotationsActive) == 1,
+                                    altDown: altDown,
+                                    pushToTalkVk: pttVk))
+                            {
+                                DispatchScrollKeyEvent(ScrollKeyPressed, (int)info.vkCode, altDown: false);
+                            }
+                        }
+
                         if (pttVk != 0 && info.vkCode == pttVk)
                         {
                             if (isKeyDown)
@@ -311,6 +350,53 @@ public sealed class KillSwitchService : IDisposable
             var (cb, val) = ((Action<bool>, bool))state!;
             cb(val);
         }, (handler, approved));
+    }
+
+    private static void DispatchScrollKeyEvent(Action<int, bool>? handler, int vkCode, bool altDown)
+    {
+        if (handler is null)
+        {
+            return;
+        }
+
+        ThreadPool.UnsafeQueueUserWorkItem(static state =>
+        {
+            var (cb, vk, alt) = ((Action<int, bool>, int, bool))state!;
+            try
+            {
+                cb(vk, alt);
+            }
+            catch
+            {
+                // Ignore listener errors from hook dispatch.
+            }
+        }, (handler, vkCode, altDown));
+    }
+
+    public static bool ShouldEmitScrollKey(
+        uint vkCode,
+        bool isKeyDown,
+        bool isInjected,
+        bool pinnedAnnotationsActive,
+        bool altDown,
+        uint pushToTalkVk)
+    {
+        if (!isKeyDown || !pinnedAnnotationsActive || altDown)
+        {
+            return false;
+        }
+
+        if (vkCode != NativeMethods.VK_PRIOR && vkCode != NativeMethods.VK_NEXT)
+        {
+            return false;
+        }
+
+        if (!isInjected && pushToTalkVk != 0 && vkCode == pushToTalkVk)
+        {
+            return false;
+        }
+
+        return true;
     }
 
     public static bool TryResolveVirtualKey(string? hotkeyName, out uint vk)

@@ -28,10 +28,14 @@ public sealed class WindowAnchorTracker : IDisposable
     private IntPtr _locationHook;
     private IntPtr _minimizeHook;
     private IntPtr _lifecycleHook;
+    private IntPtr _scrollValueHook;
+    private IntPtr _foregroundHook;
     private bool _disposed;
 
     public event Action<IntPtr, int, int, bool>? WindowPositionChanged;
     public event Action<IntPtr>? WindowClosed;
+    public event Action<IntPtr, int>? WindowScrollValueChanged;
+    public event Action<IntPtr>? ForegroundWindowChanged;
 
     public WindowAnchorTracker()
     {
@@ -78,6 +82,25 @@ public sealed class WindowAnchorTracker : IDisposable
 
         EnsureHooksInstalled();
         return true;
+    }
+
+    public void UntrackWindow(IntPtr hwnd, string ownerKey)
+    {
+        if (hwnd == IntPtr.Zero || !_tracked.TryGetValue(hwnd, out var entry))
+        {
+            return;
+        }
+
+        entry.Owners.Remove(ownerKey);
+        if (entry.Owners.Count == 0)
+        {
+            _tracked.Remove(hwnd);
+        }
+
+        if (_tracked.Count == 0)
+        {
+            UninstallHooks();
+        }
     }
 
     public void UntrackOwner(string ownerKey)
@@ -178,6 +201,30 @@ public sealed class WindowAnchorTracker : IDisposable
                 0,
                 NativeMethods.WINEVENT_OUTOFCONTEXT);
         }
+
+        if (_scrollValueHook == IntPtr.Zero)
+        {
+            _scrollValueHook = NativeMethods.SetWinEventHook(
+                NativeMethods.EVENT_OBJECT_VALUECHANGE,
+                NativeMethods.EVENT_OBJECT_VALUECHANGE,
+                IntPtr.Zero,
+                _eventCallback,
+                0,
+                0,
+                NativeMethods.WINEVENT_OUTOFCONTEXT);
+        }
+
+        if (_foregroundHook == IntPtr.Zero)
+        {
+            _foregroundHook = NativeMethods.SetWinEventHook(
+                NativeMethods.EVENT_SYSTEM_FOREGROUND,
+                NativeMethods.EVENT_SYSTEM_FOREGROUND,
+                IntPtr.Zero,
+                _eventCallback,
+                0,
+                0,
+                NativeMethods.WINEVENT_OUTOFCONTEXT);
+        }
     }
 
     private void UninstallHooks()
@@ -199,6 +246,18 @@ public sealed class WindowAnchorTracker : IDisposable
             NativeMethods.UnhookWinEvent(_lifecycleHook);
             _lifecycleHook = IntPtr.Zero;
         }
+
+        if (_scrollValueHook != IntPtr.Zero)
+        {
+            NativeMethods.UnhookWinEvent(_scrollValueHook);
+            _scrollValueHook = IntPtr.Zero;
+        }
+
+        if (_foregroundHook != IntPtr.Zero)
+        {
+            NativeMethods.UnhookWinEvent(_foregroundHook);
+            _foregroundHook = IntPtr.Zero;
+        }
     }
 
     private void OnWinEvent(
@@ -210,7 +269,36 @@ public sealed class WindowAnchorTracker : IDisposable
         uint dwEventThread,
         uint dwmsEventTime)
     {
-        if (_disposed || hwnd == IntPtr.Zero || idObject != NativeMethods.OBJID_WINDOW || idChild != NativeMethods.CHILDID_SELF)
+        if (_disposed || hwnd == IntPtr.Zero)
+        {
+            return;
+        }
+
+        if (eventType == NativeMethods.EVENT_SYSTEM_FOREGROUND)
+        {
+            if (_tracked.Count > 0)
+            {
+                IntPtr fgRoot = NativeMethods.GetRootWindow(hwnd);
+                if (fgRoot != IntPtr.Zero)
+                {
+                    ForegroundWindowChanged?.Invoke(fgRoot);
+                }
+            }
+            return;
+        }
+
+        if (eventType == NativeMethods.EVENT_OBJECT_VALUECHANGE
+            && idObject is NativeMethods.OBJID_VSCROLL or NativeMethods.OBJID_HSCROLL)
+        {
+            IntPtr root = NativeMethods.GetRootWindow(hwnd);
+            if (root != IntPtr.Zero && _tracked.ContainsKey(root))
+            {
+                WindowScrollValueChanged?.Invoke(root, idObject);
+            }
+            return;
+        }
+
+        if (idObject != NativeMethods.OBJID_WINDOW || idChild != NativeMethods.CHILDID_SELF)
         {
             return;
         }

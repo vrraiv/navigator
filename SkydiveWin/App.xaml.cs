@@ -446,6 +446,9 @@ public partial class App : Application
         // 10. Live Phase 5a New Shapes Overlay Check (polyline, freehand, step badges, mark connectors, multi-cutout spotlight)
         var (phase5ShapesOk, phase5ShapesDetail) = await VerifyPhase5ShapesAsync(mainWindow.Overlay, sm);
 
+        // 11. Live Phase 5b Fade-on-Scroll Self-Check (on-demand WH_MOUSE_LL lifecycle, wheel/PageDown fade, handoff/other-window isolation)
+        var (fadeOnScrollOk, fadeOnScrollDetail) = await VerifyFadeOnScrollAsync(mainWindow.Overlay);
+
         bool allPassed = clickThroughStyleOk
                       && hitPassThroughOk
                       && hookOk
@@ -463,7 +466,8 @@ public partial class App : Application
                       && liveArtifactOk != false
                       && settingsWindowOk
                       && batchAnnotationsOk
-                      && phase5ShapesOk;
+                      && phase5ShapesOk
+                      && fadeOnScrollOk;
 
         var report = string.Join(Environment.NewLine, new[]
         {
@@ -484,7 +488,8 @@ public partial class App : Application
             $"LiveWebView2ArtifactSmokeOk={liveArtifactOk?.ToString() ?? "Skipped"} ({artifactDetail})",
             $"SettingsWindowLayoutOk={settingsWindowOk} ({settingsWindowDetail})",
             $"BatchAnnotationsOk={batchAnnotationsOk} ({batchAnnotationsDetail})",
-            $"Phase5ShapesOk={phase5ShapesOk} ({phase5ShapesDetail})"
+            $"Phase5ShapesOk={phase5ShapesOk} ({phase5ShapesDetail})",
+            $"FadeOnScrollOk={fadeOnScrollOk} ({fadeOnScrollDetail})"
         });
 
         string? outFile = args
@@ -852,13 +857,29 @@ public partial class App : Application
             && overlay.PersistentAnnotationCount == AnnotationBatchPlanner.MaxPinnedAnnotations + 1;
         overlay.RemovePersistentAnnotation("handoff-verify");
 
+        // Regression: at the 24-mark cap, clearExisting=true MUST clear the 24 old marks and render all replacement marks.
+        overlay.ShowAnnotations(specs2, clearExisting: true);
+        await Task.Delay(40);
+        bool replaceAtCapOk = overlay.ModelPinnedAnnotationCount == 2
+            && overlay.VisibleModelPinnedAnnotationCount == 2;
+
+        // Regression: a batch pushing past 24 stops cleanly at MaxPinnedAnnotations (24), never overflowing.
+        var overflowSpecs = Enumerable.Range(0, AnnotationBatchPlanner.MaxPinnedAnnotations + 3)
+            .Select(i => new AnnotationSpec(
+                $"over-{i}", AnnotationStyle.Target, 120 + (i % 6) * 80, 120 + (i / 6) * 80, 0, 0,
+                null, null, $"O{i}", null, OverlayAccent.Annotation, Persist: true, DurationMs: 0, IntPtr.Zero))
+            .ToList();
+        overlay.ShowAnnotations(overflowSpecs, clearExisting: false);
+        await Task.Delay(40);
+        bool batchCapEnforcedOk = overlay.ModelPinnedAnnotationCount == AnnotationBatchPlanner.MaxPinnedAnnotations;
+
         overlay.ClearPersistentAnnotations();
         await Task.Delay(40);
         int countCleared = overlay.PersistentAnnotationCount;
 
         bool approvalHideOk = visibleBefore == 5 && visibleDuringApproval == 0 && visibleAfter == 5;
-        bool ok = count5 == 5 && count2 == 2 && countCleared == 0 && clipOn && clipOff && approvalHideOk && handoffKeptAtCap;
-        return (ok, $"batch5={count5}, replaced={count2}, cleared={countCleared}, approvalClipOk={clipOn && clipOff}, approvalHideOk={approvalHideOk}, handoffAtCapOk={handoffKeptAtCap}");
+        bool ok = count5 == 5 && count2 == 2 && countCleared == 0 && clipOn && clipOff && approvalHideOk && handoffKeptAtCap && replaceAtCapOk && batchCapEnforcedOk;
+        return (ok, $"batch5={count5}, replaced={count2}, cleared={countCleared}, approvalClipOk={clipOn && clipOff}, approvalHideOk={approvalHideOk}, handoffAtCapOk={handoffKeptAtCap}, replaceAtCapOk={replaceAtCapOk}, batchCapOk={batchCapEnforcedOk}");
     }
 
     private static async Task<(bool Passed, string Detail)> VerifyPhase5ShapesAsync(
@@ -1098,6 +1119,134 @@ public partial class App : Application
                && clearedCount == 0
                && clearedCutouts == 0;
         return (ok, $"shapes={countWithConn}, cutouts={cutoutsActive}, stepContinueOk={stepContinueOk}, followUpConnOk={followUpConnOk}, liveConnTrackOk={liveConnectorTrackOk}, approvalToggleOk={hiddenDuringApproval && restoredAfterApproval}, cleared={clearedCount}/{clearedCutouts}");
+    }
+
+    private static async Task<(bool Passed, string Detail)> VerifyFadeOnScrollAsync(OverlayWindow overlay)
+    {
+        overlay.ClearPersistentAnnotations();
+        await Task.Delay(30);
+        bool hookOffWhenIdle = !overlay.IsScrollHookInstalled && !overlay.IsTouchpadRawInputRegistered;
+
+        var winA = new Window
+        {
+            Width = 240, Height = 180, Left = 80, Top = 80,
+            WindowStyle = WindowStyle.None, ShowInTaskbar = false, ShowActivated = false, Opacity = 0.01
+        };
+        var winB = new Window
+        {
+            Width = 240, Height = 180, Left = 420, Top = 80,
+            WindowStyle = WindowStyle.None, ShowInTaskbar = false, ShowActivated = false, Opacity = 0.01
+        };
+
+        try
+        {
+            winA.Show();
+            winB.Show();
+            await Task.Delay(35);
+            IntPtr hwndA = new WindowInteropHelper(winA).Handle;
+            IntPtr hwndB = new WindowInteropHelper(winB).Handle;
+
+            var aBox = new AnnotationSpec(
+                "scroll-a1", AnnotationStyle.Box, 100, 100, 140, 50, null, null, "A1", null,
+                OverlayAccent.Annotation, Persist: true, DurationMs: 0, AnchorWindowHandle: hwndA, ClientId: "scroll-a1");
+            var aSpot = new AnnotationSpec(
+                "scroll-a2", AnnotationStyle.Spotlight, 100, 170, 140, 50, null, null, "A2", null,
+                OverlayAccent.DoubleClick, Persist: true, DurationMs: 0, AnchorWindowHandle: hwndA,
+                SpotlightCutouts: [new PhysicalRect(100, 170, 140, 50)]);
+            var aHandoff = new AnnotationSpec(
+                "handoff-scroll", AnnotationStyle.Box, 110, 230, 140, 40, null, null, "Your turn", null,
+                OverlayAccent.Annotation, Persist: true, DurationMs: 0, AnchorWindowHandle: hwndA, IsSystemOwned: true);
+            var bBox = new AnnotationSpec(
+                "scroll-b1", AnnotationStyle.Box, 440, 100, 140, 50, null, null, "B1", null,
+                OverlayAccent.TypeOrKey, Persist: true, DurationMs: 0, AnchorWindowHandle: hwndB, ClientId: "scroll-b1");
+            var connAB = new AnnotationSpec(
+                "scroll-conn", AnnotationStyle.Connector, 510, 125, 0, 0, 170, 125, "link", null,
+                OverlayAccent.DoubleClick, Persist: true, DurationMs: 0, AnchorWindowHandle: IntPtr.Zero,
+                ArrowEnd: true, Curved: true, FromMarkClientId: "scroll-a1", ToMarkClientId: "scroll-b1",
+                ConnectorFromBounds: new PhysicalRect(100, 100, 140, 50),
+                ConnectorToBounds: new PhysicalRect(440, 100, 140, 50));
+
+            overlay.ShowAnnotations([aBox, aSpot, aHandoff, bBox, connAB], clearExisting: true);
+            await Task.Delay(40);
+
+            uint uiThreadId = NativeMethods.GetCurrentThreadId();
+            bool rawInputRegisteredWhenPinned = overlay.IsTouchpadRawInputRegistered;
+            bool hookOnWhenPinned = overlay.IsScrollHookInstalled
+                && overlay.ScrollHookThreadId != 0
+                && overlay.ScrollHookThreadId != uiThreadId
+                && overlay.ModelPinnedAnnotationCount == 4
+                && overlay.PersistentAnnotationCount == 5
+                && overlay.ActiveSpotlightCutoutCount == 1;
+
+            // Tiny touchpad micro-jitter (-25) must NOT dismiss marks.
+            bool jitterTriggered = overlay.SimulateScrollWheelForVerification(hwndA, -25);
+            await Task.Delay(25);
+            bool jitterIgnoredOk = !jitterTriggered && overlay.ModelPinnedAnnotationCount == 4;
+
+            // Real mouse wheel notch (-120) on winA fades winA's 2 model marks + linked connector while keeping winB and handoff.
+            bool wheelTriggered = overlay.SimulateScrollWheelForVerification(hwndA, -120);
+            await Task.Delay(40);
+            bool wheelFadedWinAOk = wheelTriggered
+                && overlay.ModelPinnedAnnotationCount == 1
+                && overlay.ActiveSpotlightCutoutCount == 0
+                && overlay.FadingPinnedVisualCount > 0;
+            bool handoffAndWinBKeptOk = overlay.PersistentAnnotationCount == 2; // handoff-scroll + scroll-b1
+
+            // Wait for 280ms smooth fade animation (plus fallback cleanup timer on locked displays) to finish.
+            for (int waitStep = 0; waitStep < 15 && overlay.FadingPinnedVisualCount > 0; waitStep++)
+            {
+                await Task.Delay(40);
+            }
+            bool fadeCompletedOk = overlay.FadingPinnedVisualCount == 0;
+
+            // PageDown on winB fades scroll-b1 and uninstalls WH_MOUSE_LL once 0 anchored model marks remain (keeping handoff-scroll).
+            bool pageDownTriggered = overlay.SimulateScrollKeyForVerification(hwndB, NativeMethods.VK_NEXT);
+            await Task.Delay(40);
+            bool pageDownWinBOk = pageDownTriggered
+                && overlay.ModelPinnedAnnotationCount == 0
+                && overlay.PersistentAnnotationCount == 1
+                && !overlay.IsScrollHookInstalled
+                && !overlay.IsTouchpadRawInputRegistered
+                && overlay.ScrollHookThreadId == 0;
+
+            // Re-pin on winB to verify foreground window switching: self-focus, owned popup, and taskbar keep marks;
+            // selecting another external window fades winB's mark while keeping handoff-scroll.
+            overlay.ShowAnnotations([bBox], clearExisting: false);
+            await Task.Delay(40);
+            IntPtr fakeSelf = new(0x7001);
+            IntPtr fakePopup = new(0x7002);
+            IntPtr fakeOtherApp = new(0x7003);
+            overlay.HandleForegroundWindowChanged(fakeSelf, fakeSelf, isNewForegroundSelfProcess: true, "HwndWrapper[Navigator;;]");
+            overlay.HandleForegroundWindowChanged(fakePopup, hwndB, isNewForegroundSelfProcess: false, "Chrome_WidgetWin_2");
+            overlay.HandleForegroundWindowChanged(fakePopup, fakePopup, isNewForegroundSelfProcess: false, "Shell_TrayWnd");
+            bool keptOnSelfPopupTaskbar = overlay.ModelPinnedAnnotationCount == 1;
+
+            overlay.HandleForegroundWindowChanged(fakeOtherApp, fakeOtherApp, isNewForegroundSelfProcess: false, "CASCADIA_HOSTING_WINDOW_CLASS");
+            await Task.Delay(40);
+            bool foregroundSwitchFadedOk = keptOnSelfPopupTaskbar
+                && overlay.ModelPinnedAnnotationCount == 0
+                && overlay.PersistentAnnotationCount == 1
+                && !overlay.IsScrollHookInstalled
+                && !overlay.IsTouchpadRawInputRegistered;
+
+            await Task.Delay(340);
+            overlay.ClearPersistentAnnotations();
+            await Task.Delay(30);
+            bool hookOffAfterClear = !overlay.IsScrollHookInstalled
+                && !overlay.IsTouchpadRawInputRegistered
+                && overlay.ScrollHookThreadId == 0
+                && overlay.PersistentAnnotationCount == 0;
+
+            bool hookLifecycleOk = hookOffWhenIdle && hookOnWhenPinned && hookOffAfterClear;
+            bool ok = hookLifecycleOk && jitterIgnoredOk && wheelFadedWinAOk && handoffAndWinBKeptOk && fadeCompletedOk && pageDownWinBOk && foregroundSwitchFadedOk;
+            return (ok, $"hookLifecycleOk={hookLifecycleOk} (dedicatedThread={hookOnWhenPinned}, ptpRawInput={rawInputRegisteredWhenPinned}), jitterIgnoredOk={jitterIgnoredOk}, wheelFadedWinAOk={wheelFadedWinAOk}, handoffAndWinBKeptOk={handoffAndWinBKeptOk}, fadeCompletedOk={fadeCompletedOk}, pageDownWinBOk={pageDownWinBOk}, foregroundSwitchFadedOk={foregroundSwitchFadedOk}");
+        }
+        finally
+        {
+            overlay.ClearPersistentAnnotations();
+            winA.Close();
+            winB.Close();
+        }
     }
 
     private sealed class StubAnthropicHandler : HttpMessageHandler

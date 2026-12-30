@@ -52,8 +52,13 @@ public partial class OverlayWindow : Window, IOverlayPresenter
     private readonly bool _ownsAnchorTracker;
     private readonly List<PinnedAnnotationItem> _pinnedItems = new();
     private readonly HashSet<UIElement> _transientModelVisuals = new();
+    private readonly Dictionary<UIElement, DispatcherTimer> _fadingPinnedVisuals = new();
+    private readonly object _anchoredModelHwndsSync = new();
+    private readonly HashSet<IntPtr> _anchoredModelHwnds = new();
+    private readonly ScrollDismissTracker _scrollDismissTracker;
     private UIElement? _selectedRegionVisual;
     private bool _isApprovalCardActive;
+    private volatile int _modelPinnedAnnotationCount;
     private volatile int _highestPinnedStepNumber;
     private DipRect? _activeApprovalCanvasDipRect;
     private PhysicalRect? _activeApprovalPhysicalRect;
@@ -74,6 +79,12 @@ public partial class OverlayWindow : Window, IOverlayPresenter
         _anchorTracker = sharedAnchorTracker ?? new WindowAnchorTracker();
         _anchorTracker.WindowPositionChanged += OnAnchoredWindowPositionChanged;
         _anchorTracker.WindowClosed += OnAnchoredWindowClosed;
+        _anchorTracker.WindowScrollValueChanged += OnAnchoredWindowScrollValueChanged;
+        _anchorTracker.ForegroundWindowChanged += OnForegroundWindowChanged;
+
+        _scrollDismissTracker = new ScrollDismissTracker(
+            isTrackedWindow: IsAnchoredModelWindow,
+            onWindowScrolled: hwnd => FadePinnedAnnotationsForWindow(hwnd));
 
         Loaded += OnLoaded;
         Closed += OnClosed;
@@ -82,13 +93,17 @@ public partial class OverlayWindow : Window, IOverlayPresenter
 
     public IntPtr Handle => _hwnd;
     public int PersistentAnnotationCount => _pinnedItems.Count;
-    public int ModelPinnedAnnotationCount => _pinnedItems.Count(i => !i.IsSystemOwned);
+    public int ModelPinnedAnnotationCount => _modelPinnedAnnotationCount;
     public int VisibleModelPinnedAnnotationCount => _pinnedItems.Count(i => !i.IsSystemOwned && i.Visual.Visibility == Visibility.Visible);
     public int HighestPinnedStepNumber => _highestPinnedStepNumber;
     public int ActiveSpotlightCutoutCount { get; private set; }
     public PhysicalRect? ActiveApprovalPhysicalRect => _activeApprovalPhysicalRect;
     public bool IsApprovalCardActive => _isApprovalCardActive;
     public bool HasActiveApprovalClip => _activeApprovalCanvasDipRect is { IsEmpty: false };
+    internal bool IsScrollHookInstalled => _scrollDismissTracker.IsHookInstalled;
+    internal uint ScrollHookThreadId => _scrollDismissTracker.HookThreadId;
+    internal bool IsTouchpadRawInputRegistered => _scrollDismissTracker.IsTouchpadRawInputRegistered;
+    internal int FadingPinnedVisualCount => _fadingPinnedVisuals.Count;
 
     public IReadOnlyDictionary<string, PhysicalRect> GetPinnedMarkBoundsByClientId()
     {
@@ -278,6 +293,11 @@ public partial class OverlayWindow : Window, IOverlayPresenter
         {
             visual.Visibility = transientVisibility;
         }
+
+        foreach (UIElement visual in _fadingPinnedVisuals.Keys)
+        {
+            visual.Visibility = transientVisibility;
+        }
     }
 
     private void UpdateApprovalClipGeometry()
@@ -310,8 +330,12 @@ public partial class OverlayWindow : Window, IOverlayPresenter
     private void OnClosed(object? sender, EventArgs e)
     {
         _toastTimer.Stop();
+        ClearFadingPinnedVisuals();
+        _scrollDismissTracker.Dispose();
         _anchorTracker.WindowPositionChanged -= OnAnchoredWindowPositionChanged;
         _anchorTracker.WindowClosed -= OnAnchoredWindowClosed;
+        _anchorTracker.WindowScrollValueChanged -= OnAnchoredWindowScrollValueChanged;
+        _anchorTracker.ForegroundWindowChanged -= OnForegroundWindowChanged;
         _anchorTracker.UntrackOwner(AnchorOwnerKey);
         if (_ownsAnchorTracker)
         {
@@ -476,11 +500,236 @@ public partial class OverlayWindow : Window, IOverlayPresenter
             PersistentAnnotationCanvas.Children.Remove(item.Visual);
         }
 
+        ClearFadingPinnedVisuals();
         _pinnedItems.Clear();
         _anchorTracker.UntrackOwner(AnchorOwnerKey);
         RebuildSpotlightDimLayer();
         NotifyPinCountChanged();
     }
+
+    private void ClearFadingPinnedVisuals()
+    {
+        if (_fadingPinnedVisuals.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var (visual, timer) in _fadingPinnedVisuals)
+        {
+            timer.Stop();
+            visual.BeginAnimation(OpacityProperty, null);
+            PersistentAnnotationCanvas.Children.Remove(visual);
+        }
+
+        _fadingPinnedVisuals.Clear();
+    }
+
+    public void NotifyForegroundScrollKey(IntPtr foregroundRootHwnd, int virtualKey, bool altDown)
+    {
+        _scrollDismissTracker.NotifyScrollKey(foregroundRootHwnd, virtualKey, altDown);
+    }
+
+    private void OnAnchoredWindowScrollValueChanged(IntPtr rootHwnd, int idObject)
+    {
+        _scrollDismissTracker.NotifyNativeScrollEvent(rootHwnd, idObject);
+    }
+
+    private void OnForegroundWindowChanged(IntPtr newForegroundRootHwnd)
+    {
+        if (newForegroundRootHwnd == IntPtr.Zero)
+        {
+            return;
+        }
+
+        NativeMethods.GetWindowThreadProcessId(newForegroundRootHwnd, out uint pid);
+        bool isSelf = pid != 0 && pid == (uint)Environment.ProcessId;
+        IntPtr rootOwner = NativeMethods.GetRootOwnerWindow(newForegroundRootHwnd);
+        string className = NativeMethods.GetWindowClassName(newForegroundRootHwnd);
+
+        HandleForegroundWindowChanged(newForegroundRootHwnd, rootOwner, isSelf, className);
+    }
+
+    internal void HandleForegroundWindowChanged(
+        IntPtr newForegroundRootHwnd,
+        IntPtr newForegroundRootOwnerHwnd,
+        bool isNewForegroundSelfProcess,
+        string? newForegroundWindowClass)
+    {
+        List<IntPtr>? toFade = null;
+        lock (_anchoredModelHwndsSync)
+        {
+            foreach (IntPtr anchoredHwnd in _anchoredModelHwnds)
+            {
+                if (ScrollDismissPolicy.ShouldFadeAnchoredWindowOnForegroundChange(
+                        anchoredHwnd,
+                        newForegroundRootHwnd,
+                        newForegroundRootOwnerHwnd,
+                        isNewForegroundSelfProcess,
+                        newForegroundWindowClass))
+                {
+                    toFade ??= new List<IntPtr>();
+                    toFade.Add(anchoredHwnd);
+                }
+            }
+        }
+
+        if (toFade is null)
+        {
+            return;
+        }
+
+        foreach (IntPtr hwnd in toFade)
+        {
+            FadePinnedAnnotationsForWindow(hwnd);
+        }
+    }
+
+    private bool IsAnchoredModelWindow(IntPtr rootHwnd)
+    {
+        if (rootHwnd == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        lock (_anchoredModelHwndsSync)
+        {
+            return _anchoredModelHwnds.Contains(rootHwnd);
+        }
+    }
+
+    /// <summary>
+    /// Smoothly fades out and removes pinned model-drawn annotations anchored to <paramref name="hwnd"/>
+    /// (plus any mark-linked connectors attached to those marks) when the window scrolls, while leaving
+    /// Navigator's own system-owned handoff highlights and marks on other windows untouched.
+    /// </summary>
+    public void FadePinnedAnnotationsForWindow(IntPtr hwnd, int fadeDurationMs = 280)
+    {
+        if (hwnd == IntPtr.Zero)
+        {
+            return;
+        }
+
+        if (!Dispatcher.CheckAccess())
+        {
+            if (!Dispatcher.HasShutdownStarted && !Dispatcher.HasShutdownFinished)
+            {
+                Dispatcher.InvokeAsync(() => FadePinnedAnnotationsForWindow(hwnd, fadeDurationMs));
+            }
+            return;
+        }
+
+        var fadingItemIds = new HashSet<string>(StringComparer.Ordinal);
+        var toFade = new List<PinnedAnnotationItem>();
+
+        foreach (PinnedAnnotationItem item in _pinnedItems)
+        {
+            if (!item.IsSystemOwned && item.AnchorHwnd == hwnd)
+            {
+                fadingItemIds.Add(item.Id);
+                toFade.Add(item);
+            }
+        }
+
+        if (toFade.Count == 0)
+        {
+            return;
+        }
+
+        // Also fade any pinned mark-linked connectors attached to one of the fading marks so they never snap or dangle.
+        foreach (PinnedAnnotationItem item in _pinnedItems)
+        {
+            if (item.IsSystemOwned || fadingItemIds.Contains(item.Id) || !item.HasLinkedConnectorEndpoints)
+            {
+                continue;
+            }
+
+            if ((item.FromMarkItemId is not null && fadingItemIds.Contains(item.FromMarkItemId))
+                || (item.ToMarkItemId is not null && fadingItemIds.Contains(item.ToMarkItemId)))
+            {
+                fadingItemIds.Add(item.Id);
+                toFade.Add(item);
+            }
+        }
+
+        bool anySpotlightRemoved = false;
+        for (int i = _pinnedItems.Count - 1; i >= 0; i--)
+        {
+            if (fadingItemIds.Contains(_pinnedItems[i].Id))
+            {
+                if (_pinnedItems[i].Style == AnnotationStyle.Spotlight)
+                {
+                    anySpotlightRemoved = true;
+                }
+
+                _pinnedItems.RemoveAt(i);
+            }
+        }
+
+        bool stillAnchoredToHwnd = _pinnedItems.Any(i => i.AnchorHwnd == hwnd);
+        if (!stillAnchoredToHwnd)
+        {
+            _anchorTracker.UntrackWindow(hwnd, AnchorOwnerKey);
+        }
+
+        if (_pinnedItems.Count == 0)
+        {
+            _anchorTracker.UntrackOwner(AnchorOwnerKey);
+        }
+
+        if (anySpotlightRemoved)
+        {
+            RebuildSpotlightDimLayer();
+        }
+
+        NotifyPinCountChanged();
+
+        int clampedFadeMs = Math.Clamp(fadeDurationMs, 80, 800);
+        foreach (PinnedAnnotationItem item in toFade)
+        {
+            UIElement visual = item.Visual;
+            if (_isApprovalCardActive || visual.Visibility != Visibility.Visible)
+            {
+                PersistentAnnotationCanvas.Children.Remove(visual);
+                continue;
+            }
+
+            var cleanupTimer = new DispatcherTimer
+            {
+                Interval = TimeSpan.FromMilliseconds(clampedFadeMs + 120)
+            };
+            _fadingPinnedVisuals[visual] = cleanupTimer;
+
+            void CompleteFade()
+            {
+                if (_fadingPinnedVisuals.Remove(visual, out DispatcherTimer? activeTimer))
+                {
+                    activeTimer.Stop();
+                    visual.BeginAnimation(OpacityProperty, null);
+                    PersistentAnnotationCanvas.Children.Remove(visual);
+                }
+            }
+
+            var fadeAnim = new DoubleAnimation
+            {
+                From = visual.Opacity,
+                To = 0.0,
+                Duration = TimeSpan.FromMilliseconds(clampedFadeMs),
+                EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut }
+            };
+            fadeAnim.Completed += (_, _) => CompleteFade();
+            visual.BeginAnimation(OpacityProperty, fadeAnim);
+
+            // Guarantee cleanup even if DWM throttles/pauses WPF animation frames (e.g., screen lock or RDP disconnect).
+            cleanupTimer.Tick += (_, _) => CompleteFade();
+            cleanupTimer.Start();
+        }
+    }
+
+    internal bool SimulateScrollWheelForVerification(IntPtr hwnd, int wheelDelta) =>
+        _scrollDismissTracker.NotifyWheelForVerification(hwnd, wheelDelta);
+
+    internal bool SimulateScrollKeyForVerification(IntPtr hwnd, int virtualKey) =>
+        _scrollDismissTracker.NotifyScrollKey(hwnd, virtualKey, altDown: false);
 
     public void RemovePersistentAnnotation(string id)
     {
@@ -506,6 +755,11 @@ public partial class OverlayWindow : Window, IOverlayPresenter
         _pinnedItems.RemoveAt(idx);
 
         RefreshLinkedConnectors();
+
+        if (removed.AnchorHwnd != IntPtr.Zero && !_pinnedItems.Any(i => i.AnchorHwnd == removed.AnchorHwnd))
+        {
+            _anchorTracker.UntrackWindow(removed.AnchorHwnd, AnchorOwnerKey);
+        }
 
         if (_pinnedItems.Count == 0)
         {
@@ -656,6 +910,11 @@ public partial class OverlayWindow : Window, IOverlayPresenter
         bool anySpotlightChanged = false;
         bool anyPinnedChanged = false;
 
+        if (clearExisting)
+        {
+            ClearFadingPinnedVisuals();
+        }
+
         if (clearExisting && _pinnedItems.Count > 0)
         {
             for (int i = _pinnedItems.Count - 1; i >= 0; i--)
@@ -719,12 +978,14 @@ public partial class OverlayWindow : Window, IOverlayPresenter
         }
     }
 
+    private int CountLiveModelPinnedItems() => _pinnedItems.Count(i => !i.IsSystemOwned);
+
     private void AddAnnotationVisualOnUiThread(AnnotationSpec spec, out bool spotlightAdded, out bool pinnedAdded)
     {
         spotlightAdded = false;
         pinnedAdded = false;
 
-        if (spec.Persist && !spec.IsSystemOwned && ModelPinnedAnnotationCount >= AnnotationBatchPlanner.MaxPinnedAnnotations)
+        if (spec.Persist && !spec.IsSystemOwned && CountLiveModelPinnedItems() >= AnnotationBatchPlanner.MaxPinnedAnnotations)
         {
             return;
         }
@@ -860,6 +1121,12 @@ public partial class OverlayWindow : Window, IOverlayPresenter
                 LastConnectorFromBounds = effectiveSpec.ConnectorFromBounds ?? PhysicalRect.Empty,
                 LastConnectorToBounds = effectiveSpec.ConnectorToBounds ?? PhysicalRect.Empty
             });
+
+            if (!effectiveSpec.IsSystemOwned && anchorRoot != IntPtr.Zero)
+            {
+                // Fresh marks pinned on this window should respond immediately to the next scroll.
+                _scrollDismissTracker.ForgetWindow(anchorRoot);
+            }
 
             spotlightAdded = effectiveSpec.Style == AnnotationStyle.Spotlight;
             pinnedAdded = true;
@@ -1080,6 +1347,7 @@ public partial class OverlayWindow : Window, IOverlayPresenter
 
         if (removedAny)
         {
+            _scrollDismissTracker.ForgetWindow(hwnd);
             NotifyPinCountChanged();
         }
     }
@@ -1307,16 +1575,34 @@ public partial class OverlayWindow : Window, IOverlayPresenter
 
     private void NotifyPinCountChanged()
     {
+        int modelCount = 0;
         int maxStep = 0;
-        foreach (PinnedAnnotationItem item in _pinnedItems)
+        bool hasAnchoredModelMarks = false;
+        lock (_anchoredModelHwndsSync)
         {
-            if (!item.IsSystemOwned && item.StepNumber is int s && s > maxStep)
+            _anchoredModelHwnds.Clear();
+            foreach (PinnedAnnotationItem item in _pinnedItems)
             {
-                maxStep = s;
+                if (!item.IsSystemOwned)
+                {
+                    modelCount++;
+                    if (item.StepNumber is int s && s > maxStep)
+                    {
+                        maxStep = s;
+                    }
+
+                    if (item.AnchorHwnd != IntPtr.Zero)
+                    {
+                        _anchoredModelHwnds.Add(item.AnchorHwnd);
+                        hasAnchoredModelMarks = true;
+                    }
+                }
             }
         }
 
+        _modelPinnedAnnotationCount = modelCount;
         _highestPinnedStepNumber = maxStep;
+        _scrollDismissTracker.SetActive(hasAnchoredModelMarks);
         PersistentAnnotationCountChanged?.Invoke(_pinnedItems.Count);
     }
 

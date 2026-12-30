@@ -15,6 +15,7 @@ internal static class NativeMethods
 
     // SetWindowPos
     public static readonly IntPtr HWND_TOPMOST = new(-1);
+    public static readonly IntPtr HWND_MESSAGE = new(-3);
     public const uint SWP_NOACTIVATE = 0x0010;
     public const uint SWP_SHOWWINDOW = 0x0040;
     public const uint SWP_NOMOVE = 0x0002;
@@ -47,6 +48,7 @@ internal static class NativeMethods
     // Window walking / cloaking / ancestry / DWM frosted backdrop
     public const uint GW_HWNDNEXT = 2;
     public const uint GA_ROOT = 2;
+    public const uint GA_ROOTOWNER = 3;
     public const int DWMWA_CLOAKED = 14;
     public const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
     public const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
@@ -61,13 +63,44 @@ internal static class NativeMethods
     public const uint TOKEN_QUERY = 0x0008;
     public const int TokenElevation = 20;
 
-    // Keyboard Hook
+    // Keyboard & Mouse Hooks + Raw Input Precision Touchpad
     public const int WH_KEYBOARD_LL = 13;
+    public const int WH_MOUSE_LL = 14;
+    public const int WM_QUIT = 0x0012;
+    public const uint WM_INPUT = 0x00FF;
     public const int WM_KEYDOWN = 0x0100;
     public const int WM_KEYUP = 0x0101;
     public const int WM_SYSKEYDOWN = 0x0104;
     public const int WM_SYSKEYUP = 0x0105;
     public const uint LLKHF_INJECTED = 0x00000010;
+    public const int WM_MOUSEMOVE = 0x0200;
+    public const int WM_LBUTTONDOWN = 0x0201;
+    public const int WM_MOUSEWHEEL = 0x020A;
+    public const int WM_MOUSEHWHEEL = 0x020E;
+    public const uint LLMHF_INJECTED = 0x00000001;
+    public const uint PM_NOREMOVE = 0x0000;
+
+    // Raw Input & HID Precision Touchpad constants (WHLK Digitizer Touch Pad spec)
+    public const uint RID_INPUT = 0x10000003;
+    public const uint RIM_TYPEHID = 2;
+    public const uint RIDEV_REMOVE = 0x00000001;
+    public const uint RIDEV_INPUTSINK = 0x00000100;
+    public const uint RIDI_PREPARSEDDATA = 0x20000005;
+    public const ushort HID_USAGE_PAGE_GENERIC = 0x01;
+    public const ushort HID_USAGE_GENERIC_X = 0x30;
+    public const ushort HID_USAGE_GENERIC_Y = 0x31;
+    public const ushort HID_USAGE_PAGE_BUTTON = 0x09;
+    public const ushort HID_USAGE_BUTTON_PRIMARY = 0x01;
+    public const ushort HID_USAGE_PAGE_DIGITIZER = 0x0D;
+    public const ushort HID_USAGE_DIGITIZER_TOUCH_PAD = 0x05;
+    public const ushort HID_USAGE_DIGITIZER_FINGER = 0x22;
+    public const ushort HID_USAGE_DIGITIZER_TIP_SWITCH = 0x42;
+    public const ushort HID_USAGE_DIGITIZER_CONFIDENCE = 0x47;
+    public const ushort HID_USAGE_DIGITIZER_CONTACT_ID = 0x51;
+    public const ushort HID_USAGE_DIGITIZER_CONTACT_COUNT = 0x54;
+    public const ushort HID_USAGE_DIGITIZER_SCAN_TIME = 0x56;
+    public const int HIDP_INPUT = 0;
+    public const int HIDP_STATUS_SUCCESS = 0x00110000;
 
     // Virtual Keys
     public const int VK_SHIFT = 0x10;
@@ -75,6 +108,8 @@ internal static class NativeMethods
     public const int VK_MENU = 0x12; // Alt
     public const int VK_ESCAPE = 0x1B;
     public const int VK_SPACE = 0x20;
+    public const int VK_PRIOR = 0x21; // PageUp
+    public const int VK_NEXT = 0x22;  // PageDown
     public const int VK_C = 0x43;
     public const int VK_Y = 0x59;
     public const int VK_N = 0x4E;
@@ -195,16 +230,27 @@ internal static class NativeMethods
     public const uint KEYEVENTF_UNICODE = 0x0004;
 
     // WinEvent hooks for window-anchored persistent annotations
+    public const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
     public const uint EVENT_SYSTEM_MINIMIZESTART = 0x0016;
     public const uint EVENT_SYSTEM_MINIMIZEEND = 0x0017;
     public const uint EVENT_OBJECT_DESTROY = 0x8001;
     public const uint EVENT_OBJECT_HIDE = 0x8003;
     public const uint EVENT_OBJECT_LOCATIONCHANGE = 0x800B;
+    public const uint EVENT_OBJECT_VALUECHANGE = 0x800E;
     public const uint WINEVENT_OUTOFCONTEXT = 0x0000;
     public const int OBJID_WINDOW = 0;
+    public const int OBJID_VSCROLL = -5;
+    public const int OBJID_HSCROLL = -6;
     public const int CHILDID_SELF = 0;
+    public const uint STATE_SYSTEM_UNAVAILABLE = 0x00000001;
+    public const uint STATE_SYSTEM_INVISIBLE = 0x00008000;
+    public const uint STATE_SYSTEM_OFFSCREEN = 0x00010000;
+    public const uint SPI_GETMOUSEWHEELROUTING = 0x201C;
+    public const uint MOUSEWHEEL_ROUTING_FOCUS = 0;
 
     public delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
+    public delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
+    public delegate IntPtr WndProcDelegate(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
     public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
     public delegate void WinEventDelegate(
         IntPtr hWinEventHook,
@@ -274,6 +320,159 @@ internal static class NativeMethods
         public uint flags;
         public uint time;
         public IntPtr dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MSLLHOOKSTRUCT
+    {
+        public POINT pt;
+        public uint mouseData;
+        public uint flags;
+        public uint time;
+        public IntPtr dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MSG
+    {
+        public IntPtr hwnd;
+        public uint message;
+        public IntPtr wParam;
+        public IntPtr lParam;
+        public uint time;
+        public POINT pt;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct WNDCLASSEX
+    {
+        public uint cbSize;
+        public uint style;
+        public IntPtr lpfnWndProc;
+        public int cbClsExtra;
+        public int cbWndExtra;
+        public IntPtr hInstance;
+        public IntPtr hIcon;
+        public IntPtr hCursor;
+        public IntPtr hbrBackground;
+        public string? lpszMenuName;
+        public string lpszClassName;
+        public IntPtr hIconSm;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RAWINPUTDEVICE
+    {
+        public ushort usUsagePage;
+        public ushort usUsage;
+        public uint dwFlags;
+        public IntPtr hwndTarget;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RAWINPUTHEADER
+    {
+        public uint dwType;
+        public uint dwSize;
+        public IntPtr hDevice;
+        public IntPtr wParam;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SCROLLBARINFO
+    {
+        public int cbSize;
+        public RECT rcScrollBar;
+        public int dxyLineButton;
+        public int xyThumbTop;
+        public int xyThumbBottom;
+        public int reserved;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 6)]
+        public uint[] rgstate;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct HIDP_CAPS
+    {
+        public ushort Usage;
+        public ushort UsagePage;
+        public ushort InputReportByteLength;
+        public ushort OutputReportByteLength;
+        public ushort FeatureReportByteLength;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 17)]
+        public ushort[] Reserved;
+        public ushort NumberLinkCollectionNodes;
+        public ushort NumberInputButtonCaps;
+        public ushort NumberInputValueCaps;
+        public ushort NumberInputDataIndices;
+        public ushort NumberOutputButtonCaps;
+        public ushort NumberOutputValueCaps;
+        public ushort NumberOutputDataIndices;
+        public ushort NumberFeatureButtonCaps;
+        public ushort NumberFeatureValueCaps;
+        public ushort NumberFeatureDataIndices;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct HIDP_VALUE_CAPS
+    {
+        public ushort UsagePage;
+        public byte ReportID;
+        [MarshalAs(UnmanagedType.U1)] public bool IsAlias;
+        public ushort BitField;
+        public ushort LinkCollection;
+        public ushort LinkUsage;
+        public ushort LinkUsagePage;
+        [MarshalAs(UnmanagedType.U1)] public bool IsRange;
+        [MarshalAs(UnmanagedType.U1)] public bool IsStringRange;
+        [MarshalAs(UnmanagedType.U1)] public bool IsDesignatorRange;
+        [MarshalAs(UnmanagedType.U1)] public bool IsAbsolute;
+        [MarshalAs(UnmanagedType.U1)] public bool HasNull;
+        public byte Reserved;
+        public ushort BitSize;
+        public ushort ReportCount;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 5)]
+        public ushort[] Reserved2;
+        public uint UnitsExp;
+        public uint Units;
+        public int LogicalMin;
+        public int LogicalMax;
+        public int PhysicalMin;
+        public int PhysicalMax;
+        public ushort UsageMin;
+        public ushort UsageMax;
+        public ushort StringMin;
+        public ushort StringMax;
+        public ushort DesignatorMin;
+        public ushort DesignatorMax;
+        public ushort DataIndexMin;
+        public ushort DataIndexMax;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct HIDP_BUTTON_CAPS
+    {
+        public ushort UsagePage;
+        public byte ReportID;
+        [MarshalAs(UnmanagedType.U1)] public bool IsAlias;
+        public ushort BitField;
+        public ushort LinkCollection;
+        public ushort LinkUsage;
+        public ushort LinkUsagePage;
+        [MarshalAs(UnmanagedType.U1)] public bool IsRange;
+        [MarshalAs(UnmanagedType.U1)] public bool IsStringRange;
+        [MarshalAs(UnmanagedType.U1)] public bool IsDesignatorRange;
+        [MarshalAs(UnmanagedType.U1)] public bool IsAbsolute;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 10)]
+        public uint[] Reserved;
+        public ushort UsageMin;
+        public ushort UsageMax;
+        public ushort StringMin;
+        public ushort StringMax;
+        public ushort DesignatorMin;
+        public ushort DesignatorMax;
+        public ushort DataIndexMin;
+        public ushort DataIndexMax;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -452,6 +651,9 @@ internal static class NativeMethods
     public static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);
 
     [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+    public static extern IntPtr SetWindowsHookEx(int idHook, LowLevelMouseProc lpfn, IntPtr hMod, uint dwThreadId);
+
+    [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
     public static extern bool UnhookWindowsHookEx(IntPtr hhk);
 
     [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
@@ -563,6 +765,114 @@ internal static class NativeMethods
     public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
 
     [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool PostThreadMessage(uint idThread, uint Msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    public static extern int GetMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
+
+    [DllImport("user32.dll")]
+    public static extern bool PeekMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax, uint wRemoveMsg);
+
+    [DllImport("user32.dll")]
+    public static extern bool TranslateMessage(ref MSG lpMsg);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr DispatchMessage(ref MSG lpMsg);
+
+    [DllImport("user32.dll")]
+    public static extern uint GetDpiForWindow(IntPtr hwnd);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool GetScrollBarInfo(IntPtr hwnd, int idObject, ref SCROLLBARINFO psbi);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool SystemParametersInfo(uint uiAction, uint uiParam, out uint pvParam, uint fWinIni);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern ushort RegisterClassEx(ref WNDCLASSEX lpwcx);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool UnregisterClass(string lpClassName, IntPtr hInstance);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr CreateWindowEx(
+        uint dwExStyle,
+        string lpClassName,
+        string lpWindowName,
+        uint dwStyle,
+        int x,
+        int y,
+        int nWidth,
+        int nHeight,
+        IntPtr hWndParent,
+        IntPtr hMenu,
+        IntPtr hInstance,
+        IntPtr lpParam);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool DestroyWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern IntPtr DefWindowProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool RegisterRawInputDevices(RAWINPUTDEVICE[] pRawInputDevices, uint uiNumDevices, uint cbSize);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern uint GetRawInputData(
+        IntPtr hRawInput,
+        uint uiCommand,
+        IntPtr pData,
+        ref uint pcbSize,
+        uint cbSizeHeader);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern uint GetRawInputDeviceInfo(
+        IntPtr hDevice,
+        uint uiCommand,
+        IntPtr pData,
+        ref uint pcbSize);
+
+    [DllImport("hid.dll")]
+    public static extern int HidP_GetCaps(IntPtr PreparsedData, out HIDP_CAPS Capabilities);
+
+    [DllImport("hid.dll")]
+    public static extern int HidP_GetValueCaps(
+        int ReportType,
+        [Out] HIDP_VALUE_CAPS[] ValueCaps,
+        ref ushort ValueCapsLength,
+        IntPtr PreparsedData);
+
+    [DllImport("hid.dll")]
+    public static extern int HidP_GetButtonCaps(
+        int ReportType,
+        [Out] HIDP_BUTTON_CAPS[] ButtonCaps,
+        ref ushort ButtonCapsLength,
+        IntPtr PreparsedData);
+
+    [DllImport("hid.dll")]
+    public static extern int HidP_GetUsageValue(
+        int ReportType,
+        ushort UsagePage,
+        ushort LinkCollection,
+        ushort Usage,
+        out uint UsageValue,
+        IntPtr PreparsedData,
+        IntPtr Report,
+        uint ReportLength);
+
+    [DllImport("hid.dll")]
+    public static extern int HidP_GetUsages(
+        int ReportType,
+        ushort UsagePage,
+        ushort LinkCollection,
+        [Out] ushort[] UsageList,
+        ref uint UsageLength,
+        IntPtr PreparsedData,
+        IntPtr Report,
+        uint ReportLength);
+
+    [DllImport("user32.dll", SetLastError = true)]
     public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
 
     [DllImport("user32.dll", SetLastError = true)]
@@ -658,6 +968,17 @@ internal static class NativeMethods
         return root != IntPtr.Zero ? root : hwnd;
     }
 
+    public static IntPtr GetRootOwnerWindow(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero)
+        {
+            return IntPtr.Zero;
+        }
+
+        IntPtr owner = GetAncestor(hwnd, GA_ROOTOWNER);
+        return owner != IntPtr.Zero ? owner : GetRootWindow(hwnd);
+    }
+
     public static bool? IsProcessElevated(uint pid)
     {
         if (pid == 0)
@@ -704,6 +1025,85 @@ internal static class NativeMethods
                 CloseHandle(hProc);
             }
         }
+    }
+
+    public static bool IsScrollInactiveWindowsEnabled()
+    {
+        try
+        {
+            if (SystemParametersInfo(SPI_GETMOUSEWHEELROUTING, 0, out uint routing, 0))
+            {
+                return routing != MOUSEWHEEL_ROUTING_FOCUS;
+            }
+        }
+        catch
+        {
+            // Default Windows 10/11 behavior routes wheel to window under cursor.
+        }
+
+        return true;
+    }
+
+    public static bool HasVisibleNativeScrollbarAtPoint(IntPtr hwnd, POINT pt, bool vertical)
+    {
+        if (hwnd == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        try
+        {
+            var sbi = new SCROLLBARINFO
+            {
+                cbSize = Marshal.SizeOf<SCROLLBARINFO>(),
+                rgstate = new uint[6]
+            };
+            int idObject = vertical ? OBJID_VSCROLL : OBJID_HSCROLL;
+            if (!GetScrollBarInfo(hwnd, idObject, ref sbi))
+            {
+                return false;
+            }
+
+            uint barState = sbi.rgstate[0];
+            if ((barState & (STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_UNAVAILABLE | STATE_SYSTEM_OFFSCREEN)) != 0)
+            {
+                return false;
+            }
+
+            return sbi.rcScrollBar.Width > 0
+                && sbi.rcScrollBar.Height > 0
+                && pt.X >= sbi.rcScrollBar.Left
+                && pt.X <= sbi.rcScrollBar.Right
+                && pt.Y >= sbi.rcScrollBar.Top
+                && pt.Y <= sbi.rcScrollBar.Bottom;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static double GetWindowDpiScale(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero)
+        {
+            return 1.0;
+        }
+
+        try
+        {
+            uint dpi = GetDpiForWindow(hwnd);
+            if (dpi >= 96 && dpi <= 480)
+            {
+                return dpi / 96.0;
+            }
+        }
+        catch
+        {
+            // Fall back to 100% scale if GetDpiForWindow is unavailable.
+        }
+
+        return 1.0;
     }
 
     public static string GetWindowClassName(IntPtr hWnd)

@@ -2282,7 +2282,7 @@ public static class AnnotationBatchPlanner
         {
             if (availableMarkBounds is null || !availableMarkBounds.TryGetValue(fromMarkId, out fromBounds) || fromBounds.IsEmpty)
             {
-                error = $"Mark #{indexForError} connector references unknown or unavailable from_mark '{fromMarkId}'.";
+                error = $"Mark #{indexForError} connector references from_mark '{fromMarkId}', which is unknown or no longer pinned (it may have faded when its window scrolled, another window was selected, or marks were cleared).";
                 return false;
             }
         }
@@ -2305,7 +2305,7 @@ public static class AnnotationBatchPlanner
         {
             if (availableMarkBounds is null || !availableMarkBounds.TryGetValue(toMarkId, out toBounds) || toBounds.IsEmpty)
             {
-                error = $"Mark #{indexForError} connector references unknown or unavailable to_mark '{toMarkId}'.";
+                error = $"Mark #{indexForError} connector references to_mark '{toMarkId}', which is unknown or no longer pinned (it may have faded when its window scrolled, another window was selected, or marks were cleared).";
                 return false;
             }
 
